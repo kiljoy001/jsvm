@@ -4669,7 +4669,7 @@ setindex(v: JsRead->V, key: JsRead->V, val: JsRead->V)
 		return;
 	}
 	if(v.tag == JsRead->VFUNC || v.tag == VNATIVE){
-		setprop(v, strval(key), val);
+		setprop(v, propekey(key), val);
 		return;
 	}
 	if(v.tag != JsRead->VOBJ){
@@ -29501,7 +29501,7 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 		K_IN =>
 			ov := popv(fr);
 			kv := popv(fr);
-			pushv(fr, mkbool(hasprop(ov, strval(kv), 0)));
+			pushv(fr, mkbool(hasprop(ov, propekey(kv), 0)));
 		K_PUT_ARRAY_EL =>
 			val := popv(fr);
 			key := popv(fr);
@@ -30334,13 +30334,13 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			kv := popv(fr);
 			pv := popv(fr);
 			popv(fr);
-			pushv(fr, getprop(pv, strval(kv)));
+			pushv(fr, getprop(pv, propekey(kv)));
 		K_PUT_SUPER_VALUE =>
 			val := popv(fr);
 			kv := popv(fr);
 			ov6 := popv(fr);
 			popv(fr);
-			setprop(ov6, strval(kv), val);
+			setprop(ov6, propekey(kv), val);
 		K_APPLY =>
 			mg := op16(fr.f.code, fr.pc);
 			fr.pc += 2;
