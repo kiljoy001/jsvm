@@ -206,7 +206,8 @@ N_NUM_ISINTEGER, N_NUM_ISSAFE, N_DATE_TOTEMPORALINSTANT, N_SYM_TOPRIM,
 N_OBJ_GROUPBY, N_DATE_TOJSON, N_NUM_TOSTRING,
 N_NF_RANGE, N_NF_RANGEPARTS, N_PLURAL_SELECTRANGE, N_SEG_CONTAINING,
 N_TA_TOHEX, N_TA_SETFROMHEX, N_TA_FROMHEX, N_TA_TOB64,
-N_TA_SETFROMB64, N_TA_FROMB64: con iota;
+N_TA_SETFROMB64, N_TA_FROMB64, N_REGEX_COMPILE,
+N_REGEX_ESCAPE: con iota;
 
 # Temporal instance classes (Obj.cls for OK_PLAIN instances)
 TD_NONE, TD_PDATE, TD_PTIME, TD_DATETIME, TD_DURATION, TD_INSTANT,
@@ -2814,6 +2815,8 @@ getprop(v: JsRead->V, name: string): JsRead->V
 			return nat(name, N_OBJ_DEFPROP);
 		if(v.b == N_ARRAY_CTOR && name == "isArray")
 			return nat(name, N_ARR_ISARRAY);
+		if(v.b == N_REGEX_CTOR && name == "escape")
+			return nat(name, N_REGEX_ESCAPE);
 		if(v.b >= N_TA_INT8 && v.b <= N_TA_BIGUINT64){
 			k := TA_INT8 + (v.b - N_TA_INT8);
 			if(name == "BYTES_PER_ELEMENT")
@@ -15218,6 +15221,60 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(spr != nil && rv.tag == JsRead->VOBJ)
 			rv.o.proto = spr;
 		return rv;
+	}
+	if(id == N_REGEX_ESCAPE){
+		av := argat(argv, 0);
+		if(av.tag == JsRead->VOBJ && av.o.nkind == OK_SYMBOL)
+			typethrow("Cannot convert a Symbol to a string");
+		str := strval(toprim(curg, currr, av, "string"));
+		out := "";
+		for(i := 0; i < len str; i++){
+			c := str[i];
+			if(c == '^' || c == '$' || c == '\\' || c == '.' ||
+			   c == '*' || c == '+' || c == '?' || c == '(' ||
+			   c == ')' || c == '[' || c == ']' || c == '{' ||
+			   c == '}' || c == '|' || c == '/'){
+				out += "\\" + str[i:i+1];
+			}else if(i == 0 && c >= '0' && c <= '9')
+				out += sys->sprint("\\x%02x", int c);
+			else
+				out += str[i:i+1];
+		}
+		return mkstr(out);
+	}
+	if(id == N_REGEX_COMPILE){
+		if(recv.tag != JsRead->VOBJ ||
+		   recv.o.nkind != OK_REGEX)
+			typethrow("compile requires a RegExp");
+		cv0 := getprop(recv, "constructor");
+		if(cv0.tag != VNATIVE || cv0.b != N_REGEX_CTOR)
+			typethrow("compile called on a subclass");
+		src := "";
+		fl := "";
+		pv := argat(argv, 0);
+		fv := argat(argv, 1);
+		if(pv.tag == JsRead->VOBJ && pv.o.nkind == OK_REGEX &&
+		   (fv.tag == JsRead->VUNDEF)){
+			src = pv.o.boxed;
+			fl = rxflagsstr(pv.o.off);
+		}else if(pv.tag == JsRead->VOBJ &&
+		        pv.o.nkind == OK_REGEX){
+			typethrow("cannot compile a RegExp with flags");
+		}else{
+			if(pv.tag != JsRead->VUNDEF)
+				src = strval(toprim(curg, currr, pv, "string"));
+			if(fv.tag != JsRead->VUNDEF)
+				fl = strval(toprim(curg, currr, fv, "string"));
+		}
+		rv := mkregex(src, fl);
+		if(hasplain(recv.o, "lastIndex") &&
+		   (pfget(recv.o, "lastIndex") & P_NONWRITE) != 0)
+			typethrow("lastIndex is not writable");
+		recv.o.boxed = rv.o.boxed;
+		recv.o.off = rv.o.off;
+		recv.o.nelem = 0;
+		setplain(recv.o, "lastIndex", mkint(0));
+		return recv;
 	}
 	if(id == N_REGEX_TEST || id == N_REGEX_EXEC || id == N_REGEX_TOSTRING){
 		if(recv.tag != JsRead->VOBJ || recv.o.nkind != OK_REGEX)
@@ -31177,6 +31234,8 @@ if(root.tag != JsRead->VFUNC){
 	natlen[N_REGEX_SYM_MATCH] = 1;
 	natlen[N_REGEX_SYM_SEARCH] = 1;
 	natlen[N_REGEX_SYM_MATCHALL] = 1;
+	natlen[N_REGEX_COMPILE] = 2;
+	natlen[N_REGEX_ESCAPE] = 1;
 	natlen[N_STR_TRIMSTART] = 0;
 	natlen[N_STR_TRIMEND] = 0;
 	natlen[N_MAP_GET] = 1;
@@ -31414,6 +31473,7 @@ if(root.tag != JsRead->VFUNC){
 	setplain(regexproto, "test", mkn(N_REGEX_TEST, "test"));
 	setplain(regexproto, "exec", mkn(N_REGEX_EXEC, "exec"));
 	setplain(regexproto, "toString", mkn(N_REGEX_TOSTRING, "toString"));
+	setplain(regexproto, "compile", mkn(N_REGEX_COMPILE, "compile"));
 	rga := ref JsRead->Obj;
 	rga.nkind = OK_ACCESSOR;
 	rga.gfn = mkn(N_REG_GETG, "get global");
