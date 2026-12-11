@@ -22134,10 +22134,25 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		(y, mo, d, h, mi, sec, msec, wd) := dateparts(recv.o.dval);
 		if(id == N_DATE_GETYEAR)
 			return mkint(y - 1900);
-		if(id == N_DATE_UTCSTR || id == N_DATE_LOCALESTR)
-			return mkstr(datefmt(recv.o));
-		if(id == N_DATE_DATESTR)
-			return mkstr(datefmt(recv.o));
+		if(recv.o.dval != recv.o.dval)
+			return mkstr("Invalid Date");
+		if(id == N_DATE_DATESTR || id == N_DATE_TIMESTR ||
+		   id == N_DATE_UTCSTR){
+			dy := array[7] of {"Sun", "Mon", "Tue", "Wed",
+				"Thu", "Fri", "Sat"};
+			dm := array[12] of {"Jan", "Feb", "Mar", "Apr",
+				"May", "Jun", "Jul", "Aug", "Sep", "Oct",
+				"Nov", "Dec"};
+			if(id == N_DATE_DATESTR)
+				return mkstr(sys->sprint("%s %s %02d %04d",
+					dy[wd], dm[mo - 1], d, y));
+			if(id == N_DATE_TIMESTR)
+				return mkstr(sys->sprint(
+					"%02d:%02d:%02d GMT+0000 (Coordinated Universal Time)",
+					h, mi, sec));
+			return mkstr(sys->sprint("%s, %02d %s %04d %02d:%02d:%02d GMT",
+				dy[wd], d, dm[mo - 1], y, h, mi, sec));
+		}
 		return mkstr(datefmt(recv.o));
 	}
 	if(id >= N_OBJ_NAMES && id <= N_OBJ_SETPROTO){
