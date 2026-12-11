@@ -23651,9 +23651,31 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		   recv.tag != VNATIVE)
 			typethrow("not an object");
 	}
-	if(id == N_REGEX_SYM_MATCH)
-		return native(N_STR_MATCH, g, rr, argat(argv, 0),
+	if(id == N_REGEX_SYM_MATCH){
+		sx := strval(toprim(g, rr, argat(argv, 0), "string"));
+		glob := truthy(getprop(recv, "global"));
+		if(!glob){
+			ex := getprop(recv, "exec");
+			one := array[1] of JsRead->V;
+			one[0] = mkstr(sx);
+			if(ex.tag == JsRead->VFUNC || ex.tag == VNATIVE ||
+			   (ex.tag == JsRead->VOBJ &&
+			    (ex.o.nkind == OK_BOUND ||
+			     ex.o.nkind == OK_PROXY))){
+				res := callv(g, rr, ex, recv, one);
+				if(res.tag != JsRead->VOBJ &&
+				   res.tag != JsRead->VNULL)
+					typethrow("exec result is not an object");
+				if(res.tag == JsRead->VOBJ &&
+				   res.o.nkind == OK_SYMBOL)
+					typethrow("exec result is not an object");
+				return res;
+			}
+			return native(N_REGEX_EXEC, g, rr, recv, one);
+		}
+		return native(N_STR_MATCH, g, rr, mkstr(sx),
 			array[1] of {* => recv});
+	}
 	if(id == N_REGEX_SYM_REPLACE)
 		return native(N_STR_REPLACE, g, rr, argat(argv, 0),
 			array[2] of {0 => recv, 1 => argat(argv, 1)});
