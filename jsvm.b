@@ -13875,6 +13875,7 @@ rxreplace(text: string, rv: JsRead->V, repl: JsRead->V, forceglobal: int): strin
 rxsplit(text: string, rv: JsRead->V): ref JsRead->Obj
 {
 	o := rv.o;
+	rxinput = text;
 	rxparse(o.boxed, o.off);
 	no := newlist();
 	cur := 0;
@@ -13883,6 +13884,12 @@ rxsplit(text: string, rv: JsRead->V): ref JsRead->Obj
 		if(st < 0)
 			break;
 		listpush(no, mkstr(text[cur:st]));
+		for(gi := 1; gi < rxng && gi < 64; gi++){
+			if(rxsave[gi] >= 0 && rxend[gi] >= rxsave[gi])
+				listpush(no, mkstr(text[rxsave[gi]:rxend[gi]]));
+			else
+				listpush(no, mkundef());
+		}
 		if(en > st)
 			cur = en;
 		else{
