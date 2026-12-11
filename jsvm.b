@@ -9705,6 +9705,42 @@ tdroundto(x: big, inc: big, mode: string): big
 	return q * inc;
 }
 
+tdroundtoap(x: big, inc: big, mode: string): big
+{
+	if(inc <= big 0)
+		return x;
+	q := tfloorb(x, inc);
+	r := x - q * inc;
+	if(r == big 0)
+		return x;
+	neg := x < big 0;
+	up := 0;
+	if(mode == "ceil")
+		up = 1;
+	else if(mode == "floor")
+		up = 0;
+	else if(mode == "trunc")
+		up = 0;
+	else if(mode == "expand")
+		up = 1;
+	else if(mode == "halfCeil")
+		up = big 2 * r >= inc;
+	else if(mode == "halfFloor")
+		up = big 2 * r > inc;
+	else if(mode == "halfTrunc")
+		up = big 2 * r > inc;
+	else if(mode == "halfEven"){
+		if(big 2 * r > inc)
+			up = 1;
+		else if(big 2 * r == inc)
+			up = (q % big 2) != big 0;
+	}else
+		up = big 2 * r >= inc;
+	if(up != 0)
+		return (q + big 1) * inc;
+	return q * inc;
+}
+
 tdautolargest(largest: string, smallest: string, dflt: string): string
 {
 	if(largest != "auto")
@@ -9716,10 +9752,13 @@ tdautolargest(largest: string, smallest: string, dflt: string): string
 
 tdroundarg(v: JsRead->V): JsRead->V
 {
+	if(v.tag == JsRead->VUNDEF)
+		typethrow("options is required");
 	if(v.tag != JsRead->VSTR)
 		return v;
 	no := ref JsRead->Obj;
 	no.nkind = OK_PLAIN;
+	no.nullproto = 1;
 	setplain(no, "smallestUnit", v);
 	return mkobj(no);
 }
@@ -10498,6 +10537,43 @@ tdroundsecs(sec: big, nsec: int, unit: big, mode: string): big
 			up = 1;
 		else if(big 2 * frac == total)
 			up = sec >= big 0;
+	}
+	return (q + big up) * unit;
+}
+
+# RoundNumberToIncrementAsIfPositive: used by the .round() methods
+tdroundsecsap(sec: big, nsec: int, unit: big, mode: string): big
+{
+	if(unit <= big 0)
+		return sec;
+	q := tfloorb(sec, unit);
+	rem := sec - q * unit;
+	frac := rem * big 1000000000 + big nsec;
+	total := unit * big 1000000000;
+	up := 0;
+	if(mode == "ceil" || mode == "expand")
+		up = frac != big 0;
+	else if(mode == "floor" || mode == "trunc")
+		up = 0;
+	else if(mode == "halfCeil")
+		up = big 2 * frac >= total;
+	else if(mode == "halfFloor")
+		up = big 2 * frac > total;
+	else if(mode == "halfTrunc"){
+		if(big 2 * frac > total)
+			up = 1;
+	}else if(mode == "halfEven"){
+		if(big 2 * frac > total)
+			up = 1;
+		else if(big 2 * frac == total){
+			qq := q;
+			if(qq < big 0)
+				qq = -qq;
+			up = (qq % big 2) != big 0;
+		}
+	}else{
+		if(big 2 * frac >= total)
+			up = 1;
 	}
 	return (q + big up) * unit;
 }
@@ -11922,7 +11998,7 @@ tdzstrresolve(sx: string, zone: string, ofsopt: string, had: int,
 		return fsec0;
 	}
 	(usec, uoff) := tzutc(zone, wall);
-	if(ofsopt == "ignore")
+	if(had == 0 || ofsopt == "ignore")
 		return usec;
 	if(ofsopt == "reject"){
 		if(tdzoffsalign(zone, offsec, hass, usec) != 0)
@@ -16568,10 +16644,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			isec := recv.o.tsec;
 			ins := recv.o.tnsec;
 			if(unit >= big 1000000000){
-				isec = tdroundsecs(isec, ins, unit / big 1000000000, irmode);
+				isec = tdroundsecsap(isec, ins, unit / big 1000000000, irmode);
 				ins = 0;
 			}else{
-				ins = int tdroundto(big ins, unit, irmode);
+				ins = int tdroundtoap(big ins, unit, irmode);
 				if(ins >= 1000000000){
 					isec = isec + big 1;
 					ins = ins - 1000000000;
@@ -16598,7 +16674,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			tbase := big (recv.o.th * 3600 + recv.o.tmi * 60 + recv.o.ts) *
 				big 1000000000 +
 				big (recv.o.tms * 1000000 + recv.o.tus * 1000 + recv.o.tns);
-			tbase = tdroundto(tbase, tdunitns(trsmall) * big trinc, trmode);
+			tbase = tdroundtoap(tbase, tdunitns(trsmall) * big trinc, trmode);
 			tbase = tbase % big 86400000000000;
 			if(tbase < big 0)
 				tbase = tbase + big 86400000000000;
@@ -16620,16 +16696,35 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(zrsr == 0 || zrsr > 7)
 				errthrow(E_RANGE, "invalid smallestUnit");
 			zrinc := tdoptinc(zropts);
-			zrinc = tdcheckincday(zrinc, zrsmall);
+			zrinc = tdcheckinc(zrinc, zrsmall);
+			if(zrsmall == "day" &&
+			   (zrinc >= 24 || 24 % zrinc != 0))
+				errthrow(E_RANGE, "invalid roundingIncrement");
 			zrmode := tdoptstr(zropts, "roundingMode", "halfExpand");
 			zunit := tdunitns(zrsmall) * big zrinc;
 			zsec := recv.o.tsec;
 			zns := recv.o.tnsec;
-			if(zunit >= big 1000000000){
-				zsec = tdroundsecs(zsec, zns, zunit / big 1000000000, zrmode);
+			if(zrsmall == "day" && zrinc == 1 &&
+			   zsec < big 9000000000 && zsec > -big 9000000000){
+				# a day in a zone is 23, 24 or 25 hours long
+				zd0 := daysfrom(recv.o.ty, recv.o.tm, recv.o.td);
+				(zs0, zo0) := tzutc(recv.o.tstr,
+					big zd0 * big 86400);
+				(zs1, zo1) := tzutc(recv.o.tstr,
+					big (zd0 + 1) * big 86400);
+				zdlen := (zs1 - zs0) * big 1000000000;
+				if(zdlen > big 0){
+					zrel := (zsec - zs0) * big 1000000000 +
+						big zns;
+					zrr := tdroundtoap(zrel, zdlen, zrmode);
+					zsec = zs0 + zrr / big 1000000000;
+					zns = int (zrr % big 1000000000);
+				}
+			}else if(zunit >= big 1000000000){
+				zsec = tdroundsecsap(zsec, zns, zunit / big 1000000000, zrmode);
 				zns = 0;
 			}else{
-				zns = int tdroundto(big zns, zunit, zrmode);
+				zns = int tdroundtoap(big zns, zunit, zrmode);
 				if(zns >= 1000000000){
 					zsec = zsec + big 1;
 					zns = zns - 1000000000;
@@ -16777,11 +16872,21 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			rinc := tdoptinc(ropts2);
 			rinc = tdcheckinc(rinc, rsmall);
 			rmode := tdoptstr(ropts2, "roundingMode", "halfExpand");
+			relv := mkundef();
+			if(ropts2.tag == JsRead->VOBJ)
+				relv = getprop(ropts2, "relativeTo");
+			if(relv.tag != JsRead->VUNDEF){
+				if(relv.tag == JsRead->VOBJ)
+					tdchecktz(getprop(relv, "timeZone"));
+				if(!(relv.tag == JsRead->VOBJ &&
+				   (relv.o.cls == TD_DATETIME ||
+				    relv.o.cls == TD_ZDT ||
+				    relv.o.cls == TD_PDATE)))
+					tdrelparse(relv);
+			}
 			if(r2.y != big 0 || r2.mo != big 0 || r2.w != big 0 ||
 			   rsr >= 8 || rlr >= 8){
-				rel := argat(argv, 1);
-				if(ropts2.tag == JsRead->VOBJ)
-					rel = getprop(ropts2, "relativeTo");
+				rel := relv;
 				if(rel.tag == JsRead->VUNDEF)
 					errthrow(E_RANGE, "relativeTo is required");
 				if(rel.tag == JsRead->VOBJ)
@@ -16815,7 +16920,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				big (recv.o.th * 3600 + recv.o.tmi * 60 + recv.o.ts) *
 				big 1000000000 +
 				big (recv.o.tms * 1000000 + recv.o.tus * 1000 + recv.o.tns);
-			ptot = tdroundto(ptot, tdunitns(prsmall) * big pinc2, pmode2);
+			ptot = tdroundtoap(ptot, tdunitns(prsmall) * big pinc2, pmode2);
 			pfd := ptot / daylen2;
 			prem := ptot - pfd * daylen2;
 			if(prem < big 0){
@@ -17617,20 +17722,27 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				na: big;
 				nb: big;
 				rel := mkundef();
-				if(len argv >= 3)
-					rel = argv[2];
-				if(rel.tag == JsRead->VOBJ && hasplain(rel.o, "relativeTo"))
-					rel = getprop(rel, "relativeTo");
+				if(len argv >= 3){
+					o3 := argv[2];
+					if(o3.tag == JsRead->VOBJ ||
+					   o3.tag == JsRead->VFUNC ||
+					   o3.tag == VNATIVE)
+						rel = getprop(o3, "relativeTo");
+					else if(o3.tag != JsRead->VUNDEF)
+						rel = o3;
+				}
 				cal := da.y != big 0 || da.mo != big 0 || da.w != big 0 ||
 					db.y != big 0 || db.mo != big 0 || db.w != big 0;
 				if(rel.tag != JsRead->VUNDEF){
 					if(rel.tag == JsRead->VOBJ)
 						tdchecktz(getprop(rel, "timeZone"));
 					# force validation even when not needed
-					if(!(rel.tag == JsRead->VOBJ &&
-					   (rel.o.cls == TD_DATETIME ||
-					    rel.o.cls == TD_ZDT ||
-					    rel.o.cls == TD_PDATE)))
+					if((rel.tag == JsRead->VSTR ||
+					    rel.tag == JsRead->VOBJ) &&
+					   !(rel.tag == JsRead->VOBJ &&
+					    (rel.o.cls == TD_DATETIME ||
+					     rel.o.cls == TD_ZDT ||
+					     rel.o.cls == TD_PDATE)))
 						tdrelparse(rel);
 				}
 				if(!cal){
