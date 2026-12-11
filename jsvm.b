@@ -13452,13 +13452,17 @@ rxmatchat(text: string, pos: int, ai: int): int
 		cur8 := pos;
 		while(cnt8 < lim8){
 			adv8 := 0;
+			empty8 := 0;
 			for(ai8 := 0; ai8 < np8; ai8++){
 				rxn = saveN8;
 				rxparse_seq(parts8[ai8]);
 				aen8 := rxn;
 				rxlimit = aen8;
 				e8 := rxmatchat(text, cur8, saveN8);
-				if(e8 >= 0 && e8 != cur8){
+				if(e8 >= 0 &&
+				   (e8 != cur8 || cnt8 < mn)){
+					if(e8 == cur8)
+						empty8 = 1;
 					cur8 = e8;
 					adv8 = 1;
 					break;
@@ -13468,6 +13472,13 @@ rxmatchat(text: string, pos: int, ai: int): int
 				break;
 			cnt8++;
 			ps8[cnt8] = cur8;
+			if(empty8 != 0){
+				while(cnt8 < mn){
+					cnt8++;
+					ps8[cnt8] = cur8;
+				}
+				break;
+			}
 		}
 		rxlimit = saveL8;
 		rxn = saveN8;
@@ -22137,7 +22148,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(recv.o.dval != recv.o.dval)
 			return mkstr("Invalid Date");
 		if(id == N_DATE_DATESTR || id == N_DATE_TIMESTR ||
-		   id == N_DATE_UTCSTR){
+		   id == N_DATE_UTCSTR || id == N_DATE_LOCALESTR){
 			dy := array[7] of {"Sun", "Mon", "Tue", "Wed",
 				"Thu", "Fri", "Sat"};
 			dm := array[12] of {"Jan", "Feb", "Mar", "Apr",
@@ -22150,6 +22161,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				return mkstr(sys->sprint(
 					"%02d:%02d:%02d GMT+0000 (Coordinated Universal Time)",
 					h, mi, sec));
+			if(id == N_DATE_LOCALESTR)
+				return mkstr(sys->sprint(
+					"%s %s %02d %04d %02d:%02d:%02d GMT+0000 (Coordinated Universal Time)",
+					dy[wd], dm[mo - 1], d, y, h, mi, sec));
 			return mkstr(sys->sprint("%s, %02d %s %04d %02d:%02d:%02d GMT",
 				dy[wd], d, dm[mo - 1], y, h, mi, sec));
 		}
