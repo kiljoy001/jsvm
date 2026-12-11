@@ -1919,6 +1919,17 @@ dget(desc: ref JsRead->Obj, name: string): JsRead->V
 }
 
 # ToPropertyKey for defineProperty's name argument
+# a well-known symbol: an OK_SYMBOL whose property key is the internal @@name
+wksym(key: string): JsRead->V
+{
+	o := ref JsRead->Obj;
+	o.nkind = OK_SYMBOL;
+	o.boxed = key;
+	if(symproto != nil)
+		o.proto = symproto;
+	return mkobj(o);
+}
+
 propekey(v: JsRead->V): string
 {
 	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_SYMBOL)
@@ -32399,19 +32410,19 @@ if(root.tag != JsRead->VFUNC){
 	adsc := getnatprop(N_ADS_CTOR);
 	setplain(adsc, "prototype", mkobj(adsproto));
 	symo := getnatprop(N_SYMBOL);
-	setplain(symo, "iterator", mkstr("@@iterator"));
-	setplain(symo, "toPrimitive", mkstr("@@toPrimitive"));
-	setplain(symo, "toStringTag", mkstr("@@toStringTag"));
-	setplain(symo, "species", mkstr("@@species"));
-	setplain(symo, "match", mkstr("@@match"));
-	setplain(symo, "matchAll", mkstr("@@matchAll"));
-	setplain(symo, "replace", mkstr("@@replace"));
-	setplain(symo, "search", mkstr("@@search"));
-	setplain(symo, "split", mkstr("@@split"));
-	setplain(symo, "hasInstance", mkstr("@@hasInstance"));
-	setplain(symo, "isConcatSpreadable", mkstr("@@isConcatSpreadable"));
-	setplain(symo, "unscopables", mkstr("@@unscopables"));
-	setplain(symo, "asyncIterator", mkstr("@@asyncIterator"));
+	setplain(symo, "iterator", wksym("@@iterator"));
+	setplain(symo, "toPrimitive", wksym("@@toPrimitive"));
+	setplain(symo, "toStringTag", wksym("@@toStringTag"));
+	setplain(symo, "species", wksym("@@species"));
+	setplain(symo, "match", wksym("@@match"));
+	setplain(symo, "matchAll", wksym("@@matchAll"));
+	setplain(symo, "replace", wksym("@@replace"));
+	setplain(symo, "search", wksym("@@search"));
+	setplain(symo, "split", wksym("@@split"));
+	setplain(symo, "hasInstance", wksym("@@hasInstance"));
+	setplain(symo, "isConcatSpreadable", wksym("@@isConcatSpreadable"));
+	setplain(symo, "unscopables", wksym("@@unscopables"));
+	setplain(symo, "asyncIterator", wksym("@@asyncIterator"));
 	setg(g, "eval", mknative(N_EVAL));
 	setg(g, "__directeval", mknative(N_DIRECTEVAL));
 	setg(g, "__dynget", mknative(N_DYNGET));
