@@ -12580,6 +12580,8 @@ rxng: int;
 rxgstack: array of int;
 rxgsn: int;
 rxnogroup: int;
+rxgnames: array of string;
+rxnnames: int;
 rxoff: array of int;		# range list offset per class node
 rxcnt: array of int;		# range count per class node
 rxbounds: array of int;		# flat (first,last) code point pairs
@@ -13083,6 +13085,7 @@ rxparse(pat: string, flags: int): int
 	rxng = 1;
 	rxgsn = 0;
 	rxnogroup = 0;
+	rxnnames = 0;
 	for(gi0 := 0; gi0 < 64; gi0++){
 		rxsave[gi0] = -1;
 		rxend[gi0] = -1;
@@ -13141,6 +13144,33 @@ rxparse_seq(pat: string): int
 	while(i < len pat){
 		c := int pat[i];
 		if(c == '\\' && i + 1 < len pat){
+			if(pat[i+1] == 'k' && i + 2 < len pat &&
+			   pat[i+2] == '<'){
+				kj := i + 3;
+				jnm := "";
+				while(kj < len pat && pat[kj] != '>'){
+					jnm += pat[kj:kj+1];
+					kj++;
+				}
+				if(kj < len pat){
+					gb := -1;
+					for(gg := 1; gg < rxng && gg < 64; gg++)
+						if(rxgnames[gg] == jnm)
+							gb = gg;
+					if(gb < 0)
+						errthrow(E_SYNTAX,
+							"invalid named capture reference");
+					rxadd(11, 0, 0, "", 1, 1);
+					rxoff[rxn-1] = gb;
+					i = kj + 1;
+					(mnk, mxk, nik, lzk) := rxquant2(pat, i);
+					i = nik;
+					rxmin[rxn-1] = mnk;
+					rxmax[rxn-1] = mxk;
+					rxlazy[rxn-1] = lzk;
+					continue;
+				}
+			}
 			if(pat[i+1] >= '1' && pat[i+1] <= '9' &&
 			   (i + 2 >= len pat || pat[i+2] < '0' || pat[i+2] > '9')){
 				dg := int pat[i+1] - '0';
@@ -13326,6 +13356,8 @@ rxparse_seq(pat: string): int
 				while(k3 < len inner && inner[k3] != '>')
 					k3++;
 				if(k3 < len inner){
+					if(gid9 < 64)
+						rxgnames[gid9] = inner[2:k3];
 					i += 1 + k3 + 1;
 					continue;
 				}
@@ -15572,11 +15604,31 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			else
 				listpush(no, mkundef());
 		}
-		d := ref JsRead->Obj;
-		d.nkind = OK_LIST;
-		d.elems = no.elems;
-		d.nelem = no.nelem;
-		setplain(d, "index", mkint(st));
+		dd9 := ref JsRead->Obj;
+		dd9.nkind = OK_LIST;
+		dd9.elems = no.elems;
+		dd9.nelem = no.nelem;
+		setplain(dd9, "index", mkint(st));
+		hasn := 0;
+		for(gg := 1; gg < rxng && gg < 64; gg++)
+			if(rxgnames[gg] != "")
+				hasn = 1;
+		if(hasn != 0){
+			gob := ref JsRead->Obj;
+			gob.nkind = OK_PLAIN;
+			for(gg = 1; gg < rxng && gg < 64; gg++){
+				if(rxgnames[gg] == "")
+					continue;
+				if(rxsave[gg] >= 0 && rxend[gg] >= rxsave[gg])
+					setplain(gob, rxgnames[gg],
+						mkstr(text[rxsave[gg]:rxend[gg]]));
+				else
+					setplain(gob, rxgnames[gg], mkundef());
+			}
+			setplain(dd9, "groups", mkobj(gob));
+		}else
+			setplain(dd9, "groups", mkundef());
+		d := dd9;
 		setplain(d, "input", mkstr(text));
 		return mkobj(d);
 	}
@@ -31249,6 +31301,7 @@ init(nil: ref Draw->Context, argv: list of string)
 	rxsave = array[64] of int;
 	rxend = array[64] of int;
 	rxgstack = array[64] of int;
+	rxgnames = array[64] of string;
 	rxmax = array[RX_MAX] of int;
 	natdel = array[4096] of int;
 	natname = array[4096] of string;
