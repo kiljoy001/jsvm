@@ -12545,6 +12545,7 @@ rxneg: array of int;
 rxset: array of string;
 rxmin: array of int;
 rxmax: array of int;
+rxlazy: array of int;
 rxoff: array of int;		# range list offset per class node
 rxcnt: array of int;		# range count per class node
 rxbounds: array of int;		# flat (first,last) code point pairs
@@ -12719,6 +12720,7 @@ rxadd(kind: int, ch: int, neg: int, set: string, mn: int, mx: int)
 	rxset[rxn] = set;
 	rxmin[rxn] = mn;
 	rxmax[rxn] = mx;
+	rxlazy[rxn] = 0;
 	rxoff[rxn] = 0;
 	rxcnt[rxn] = 0;
 	rxn++;
@@ -12998,17 +13000,6 @@ rxaltfind(p: string): (int, string, string, string)
 		}
 		if(c == '('){
 			(inner, end) := rxgroup(p, i);
-			if(i + 1 < len p && p[i+1] == '?' &&
-			   i + 2 < len p &&
-			   (p[i+2] == '=' || p[i+2] == '!')){
-				i = end;
-				continue;
-			}
-			body := inner;
-			if(len body >= 2 && body[0:2] == "?:")
-				body = body[2:];
-			if(rxhasalt(body))
-				return (1, p[0:i], body, p[end:]);
 			i = end;
 			continue;
 		}
@@ -13126,10 +13117,11 @@ rxparse_seq(pat: string): int
 				rxoff[rxn-1] = pof;
 				rxcnt[rxn-1] = pcn;
 				i = j;
-				(mn, mx, ni) := rxquant(pat, i);
+				(mn, mx, ni, lz) := rxquant2(pat, i);
 				i = ni;
 				rxmin[rxn-1] = mn;
 				rxmax[rxn-1] = mx;
+				rxlazy[rxn-1] = lz;
 				continue;
 			}
 			if(e == 'd' || e == 'D' || e == 'w' || e == 'W' || e == 's' || e == 'S'){
@@ -13155,10 +13147,11 @@ rxparse_seq(pat: string): int
 					neg = 1;
 				i++;
 				rxadd(2, 0, neg, set, 1, 1);
-				(mn, mx, ni) := rxquant(pat, i);
+				(mn, mx, ni, lz) := rxquant2(pat, i);
 				i = ni;
 				rxmin[rxn-1] = mn;
 				rxmax[rxn-1] = mx;
+				rxlazy[rxn-1] = lz;
 				continue;
 			}
 			if(e == 'b' || e == 'B'){
@@ -13171,10 +13164,11 @@ rxparse_seq(pat: string): int
 			rxadd(0, ch, 0, "", 1, 1);
 			i = i;
 			# quantifier after escape
-			(mn, mx, ni) := rxquant(pat, i);
+			(mn, mx, ni, lz) := rxquant2(pat, i);
 			i = ni;
 			rxmin[rxn-1] = mn;
 			rxmax[rxn-1] = mx;
+			rxlazy[rxn-1] = lz;
 			continue;
 		}
 		if(c == '['){
@@ -13188,19 +13182,21 @@ rxparse_seq(pat: string): int
 				rxoff[rxn-1] = rxcoff;
 				rxcnt[rxn-1] = rxcntv;
 			}
-			(mn, mx, ni2) := rxquant(pat, i);
+			(mn, mx, ni2, lz) := rxquant2(pat, i);
 			i = ni2;
 			rxmin[rxn-1] = mn;
 			rxmax[rxn-1] = mx;
+			rxlazy[rxn-1] = lz;
 			continue;
 		}
 		if(c == '.'){
 			i++;
 			rxadd(1, 0, 0, "", 1, 1);
-			(mn, mx, ni) := rxquant(pat, i);
+			(mn, mx, ni, lz) := rxquant2(pat, i);
 			i = ni;
 			rxmin[rxn-1] = mn;
 			rxmax[rxn-1] = mx;
+			rxlazy[rxn-1] = lz;
 			continue;
 		}
 		if(c == '^'){
@@ -13224,18 +13220,60 @@ rxparse_seq(pat: string): int
 			i = ni;
 			continue;
 		}
-		if(c == '(' && i + 2 < len pat &&
-		   pat[i+1] == '?' && pat[i+2] == ':'){
-			i += 3;
+		if(c == '('){
+			(inner, end) := rxgroup(pat, i);
+			q := 0;
+			if(end < len pat)
+				q = int pat[end];
+			body := inner;
+			if(len body >= 2 && body[0:2] == "?:")
+				body = body[2:];
+			else if(len body >= 2 && body[0:1] == "?" &&
+			        body[1:2] == "<"){
+				k2 := 2;
+				while(k2 < len body && body[k2] != '>')
+					k2++;
+				if(k2 < len body)
+					body = body[k2+1:];
+			}
+			if(q == '*' || q == '+' || q == '?' || q == '{'){
+				rxadd(8, 0, 0, body, 1, 1);
+				(mn2, mx2, ni2, lz) := rxquant2(pat, end);
+				i = ni2;
+				rxmin[rxn-1] = mn2;
+				rxmax[rxn-1] = mx2;
+				rxlazy[rxn-1] = lz;
+				continue;
+			}
+			if(rxhasalt(body)){
+				rxadd(8, 0, 0, body, 1, 1);
+				i = end;
+				continue;
+			}
+			if(len inner >= 2 && inner[0:2] == "?:"){
+				i += 3;
+				continue;
+			}
+			if(len inner >= 2 && inner[0:1] == "?" &&
+			   inner[1:2] == "<"){
+				k3 := 2;
+				while(k3 < len inner && inner[k3] != '>')
+					k3++;
+				if(k3 < len inner){
+					i += 1 + k3 + 1;
+					continue;
+				}
+			}
+			i++;
 			continue;
 		}
-		if(c == '(' || c == ')' || c == '|'){
+		if(c == ')' || c == '|'){
 			i++;
 			continue;
 		}
 		i++;
 		rxadd(0, c, 0, "", 1, 1);
-		(mn, mx, ni) := rxquant(pat, i);
+		(mn, mx, ni, lz) := rxquant2(pat, i);
 		i = ni;
 		rxmin[rxn-1] = mn;
 		rxmax[rxn-1] = mx;
@@ -13243,28 +13281,35 @@ rxparse_seq(pat: string): int
 	return 1;
 }
 
-rxquant(pat: string, i: int): (int, int, int)
+rxquant2(pat: string, i: int): (int, int, int, int)
 {
+	lz := 0;
 	if(i >= len pat)
-		return (1, 1, i);
+		return (1, 1, i, 0);
 	c := int pat[i];
 	if(c == '*'){
 		i++;
-		if(i < len pat && pat[i] == '?')
+		if(i < len pat && pat[i] == '?'){
 			i++;
-		return (0, 1073741824, i);
+			lz = 1;
+		}
+		return (0, 1073741824, i, lz);
 	}
 	if(c == '+'){
 		i++;
-		if(i < len pat && pat[i] == '?')
+		if(i < len pat && pat[i] == '?'){
 			i++;
-		return (1, 1073741824, i);
+			lz = 1;
+		}
+		return (1, 1073741824, i, lz);
 	}
 	if(c == '?'){
 		i++;
-		if(i < len pat && pat[i] == '?')
+		if(i < len pat && pat[i] == '?'){
 			i++;
-		return (0, 1, i);
+			lz = 1;
+		}
+		return (0, 1, i, lz);
 	}
 	if(c == '{'){
 		j := i + 1;
@@ -13287,10 +13332,14 @@ rxquant(pat: string, i: int): (int, int, int)
 		if(j < len pat && pat[j] == '}')
 			j++;
 		if(!seen)
-			return (1, 1, i);
-		return (mn, mx, j);
+			return (1, 1, i, 0);
+		if(j < len pat && pat[j] == '?'){
+			j++;
+			lz = 1;
+		}
+		return (mn, mx, j, lz);
 	}
-	return (1, 1, i);
+	return (1, 1, i, 0);
 }
 
 rxatom(text: string, pos: int, ai: int): int
@@ -13381,6 +13430,63 @@ rxmatchat(text: string, pos: int, ai: int): int
 			return -1;
 		return rxmatchat(text, pos, ai + 1);
 	}
+	if(k == 8){
+		body8 := rxset[ai];
+		parts8 := array[64] of string;
+		np8 := rxtopsplit(body8, parts8);
+		if(np8 <= 0){
+			parts8[0] = body8;
+			np8 = 1;
+		}
+		saveN8 := rxn;
+		saveL8 := rxlimit;
+		cap8 := len text - pos + 1;
+		if(cap8 < 0)
+			cap8 = 0;
+		lim8 := mx;
+		if(lim8 > cap8)
+			lim8 = cap8;
+		ps8 := array[cap8 + 2] of int;
+		cnt8 := 0;
+		ps8[0] = pos;
+		cur8 := pos;
+		while(cnt8 < lim8){
+			adv8 := 0;
+			for(ai8 := 0; ai8 < np8; ai8++){
+				rxn = saveN8;
+				rxparse_seq(parts8[ai8]);
+				aen8 := rxn;
+				rxlimit = aen8;
+				e8 := rxmatchat(text, cur8, saveN8);
+				if(e8 >= 0 && e8 != cur8){
+					cur8 = e8;
+					adv8 = 1;
+					break;
+				}
+			}
+			if(adv8 == 0)
+				break;
+			cnt8++;
+			ps8[cnt8] = cur8;
+		}
+		rxlimit = saveL8;
+		rxn = saveN8;
+		if(rxlazy[ai] != 0){
+			for(k8 := mn; k8 <= cnt8; k8++){
+				r8 := rxmatchat(text, ps8[k8], ai + 1);
+				if(r8 >= 0)
+					return r8;
+			}
+			return -1;
+		}
+		r8 := -1;
+		for(k8 := cnt8; k8 >= mn; k8--){
+			r8 = rxmatchat(text, ps8[k8], ai + 1);
+			if(r8 >= 0)
+				break;
+		}
+		return r8;
+	}
 	lim := mx;
 	cap := len text - pos + 1;
 	if(lim > cap)
@@ -13395,6 +13501,14 @@ rxmatchat(text: string, pos: int, ai: int): int
 		cur += rxadv;
 		cnt++;
 		ps[cnt] = cur;
+	}
+	if(rxlazy[ai] != 0){
+		for(k2 := mn; k2 <= cnt; k2++){
+			r := rxmatchat(text, ps[k2], ai + 1);
+			if(r >= 0)
+				return r;
+		}
+		return -1;
 	}
 	for(k2 := cnt; k2 >= mn; k2--){
 		r := rxmatchat(text, ps[k2], ai + 1);
@@ -30835,6 +30949,7 @@ init(nil: ref Draw->Context, argv: list of string)
 	gcagen = array[GCMAX] of int;
 	gggen = 1;
 	rxmin = array[RX_MAX] of int;
+	rxlazy = array[RX_MAX] of int;
 	rxmax = array[RX_MAX] of int;
 	natdel = array[4096] of int;
 	natname = array[4096] of string;
