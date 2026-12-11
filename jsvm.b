@@ -13774,12 +13774,21 @@ rxsubst(rep: string, matched: string, pre: string, post: string): string
 			}
 			if(j < len rep){
 				gb := -1;
-				for(gg := 1; gg < rxng && gg < 64; gg++)
+				hasn2 := 0;
+				for(gg := 1; gg < rxng && gg < 64; gg++){
+					if(rxgnames[gg] != "")
+						hasn2 = 1;
 					if(rxgnames[gg] == nm)
 						gb = gg;
+				}
 				if(gb >= 0 && rxsave[gb] >= 0 &&
 				   rxend[gb] >= rxsave[gb])
 					out += textcap[rxsave[gb]:rxend[gb]];
+				else if(hasn2 == 0){
+					out += "$<";
+					out += nm;
+					out += ">";
+				}
 				j++;
 			}else{
 				out += "$";
