@@ -12579,6 +12579,7 @@ rxend: array of int;
 rxng: int;
 rxgstack: array of int;
 rxgsn: int;
+rxnogroup: int;
 rxoff: array of int;		# range list offset per class node
 rxcnt: array of int;		# range count per class node
 rxbounds: array of int;		# flat (first,last) code point pairs
@@ -13081,6 +13082,7 @@ rxparse(pat: string, flags: int): int
 	rxn = 0;
 	rxng = 1;
 	rxgsn = 0;
+	rxnogroup = 0;
 	for(gi0 := 0; gi0 < 64; gi0++){
 		rxsave[gi0] = -1;
 		rxend[gi0] = -1;
@@ -13306,6 +13308,10 @@ rxparse_seq(pat: string): int
 				i += 3;
 				continue;
 			}
+			if(rxnogroup != 0){
+				i++;
+				continue;
+			}
 			gid9 := rxng;
 			rxng++;
 			rxadd(9, 0, 0, "", 1, 1);
@@ -13516,8 +13522,11 @@ rxmatchat(text: string, pos: int, ai: int): int
 		inner7 := rxset[ai];
 		saveN7 := rxn;
 		saveL7 := rxlimit;
+		saveG7 := rxnogroup;
+		rxnogroup = 1;
 		st7 := rxn;
 		rxparse_seq(inner7);
+		rxnogroup = saveG7;
 		en7 := rxn;
 		rxlimit = en7;
 		r7 := rxmatchat(text, pos, st7);
@@ -13555,7 +13564,10 @@ rxmatchat(text: string, pos: int, ai: int): int
 			empty8 := 0;
 			for(ai8 := 0; ai8 < np8; ai8++){
 				rxn = saveN8;
+				saveG8 := rxnogroup;
+				rxnogroup = 1;
 				rxparse_seq(parts8[ai8]);
+				rxnogroup = saveG8;
 				aen8 := rxn;
 				rxlimit = aen8;
 				e8 := rxmatchat(text, cur8, saveN8);
