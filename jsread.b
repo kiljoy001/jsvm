@@ -414,6 +414,64 @@ bigfrombytes(b: ref Big): big
 	return u;
 }
 
+# fill in the wide (base 1e18 limb) form for literals beyond int64
+biglimbs(b: ref Big)
+{
+	n := len b.bytes;
+	if(n <= 0)
+		return;
+	limbs := array[8] of big;
+	nl := 1;
+	limbs[0] = big 0;
+	carry := 0;
+	if(b.neg != 0)
+		carry = 1;
+	for(i := n - 1; i >= 0; i--){
+		v := int b.bytes[i];
+		if(b.neg != 0){
+			v = (255 - v) + carry;
+			if(v > 255){
+				v = v - 256;
+				carry = 1;
+			}else
+				carry = 0;
+		}
+		c := big v;
+		for(j := 0; j < nl; j++){
+			t := limbs[j] * big 256 + c;
+			limbs[j] = t % big 1000000000;
+			c = t / big 1000000000;
+		}
+		while(c > big 0){
+			if(nl < 8){
+				limbs[nl] = c % big 1000000000;
+				nl++;
+			}
+			c = c / big 1000000000;
+		}
+	}
+	lo := limbs[0];
+	if(nl > 1)
+		lo = lo + limbs[1] * big 1000000000;
+	hi := big 0;
+	if(nl > 2)
+		hi = limbs[2];
+	if(nl > 3)
+		hi = hi + limbs[3] * big 1000000000;
+	lb := array[2] of big;
+	lb[0] = lo;
+	lb[1] = hi;
+	b.limbs = lb;
+	b.nlimb = 2;
+	b.w = 0;
+	if(hi != big 0)
+		b.w = 1;
+	else if(b.neg == 0 && lo > big 9223372036854775807)
+		b.w = 1;
+	else if(b.neg != 0 && lo > big 9223372036854775808)
+		b.w = 1;
+}
+
 getbig(r: ref R): ref Big
 {
 	g := ref Big;
@@ -519,6 +577,7 @@ getval(r: ref R): V
 		v.tag = VBIG;
 		v.g = getbig(r);
 		v.bigv = bigfrombytes(v.g);
+		biglimbs(v.g);
 	TFUNC =>
 		v.tag = VFUNC;
 		v.f = getfunc(r);

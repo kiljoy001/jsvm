@@ -104,11 +104,31 @@ def main():
                 continue
             names.append(rel.replace(os.sep, "/"))
     names.sort()
+    name_set = set(names)
+
+    # Links (aliases) are symlinks in the host database; the primary name is
+    # the link target. Temporal compares zones by primary identifier while it
+    # preserves the identifier that was given, so keep the mapping separate.
+    links = {}
+    for name in names:
+        path = os.path.join(src, name.replace("/", os.sep))
+        real = os.path.relpath(os.path.realpath(path), src)
+        real = real.replace(os.sep, "/")
+        if real != name and real in name_set:
+            links[name] = real
+    # the UTC family shares the primary identifier UTC (ECMA-402 canonical-tz)
+    for alias in ("Etc/GMT", "Etc/UTC", "Etc/Universal", "Etc/Zulu",
+                  "GMT", "Universal", "Zulu", "Z", "UTC"):
+        links[alias] = "UTC"
 
     records = []
     for name in names:
         initial, trans = parse_tzif(os.path.join(src, name))
         records.append((name, initial, trans))
+
+    with open(dst + ".links", "w", encoding="utf-8") as f:
+        for alias in sorted(links):
+            f.write("%s %s\n" % (alias, links[alias]))
 
     # lay out names first so the reader can binary-search without a seek
     head_len = len(MAGIC) + 4

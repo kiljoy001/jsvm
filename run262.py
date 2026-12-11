@@ -71,7 +71,7 @@ FULL_DIRS = ["test/language", "test/built-ins", "test/intl402",
              "test/annexB", "test/staging"]
 
 # generated stress suites whose inputs take far longer than a normal test
-HEAVY = re.compile(r"/(property-escapes|unicodeSets)/generated/|/sort/stability-")
+HEAVY = re.compile(r"/(property-escapes|unicodeSets)/generated/|/sort/stability-|/equals/canonical-not-equal")
 
 _tls = threading.local()
 # Generated RegExp stress tests are memory-bandwidth heavy: running too many

@@ -33,6 +33,10 @@ Closure: adt {
 Big: adt {
 	neg:	int;
 	bytes:	array of byte;
+	# wide integers (|value| >= 2^63) keep sign-magnitude limbs in base 1e18
+	w:	int;
+	nlimb:	int;
+	limbs:	array of big;
 };
 
 Export: adt {
