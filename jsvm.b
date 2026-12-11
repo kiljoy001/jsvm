@@ -5851,6 +5851,19 @@ tzcanon(z: string): string
 	return out;
 }
 
+tzeq(a: string, b: string): int
+{
+	if(a == b)
+		return 1;
+	if(tzcanon(a) == tzcanon(b))
+		return 1;
+	(fa, oa) := tzfixed(a);
+	(fb, ob) := tzfixed(b);
+	if(fa != 0 && fb != 0 && oa == ob)
+		return 1;
+	return 0;
+}
+
 tzisname(z: string): int
 {
 	n := len z;
@@ -6306,11 +6319,11 @@ tchnumof(cal: string, y: int, reg: int, isleap: int): int
 	if(lp != 0 && reg > lp) return reg + 1;
 	return reg;
 }
-tdmissmonth(cal: string, reg: int): int
+tdmissmonth(cal: string, y: int, reg: int): int
 {
 	if(cal == "hebrew")
 		return reg + 1;
-	return reg;
+	return tchnumof(cal, y, reg, 0);
 }
 
 tdcaladdup(cal: string, y: int, m: int, d: int,
@@ -6323,7 +6336,7 @@ tdcaladdup(cal: string, y: int, m: int, d: int,
 		if(nm == 0){
 			if(tdreject != 0)
 				errthrow(E_RANGE, "leap month does not exist");
-			nm = tdmissmonth(cal, reg);
+			nm = tdmissmonth(cal, ny, reg);
 		}
 		if(nm < 1)
 			nm = 1;
@@ -8845,7 +8858,7 @@ tddate_until(a0: ref JsRead->Obj, b0: ref JsRead->Obj, largest: string): JsRead-
 			if(leapmon != 0){
 				m2 = tchnumof(cal, y2, reg0, isl0);
 				if(m2 == 0)
-					m2 = tdmissmonth(cal, reg0);
+					m2 = tdmissmonth(cal, y2, reg0);
 			}
 			if(tdcsurpreg(sign, y2, reg0, isl0, ad,
 			   by, treg0, tisl0, bd) != 0)
@@ -10599,6 +10612,20 @@ tdpymv(x: JsRead->V): ref JsRead->Obj
 		mo = tdmonthcode(x);
 	refd := 1;
 	if(tdcalreal(caly) == 1){
+		if(mv.tag == JsRead->VUNDEF && tdmonthcode(x) > 0 &&
+		   (caly == "hebrew" || caly == "chinese" ||
+		    caly == "dangi")){
+			regm := tdmonthcode(x);
+			islm := tdmonthcode_isL(x);
+			nmm := tchnumof(caly, y, regm, islm);
+			if(nmm == 0){
+				if(tdreject != 0)
+					errthrow(E_RANGE,
+					  "leap month does not exist");
+				nmm = tdmissmonth(caly, y, regm);
+			}
+			mo = nmm;
+		}
 		(iy, im, id) := tdc2i(caly, y, mo, 1);
 		y = iy; mo = im; refd = id;
 	}
@@ -10928,7 +10955,7 @@ tdcodeof(cal: string, y: int, v: JsRead->V): int
 	if(r == 0){
 		if(tdreject != 0)
 			errthrow(E_RANGE, "leap month does not exist");
-		r = tdmissmonth(cal, reg);
+		r = tdmissmonth(cal, y, reg);
 	}
 	return r;
 }
@@ -11014,7 +11041,7 @@ tdasdate(v: JsRead->V): ref JsRead->Obj
 				if(mo == 0){
 					if(tdreject != 0)
 						errthrow(E_RANGE, "leap month does not exist");
-					mo = tdmissmonth(cal0, reg0);
+					mo = tdmissmonth(cal0, y, reg0);
 				}
 			}
 			mpy0 := tdcalmonthsy(cal0, y);
@@ -12480,35 +12507,77 @@ intlformatdate(o: ref JsRead->Obj, dv: JsRead->V): string
 		ms = nowms();
 	else if(dv.tag == JsRead->VOBJ && dv.o.nkind == OK_DATE)
 		ms = dv.o.dval;
-	else if(dv.tag == JsRead->VOBJ && dv.o.cls >= TD_PDATE && dv.o.cls <= TD_ZDT){
-		if(dv.o.cls == TD_INSTANT || dv.o.cls == TD_ZDT)
-			ms = real (dv.o.tsec * big 1000 + big (dv.o.tnsec / 1000000));
-		else{
-			dd := dv.o;
+	else if(dv.tag == JsRead->VOBJ && dv.o.nkind == OK_PLAIN &&
+	   dv.o.cls >= TD_PDATE && dv.o.cls <= TD_ZDT &&
+	   dv.o.cls != TD_DURATION){
+		dd := dv.o;
+		if(dd.cls == TD_INSTANT || dd.cls == TD_ZDT)
+			ms = real (dd.tsec * big 1000 +
+				big (dd.tnsec / 1000000));
+		else if(dd.cls == TD_PTIME)
+			ms = (real (dd.th * 3600 + dd.tmi * 60 + dd.ts) *
+				1000.0 + real dd.tms);
+		else if(dd.cls == TD_PMD)
+			ms = real (daysfrom(1972, dd.tm, dd.td) * 86400) *
+				1000.0;
+		else if(dd.cls == TD_PYM)
+			ms = real (daysfrom(dd.ty, dd.tm, 1) * 86400) *
+				1000.0;
+		else
 			ms = real (daysfrom(dd.ty, dd.tm, dd.td) * 86400 +
 				dd.th * 3600 + dd.tmi * 60 + dd.ts) * 1000.0 +
 				real dd.tms;
-		}
 	}
 	else if(dv.tag == JsRead->VSTR)
 		ms = parseiso(dv.s);
 	else
 		ms = numval(toprim(curg, currr, dv, "number"));
+	if(dv.tag == JsRead->VOBJ && dv.o.nkind == OK_PLAIN &&
+	   (dv.o.cls == TD_INSTANT || dv.o.cls == TD_ZDT)){
+		zone := intlstr(o, "timeZone", "");
+		if(zone == "" && dv.o.cls == TD_ZDT)
+			zone = dv.o.tstr;
+		if(zone == "")
+			zone = "UTC";
+		off := tzoffsetat(zone, big tdrfloor(ms / 1000.0));
+		ms = ms + real off * 1000.0;
+	}
 	(y, mo, d, h, mi, se, mm, wd) := intldateparts(ms);
 	# styles
 	ds := intlstr(o, "dateStyle", "");
 	ts := intlstr(o, "timeStyle", "");
 	if(ds != ""){
+		dpart := "";
 		if(ds == "full")
-			return intlweekday(wd, "long") + ", " + intlmonthname(mo, "long") +
-				" " + sys->sprint("%d", d) + ", " + sys->sprint("%d", y);
-		if(ds == "long")
-			return intlmonthname(mo, "long") + " " + sys->sprint("%d", d) +
-				", " + sys->sprint("%d", y);
-		if(ds == "medium")
-			return intlmonthname(mo, "short") + " " + sys->sprint("%d", d) +
-				", " + sys->sprint("%d", y);
-		return intlpad2(mo) + "/" + intlpad2(d) + "/" + tdpad(y % 100, 2);
+			dpart = intlweekday(wd, "long") + ", " +
+				intlmonthname(mo, "long") + " " +
+				sys->sprint("%d", d) + ", " +
+				sys->sprint("%d", y);
+		else if(ds == "long")
+			dpart = intlmonthname(mo, "long") + " " +
+				sys->sprint("%d", d) + ", " +
+				sys->sprint("%d", y);
+		else if(ds == "medium")
+			dpart = intlmonthname(mo, "short") + " " +
+				sys->sprint("%d", d) + ", " +
+				sys->sprint("%d", y);
+		else
+			dpart = intlpad2(mo) + "/" + intlpad2(d) + "/" +
+				tdpad(y % 100, 2);
+		if(ts != ""){
+			h12s := h % 12;
+			if(h12s == 0) h12s = 12;
+			tpart := sys->sprint("%d", h12s) + ":" +
+				intlpad2(mi);
+			if(ts != "short")
+				tpart += ":" + intlpad2(se);
+			if(h >= 12)
+				tpart += " PM";
+			else
+				tpart += " AM";
+			dpart += ", " + tpart;
+		}
+		return dpart;
 	}
 	ys := intlstr(o, "year", "");
 	mos := intlstr(o, "month", "");
@@ -12518,18 +12587,42 @@ intlformatdate(o: ref JsRead->Obj, dv: JsRead->V): string
 	mis := intlstr(o, "minute", "");
 	ses := intlstr(o, "second", "");
 	hasTime := hs != "" || mis != "" || ses != "";
-	if(!hasDate && !hasTime){
-		ys = "numeric";
-		mos = "numeric";
-		das = "numeric";
-		hasDate = 1;
+	if(!hasDate && !hasTime && ds == "" && ts == ""){
+		tc := -1;
+		if(dv.tag == JsRead->VOBJ && dv.o.nkind == OK_PLAIN)
+			tc = dv.o.cls;
+		if(tc == TD_PTIME){
+			hs = "numeric";
+			mis = "numeric";
+			ses = "numeric";
+		}else if(tc == TD_PYM){
+			ys = "numeric";
+			mos = "numeric";
+		}else if(tc == TD_PMD){
+			mos = "numeric";
+			das = "numeric";
+		}else{
+			ys = "numeric";
+			mos = "numeric";
+			das = "numeric";
+			if(tc == TD_DATETIME || tc == TD_INSTANT ||
+			   tc == TD_ZDT){
+				hs = "numeric";
+				mis = "numeric";
+				ses = "numeric";
+			}
+		}
+		hasDate = ys != "" || mos != "" || das != "";
+		hasTime = hs != "" || mis != "" || ses != "";
 	}
 	out := "";
 	if(hasDate){
-		if(mos == "long" || mos == "short" || mos == "narrow")
-			out = intlmonthname(mo, mos) + " " + sys->sprint("%d", d) +
-				", " + sys->sprint("%d", y);
-		else{
+		if(mos == "long" || mos == "short" || mos == "narrow"){
+			out = intlmonthname(mo, mos) + " " +
+				sys->sprint("%d", d);
+			if(ys != "")
+				out += ", " + sys->sprint("%d", y);
+		}else{
 			mp := intlpad2(mo);
 			if(mos == "2-digit")
 				mp = intlpad2(mo);
@@ -12539,7 +12632,11 @@ intlformatdate(o: ref JsRead->Obj, dv: JsRead->V): string
 			if(das == "2-digit")
 				dp = intlpad2(d);
 			yp := sys->sprint("%d", y);
-			out = mp + "/" + dp + "/" + yp;
+			out = mp;
+			if(das != "")
+				out += "/" + dp;
+			if(ys != "")
+				out += "/" + yp;
 		}
 	}
 	if(hasTime){
@@ -12563,6 +12660,170 @@ intlformatdate(o: ref JsRead->Obj, dv: JsRead->V): string
 		out += t;
 	}
 	return out;
+}
+
+intlpartsdate(o: ref JsRead->Obj, dv: JsRead->V): JsRead->V
+{
+	ms := 0.0;
+	if(dv.tag == JsRead->VOBJ && dv.o.nkind == OK_DATE)
+		ms = dv.o.dval;
+	else if(dv.tag == JsRead->VOBJ && dv.o.nkind == OK_PLAIN &&
+	   dv.o.cls >= TD_PDATE && dv.o.cls <= TD_ZDT &&
+	   dv.o.cls != TD_DURATION){
+		dd := dv.o;
+		if(dd.cls == TD_INSTANT || dd.cls == TD_ZDT)
+			ms = real (dd.tsec * big 1000 +
+				big (dd.tnsec / 1000000));
+		else if(dd.cls == TD_PTIME)
+			ms = real (dd.th * 3600 + dd.tmi * 60 + dd.ts) *
+				1000.0 + real dd.tms;
+		else if(dd.cls == TD_PMD)
+			ms = real (daysfrom(1972, dd.tm, dd.td) * 86400) *
+				1000.0;
+		else if(dd.cls == TD_PYM)
+			ms = real (daysfrom(dd.ty, dd.tm, 1) * 86400) *
+				1000.0;
+		else
+			ms = real (daysfrom(dd.ty, dd.tm, dd.td) * 86400 +
+				dd.th * 3600 + dd.tmi * 60 + dd.ts) * 1000.0 +
+				real dd.tms;
+	}
+	if(dv.tag == JsRead->VOBJ && dv.o.nkind == OK_PLAIN &&
+	   (dv.o.cls == TD_INSTANT || dv.o.cls == TD_ZDT)){
+		zone := intlstr(o, "timeZone", "");
+		if(zone == "" && dv.o.cls == TD_ZDT)
+			zone = dv.o.tstr;
+		if(zone == "")
+			zone = "UTC";
+		ms = ms + real tzoffsetat(zone,
+			big tdrfloor(ms / 1000.0)) * 1000.0;
+	}
+	(y, mo, d, h, mi, se, mm, wd) := intldateparts(ms);
+	no := newlist();
+	ds := intlstr(o, "dateStyle", "");
+	ts := intlstr(o, "timeStyle", "");
+	if(ds != ""){
+		if(ds == "full")
+			intlpushpart(no, "weekday",
+				intlweekday(wd, "long"));
+		if(ds == "full" || ds == "long")
+			intlpushpart(no, "month",
+				intlmonthname(mo, "long"));
+		else if(ds == "medium")
+			intlpushpart(no, "month",
+				intlmonthname(mo, "short"));
+		else
+			intlpushpart(no, "month", sys->sprint("%d", mo));
+		if(ds == "full" || ds == "long" ||
+		   ds == "medium"){
+			if(ds == "full")
+				intlpushpart(no, "literal", ", ");
+			else
+				intlpushpart(no, "literal", " ");
+			intlpushpart(no, "day", sys->sprint("%d", d));
+			intlpushpart(no, "literal", ", ");
+			intlpushpart(no, "year", sys->sprint("%d", y));
+		}else{
+			intlpushpart(no, "literal", "/");
+			intlpushpart(no, "day", sys->sprint("%d", d));
+			intlpushpart(no, "literal", "/");
+			intlpushpart(no, "year",
+				tdpad(y % 100, 2));
+		}
+		if(ts != ""){
+			intlpushpart(no, "literal", ", ");
+			h12 := h % 12;
+			if(h12 == 0) h12 = 12;
+			intlpushpart(no, "hour",
+				sys->sprint("%d", h12));
+			intlpushpart(no, "literal", ":");
+			intlpushpart(no, "minute", intlpad2(mi));
+			if(ts != "short"){
+				intlpushpart(no, "literal", ":");
+				intlpushpart(no, "second", intlpad2(se));
+			}
+			intlpushpart(no, "literal", " ");
+			dp := "AM";
+			if(h >= 12)
+				dp = "PM";
+			intlpushpart(no, "dayPeriod", dp);
+		}
+		return mkobj(no);
+	}
+	ys := intlstr(o, "year", "");
+	mos := intlstr(o, "month", "");
+	das := intlstr(o, "day", "");
+	hs := intlstr(o, "hour", "");
+	mis := intlstr(o, "minute", "");
+	ses := intlstr(o, "second", "");
+	if(ys == "" && mos == "" && das == "" && hs == "" &&
+	   mis == "" && ses == ""){
+		tc := -1;
+		if(dv.tag == JsRead->VOBJ && dv.o.nkind == OK_PLAIN)
+			tc = dv.o.cls;
+		if(tc == TD_PTIME){
+			hs = "numeric"; mis = "numeric"; ses = "numeric";
+		}else if(tc == TD_PYM){
+			ys = "numeric"; mos = "numeric";
+		}else if(tc == TD_PMD){
+			mos = "numeric"; das = "numeric";
+		}else{
+			ys = "numeric"; mos = "numeric"; das = "numeric";
+			if(tc == TD_DATETIME || tc == TD_INSTANT ||
+			   tc == TD_ZDT){
+				hs = "numeric"; mis = "numeric";
+				ses = "numeric";
+			}
+		}
+	}
+	hasdate := ys != "" || mos != "" || das != "";
+	hastime := hs != "" || mis != "" || ses != "";
+	if(mos != ""){
+		if(mos == "long" || mos == "short" || mos == "narrow")
+			intlpushpart(no, "month", intlmonthname(mo, mos));
+		else
+			intlpushpart(no, "month", sys->sprint("%d", mo));
+		if(das != "")
+			intlpushpart(no, "literal", "/");
+	}
+	if(das != ""){
+		if(das == "2-digit")
+			intlpushpart(no, "day", intlpad2(d));
+		else
+			intlpushpart(no, "day", sys->sprint("%d", d));
+		if(ys != "")
+			intlpushpart(no, "literal", "/");
+	}
+	if(ys != ""){
+		if(ys == "2-digit")
+			intlpushpart(no, "year", intlpad2(y % 100));
+		else
+			intlpushpart(no, "year", sys->sprint("%d", y));
+	}
+	if(hastime){
+		if(hasdate)
+			intlpushpart(no, "literal", ", ");
+		h12 := h % 12;
+		if(h12 == 0) h12 = 12;
+		if(hs == "2-digit")
+			intlpushpart(no, "hour", intlpad2(h12));
+		else
+			intlpushpart(no, "hour", sys->sprint("%d", h12));
+		if(mis != ""){
+			intlpushpart(no, "literal", ":");
+			intlpushpart(no, "minute", intlpad2(mi));
+		}
+		if(ses != ""){
+			intlpushpart(no, "literal", ":");
+			intlpushpart(no, "second", intlpad2(se));
+		}
+		intlpushpart(no, "literal", " ");
+		dp2 := "AM";
+		if(h >= 12)
+			dp2 = "PM";
+		intlpushpart(no, "dayPeriod", dp2);
+	}
+	return mkobj(no);
 }
 
 # parts array builder
@@ -13796,6 +14057,12 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				y = y + 543;
 			else if(calp == "roc")
 				y = y - 1911;
+			oy := y;
+			oreg := mo;
+			oisl := 0;
+			if(calp == "hebrew" || calp == "chinese" ||
+			   calp == "dangi")
+				(oreg, oisl) = tchregof(calp, y, mo);
 			h := o.th; mi := o.tmi; se := o.ts;
 			ms := o.tms; us := o.tus; ns := o.tns;
 			v := getprop(x, "year"); if(v.tag != JsRead->VUNDEF) y = tdint(v);
@@ -13804,6 +14071,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if((ecv.tag != JsRead->VUNDEF) !=
 			   (ecy.tag != JsRead->VUNDEF))
 				typethrow("era and eraYear must be provided together");
+			if((calp == "chinese" || calp == "dangi") &&
+			   (ecv.tag != JsRead->VUNDEF ||
+			    ecy.tag != JsRead->VUNDEF))
+				typethrow("calendar does not support eras");
 			if(ecv.tag == JsRead->VSTR && ecy.tag != JsRead->VUNDEF)
 				y = tderatocal(ecv.s, tdint(ecy), calp);
 			v = getprop(x, "month"); if(v.tag != JsRead->VUNDEF) mo = tdint(v);
@@ -13811,6 +14082,19 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(getprop(x, "month").tag != JsRead->VUNDEF &&
 			   tdmonthcode(x) > 0 && tdcodeof(calp, y, x) != mo)
 				errthrow(E_RANGE, "month and monthCode conflict");
+			if(getprop(x, "month").tag == JsRead->VUNDEF &&
+			   tdmonthcode(x) <= 0 && y != oy &&
+			   (calp == "hebrew" || calp == "chinese" ||
+			    calp == "dangi")){
+				nm := tchnumof(calp, y, oreg, oisl);
+				if(nm == 0){
+					if(tdreject != 0)
+						errthrow(E_RANGE,
+						  "leap month does not exist");
+					nm = tdmissmonth(calp, y, oreg);
+				}
+				mo = nm;
+			}
 			v = getprop(x, "day"); if(v.tag != JsRead->VUNDEF) d = tdint(v);
 			if(tdcalreal(calp) == 1){
 				mnc := tdcalmonthsy(calp, y);
@@ -14051,6 +14335,13 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				lo.ty = lo.ty + 543;
 			else if(calz == "roc")
 				lo.ty = lo.ty - 1911;
+			oyz := lo.ty;
+			oregz := lo.tm;
+			oislz := 0;
+			if(calz == "hebrew" || calz == "chinese" ||
+			   calz == "dangi")
+				(oregz, oislz) = tchregof(calz, lo.ty,
+					lo.tm);
 			lo.th = o.th; lo.tmi = o.tmi; lo.ts = o.ts;
 			lo.tms = o.tms; lo.tus = o.tus; lo.tns = o.tns;
 			if(x.tag == JsRead->VOBJ){
@@ -14060,6 +14351,11 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				if((ezv.tag != JsRead->VUNDEF) !=
 				   (ezy.tag != JsRead->VUNDEF))
 					typethrow("era and eraYear must be provided together");
+				if((calz == "chinese" ||
+				    calz == "dangi") &&
+				   (ezv.tag != JsRead->VUNDEF ||
+				    ezy.tag != JsRead->VUNDEF))
+					typethrow("calendar does not support eras");
 				if(ezv.tag == JsRead->VSTR && ezy.tag != JsRead->VUNDEF)
 					lo.ty = tderatocal(ezv.s, tdint(ezy), calz);
 				v = getprop(x, "month"); if(v.tag != JsRead->VUNDEF) lo.tm = tdint(v);
@@ -14068,6 +14364,21 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				   tdmonthcode(x) > 0 &&
 				   tdcodeof(calz, lo.ty, x) != lo.tm)
 					errthrow(E_RANGE, "month and monthCode conflict");
+				if(getprop(x, "month").tag ==
+				   JsRead->VUNDEF && tdmonthcode(x) <= 0 &&
+				   lo.ty != oyz && (calz == "hebrew" ||
+				   calz == "chinese" || calz == "dangi")){
+					nmz := tchnumof(calz, lo.ty,
+						oregz, oislz);
+					if(nmz == 0){
+						if(tdreject != 0)
+							errthrow(E_RANGE,
+							"leap month does not exist");
+						nmz = tdmissmonth(calz,
+							lo.ty, oregz);
+					}
+					lo.tm = nmz;
+				}
 				v = getprop(x, "day"); if(v.tag != JsRead->VUNDEF) lo.td = tdint(v);
 				v = getprop(x, "hour"); if(v.tag != JsRead->VUNDEF) lo.th = tdint(v);
 				v = getprop(x, "minute"); if(v.tag != JsRead->VUNDEF) lo.tmi = tdint(v);
@@ -14256,6 +14567,26 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					mo = tdmonthcode(x);
 				refd := 1;
 				if(tdcalreal(caly) == 1){
+					if(mv.tag == JsRead->VUNDEF &&
+					   tdmonthcode(x) > 0 &&
+					   (caly == "hebrew" ||
+					    caly == "chinese" ||
+					    caly == "dangi")){
+						regm := tdmonthcode(x);
+						islm := tdmonthcode_isL(x);
+						nmm := tchnumof(caly, y,
+							regm, islm);
+						if(nmm == 0){
+							if(tdreject != 0)
+								errthrow(
+								  E_RANGE,
+								  "leap month does not exist");
+							nmm = tdmissmonth(
+								caly, y,
+								regm);
+						}
+						mo = nmm;
+					}
 					(iy, im, id) := tdc2i(caly, y, mo, 1);
 					y = iy; mo = im; refd = id;
 				}
@@ -14320,6 +14651,12 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				y = y + 543;
 			else if(calp == "roc")
 				y = y - 1911;
+			oyp := y;
+			oregp := mo;
+			oislp := 0;
+			if(calp == "hebrew" || calp == "chinese" ||
+			   calp == "dangi")
+				(oregp, oislp) = tchregof(calp, y, mo);
 			if(x.tag == JsRead->VOBJ){
 				v := getprop(x, "year");
 				if(v.tag != JsRead->VUNDEF) y = tdint(v);
@@ -14328,6 +14665,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				if((epv.tag != JsRead->VUNDEF) !=
 				   (epy.tag != JsRead->VUNDEF))
 					typethrow("era and eraYear must be provided together");
+				if((calp == "chinese" || calp == "dangi") &&
+				   (epv.tag != JsRead->VUNDEF ||
+				    epy.tag != JsRead->VUNDEF))
+					typethrow("calendar does not support eras");
 				if(epv.tag == JsRead->VSTR && epy.tag != JsRead->VUNDEF)
 					y = tderatocal(epv.s, tdint(epy), calp);
 				v = getprop(x, "month");
@@ -14336,6 +14677,21 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				if(v.tag != JsRead->VUNDEF && tdmonthcode(x) > 0 &&
 				   tdcodeof(calp, y, x) != mo)
 					errthrow(E_RANGE, "month and monthCode conflict");
+				if(v.tag == JsRead->VUNDEF &&
+				   tdmonthcode(x) <= 0 && y != oyp &&
+				   (calp == "hebrew" || calp == "chinese" ||
+				    calp == "dangi")){
+					nmp := tchnumof(calp, y, oregp,
+						oislp);
+					if(nmp == 0){
+						if(tdreject != 0)
+							errthrow(E_RANGE,
+							"leap month does not exist");
+						nmp = tdmissmonth(calp,
+							y, oregp);
+					}
+					mo = nmp;
+				}
 			}
 			if(tdcalreal(calp) == 1){
 				(iy, im, id) := tdc2i(calp, y, mo, refd);
@@ -15257,6 +15613,12 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				y = y + 543;
 			else if(calw == "roc")
 				y = y - 1911;
+			oy := y;
+			oreg := mo;
+			oisl := 0;
+			if(calw == "hebrew" || calw == "chinese" ||
+			   calw == "dangi")
+				(oreg, oisl) = tchregof(calw, y, mo);
 			yv := getprop(x, "year");
 			if(yv.tag != JsRead->VUNDEF)
 				y = tdint(yv);
@@ -15265,6 +15627,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if((ewv.tag != JsRead->VUNDEF) !=
 			   (eyw.tag != JsRead->VUNDEF))
 				typethrow("era and eraYear must be provided together");
+			if((calw == "chinese" || calw == "dangi") &&
+			   (ewv.tag != JsRead->VUNDEF ||
+			    eyw.tag != JsRead->VUNDEF))
+				typethrow("calendar does not support eras");
 			if(ewv.tag == JsRead->VSTR && eyw.tag != JsRead->VUNDEF)
 				y = tderatocal(ewv.s, tdint(eyw), calw);
 			mv := getprop(x, "month");
@@ -15275,6 +15641,18 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(mv.tag != JsRead->VUNDEF && tdmonthcode(x) > 0 &&
 			   tdcodeof(calw, y, x) != mo)
 				errthrow(E_RANGE, "month and monthCode conflict");
+			if(mv.tag == JsRead->VUNDEF && tdmonthcode(x) <= 0 &&
+			   y != oy && (calw == "hebrew" ||
+			   calw == "chinese" || calw == "dangi")){
+				nm := tchnumof(calw, y, oreg, oisl);
+				if(nm == 0){
+					if(tdreject != 0)
+						errthrow(E_RANGE,
+						  "leap month does not exist");
+					nm = tdmissmonth(calw, y, oreg);
+				}
+				mo = nm;
+			}
 			dv := getprop(x, "day");
 			if(dv.tag != JsRead->VUNDEF)
 				d = tdint(dv);
@@ -15487,7 +15865,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					a.tms == b.tms && a.tus == b.tus && a.tns == b.tns);
 			if(a.cls == TD_ZDT)
 				return mkbool(a.tsec == b.tsec && a.tnsec == b.tnsec &&
-					a.tstr == b.tstr);
+					tzeq(a.tstr, b.tstr));
 			if(a.cls == TD_PYM)
 				return mkbool(a.ty == b.ty && a.tm == b.tm);
 			if(a.cls == TD_PMD)
@@ -15818,28 +16196,17 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 							typethrow("conflicting options");
 				}
 			}
-			if(o.cls == TD_PDATE)
-				return mkstr(tdfmtdate(o.ty, o.tm, o.td));
-			if(o.cls == TD_DATETIME)
-				return mkstr(tdtimedate(o));
-			if(o.cls == TD_PTIME)
-				return mkstr(tdtimestr(o));
 			if(o.cls == TD_DURATION)
 				return mkstr(tddurstr(o));
-			if(o.cls == TD_INSTANT)
-				return mkstr(tdinstant_str(o.tsec, o.tnsec));
-			if(o.cls == TD_PYM)
-				return mkstr(tdyearstr(o.ty) + "-" + tdpad(o.tm, 2));
-			if(o.cls == TD_PMD)
-				return mkstr(tdpad(o.tm, 2) + "-" + tdpad(o.td, 2));
-			if(o.cls == TD_ZDT){
-				out := tdtimedate(o) +
-					tzoffstr(tzoffsetat(o.tstr, o.tsec));
-				if(len o.tstr > 0 && o.tstr[0] != '+' && o.tstr[0] != '-')
-					out += "[" + o.tstr + "]";
-				return mkstr(out);
-			}
-			return mkundef();
+			la := argat(argv, 0);
+			lb := argat(argv, 1);
+			da := array[2] of JsRead->V;
+			da[0] = la; da[1] = lb;
+			dv := constructv(g, rr, mknative(N_DTF_CTOR),
+				mkundef(), da);
+			if(dv.tag != JsRead->VOBJ || dv.o.nkind != OK_PLAIN)
+				typethrow("DateTimeFormat constructor failed");
+			return mkstr(intlformatdate(dv.o, recv));
 		}
 		if(id == N_TD_VALUEOF)
 			typethrow("valueOf is not supported on Temporal types");
@@ -16325,18 +16692,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				return intlpartsnum(intlthis(recv, IN_NF), argat(argv, 0));
 			if(id == N_DTF_PARTS){
 				o := intlthis(recv, IN_DTF);
-				dv := argat(argv, 0);
-				ms := nowms();
-				if(dv.tag == JsRead->VOBJ && dv.o.nkind == OK_DATE)
-					ms = dv.o.dval;
-				(y, mo, d, h, mi, se, mm, wd) := dateparts(ms);
-				no := newlist();
-				intlpushpart(no, "month", sys->sprint("%d", mo));
-				intlpushpart(no, "literal", "/");
-				intlpushpart(no, "day", sys->sprint("%d", d));
-				intlpushpart(no, "literal", "/");
-				intlpushpart(no, "year", sys->sprint("%d", y));
-				return mkobj(no);
+				return intlpartsdate(o, argat(argv, 0));
 			}
 			if(id == N_NF_PARTS){
 				o := intlthis(recv, IN_NF);
