@@ -15429,6 +15429,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if((o.off & 33) != 0)
 			from = o.nelem;
 		(st, en) := rxfind(text, from);
+		if((o.off & 32) != 0 && st != from)
+			st = -1;
 		if(st >= 0){
 			rxinput = text;
 			rxlast = text[st:en];
@@ -23704,6 +23706,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				   pv2.o.nkind == OK_ACCESSOR &&
 				   !(pv2.o.sfn.tag == JsRead->VFUNC ||
 				     pv2.o.sfn.tag == VNATIVE))
+					typethrow("lastIndex is not writable");
+				if((pfget(recv.o, "lastIndex") &
+				    P_NONWRITE) != 0)
 					typethrow("lastIndex is not writable");
 			}
 			setprop(recv, "lastIndex", prev);
