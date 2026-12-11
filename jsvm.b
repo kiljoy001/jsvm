@@ -353,6 +353,7 @@ rxinput: string;
 rxlast: string;
 rxlastparen: string;
 rxleft: string;
+textcap: string;
 rxright: string;
 temporalns: ref JsRead->Obj;
 objproto: ref JsRead->Obj;
@@ -13720,28 +13721,130 @@ rxisrx(v: JsRead->V): int
 	return v.tag == JsRead->VOBJ && v.o.nkind == OK_REGEX;
 }
 
-rxapply(repl: JsRead->V, matched: string): string
+# getcapture: captured text for group id, -1 if the group did not match
+rxsubst(rep: string, matched: string, pre: string, post: string): string
 {
-	if(repl.tag == JsRead->VFUNC || repl.tag == VNATIVE){
-		one := array[1] of JsRead->V;
-		one[0] = mkstr(matched);
-		return strval(callv(curg, currr, repl, mkundef(), one));
-	}
-	t := strval(repl);
 	out := "";
-	for(i := 0; i < len t; i++){
-		if(t[i] == '$' && i + 1 < len t && t[i+1] == '&'){
-			out += matched;
+	i := 0;
+	while(i < len rep){
+		c := rep[i];
+		if(c != '$'){
+			out += rep[i:i+1];
 			i++;
-		}else
-			out += t[i:i+1];
+			continue;
+		}
+		if(i + 1 >= len rep){
+			out += "$";
+			i++;
+			continue;
+		}
+		d := rep[i+1];
+		if(d == '$'){
+			out += "$";
+			i += 2;
+		}else if(d == '&'){
+			out += matched;
+			i += 2;
+		}else if(d == '`'){
+			out += pre;
+			i += 2;
+		}else if(d == 39){
+			out += post;
+			i += 2;
+		}else if(d >= '1' && d <= '9'){
+			g := int d - '0';
+			j := i + 2;
+			if(j < len rep && rep[j] >= '0' && rep[j] <= '9'){
+				g2 := g * 10 + int rep[j] - '0';
+				if(g2 < rxng){
+					g = g2;
+					j++;
+				}
+			}
+			if(g < rxng && g < 64 && rxsave[g] >= 0 &&
+			   rxend[g] >= rxsave[g])
+				out += textcap[rxsave[g]:rxend[g]];
+			i = j;
+		}else if(d == '<'){
+			j := i + 2;
+			nm := "";
+			while(j < len rep && rep[j] != '>'){
+				nm += rep[j:j+1];
+				j++;
+			}
+			if(j < len rep){
+				gb := -1;
+				for(gg := 1; gg < rxng && gg < 64; gg++)
+					if(rxgnames[gg] == nm)
+						gb = gg;
+				if(gb >= 0 && rxsave[gb] >= 0 &&
+				   rxend[gb] >= rxsave[gb])
+					out += textcap[rxsave[gb]:rxend[gb]];
+				j++;
+			}else{
+				out += "$";
+				j = i + 1;
+			}
+			i = j;
+		}else{
+			out += "$";
+			i++;
+		}
 	}
 	return out;
+}
+
+rxapply(repl: JsRead->V, matched: string, off: int): string
+{
+	textcap = rxinput;
+	if(repl.tag == JsRead->VFUNC || repl.tag == VNATIVE){
+		n := 3;
+		for(gn1 := 1; gn1 < rxng && gn1 < 64; gn1++)
+			n++;
+		hasn := 0;
+		for(gn2 := 1; gn2 < rxng && gn2 < 64; gn2++)
+			if(rxgnames[gn2] != "")
+				hasn = 1;
+		if(hasn != 0)
+			n++;
+		args := array[n] of JsRead->V;
+		args[0] = mkstr(matched);
+		k := 1;
+		for(gn3 := 1; gn3 < rxng && gn3 < 64; gn3++){
+			if(rxsave[gn3] >= 0 && rxend[gn3] >= rxsave[gn3])
+				args[k] = mkstr(textcap[rxsave[gn3]:rxend[gn3]]);
+			else
+				args[k] = mkundef();
+			k++;
+		}
+		args[k] = mkint(off);
+		k++;
+		args[k] = mkstr(textcap);
+		k++;
+		if(hasn != 0){
+			gob := ref JsRead->Obj;
+			gob.nkind = OK_PLAIN;
+			for(gn4 := 1; gn4 < rxng && gn4 < 64; gn4++){
+				if(rxgnames[gn4] == "")
+					continue;
+				if(rxsave[gn4] >= 0 && rxend[gn4] >= rxsave[gn4])
+					setplain(gob, rxgnames[gn4],
+						mkstr(textcap[rxsave[gn4]:rxend[gn4]]));
+				else
+					setplain(gob, rxgnames[gn4], mkundef());
+			}
+			args[k] = mkobj(gob);
+		}
+		return strval(callv(curg, currr, repl, mkundef(), args));
+	}
+	return rxsubst(strval(repl), matched,
+		rxinput[0:off], rxinput[off+len matched:]);
 }
 
 rxreplace(text: string, rv: JsRead->V, repl: JsRead->V, forceglobal: int): string
 {
 	o := rv.o;
+	rxinput = text;
 	rxparse(o.boxed, o.off);
 	global := forceglobal != 0 || (o.off & 1) != 0;
 	out := "";
@@ -13751,7 +13854,7 @@ rxreplace(text: string, rv: JsRead->V, repl: JsRead->V, forceglobal: int): strin
 		if(st < 0)
 			break;
 		out += text[cur:st];
-		out += rxapply(repl, text[st:en]);
+		out += rxapply(repl, text[st:en], st);
 		if(en > st)
 			cur = en;
 		else{
