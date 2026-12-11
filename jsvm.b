@@ -13139,6 +13139,19 @@ rxparse_seq(pat: string): int
 	while(i < len pat){
 		c := int pat[i];
 		if(c == '\\' && i + 1 < len pat){
+			if(pat[i+1] >= '1' && pat[i+1] <= '9' &&
+			   (i + 2 >= len pat || pat[i+2] < '0' || pat[i+2] > '9')){
+				dg := int pat[i+1] - '0';
+				rxadd(11, 0, 0, "", 1, 1);
+				rxoff[rxn-1] = dg;
+				i += 2;
+				(mnq, mxq, niq, lzq) := rxquant2(pat, i);
+				i = niq;
+				rxmin[rxn-1] = mnq;
+				rxmax[rxn-1] = mxq;
+				rxlazy[rxn-1] = lzq;
+				continue;
+			}
 			i++;
 			e := int pat[i];
 			if((e == 'p' || e == 'P') &&
@@ -13463,6 +13476,23 @@ rxmatchat(text: string, pos: int, ai: int): int
 	k := rxkind[ai];
 	mn := rxmin[ai];
 	mx := rxmax[ai];
+	if(k == 11){
+		gidb := rxoff[ai];
+		sb := -1;
+		eb := -1;
+		if(gidb >= 0 && gidb < 64){
+			sb = rxsave[gidb];
+			eb = rxend[gidb];
+		}
+		lnb := 0;
+		if(sb >= 0 && eb >= sb)
+			lnb = eb - sb;
+		if(pos + lnb > len text)
+			return -1;
+		if(lnb > 0 && text[pos:pos+lnb] != text[sb:eb])
+			return -1;
+		return rxmatchat(text, pos + lnb, ai + 1);
+	}
 	if(k == 9){
 		gid9 := rxoff[ai];
 		if(gid9 >= 0 && gid9 < 64){
