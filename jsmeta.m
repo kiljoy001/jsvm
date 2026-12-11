@@ -1,10 +1,10 @@
 JsMeta: module
 {
 	PATH:	con "/dis/jsmeta.dis";
-	AtomEnd:	con 230;
-	NOps:	con 267;
-	TempStart:	con 182;
-	TempEnd:	con 201;
+	AtomEnd:	con 231;
+	NOps:	con 269;
+	TempStart:	con 184;
+	TempEnd:	con 203;
 	init:	fn();
 	atom:	fn(i: int): string;
 	opname:	fn(i: int): string;

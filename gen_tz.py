@@ -88,10 +88,12 @@ def main():
             path = os.path.join(root, name)
             rel = os.path.relpath(path, src)
             top = rel.split(os.sep)[0]
-            if top not in ("Africa", "America", "Antarctica", "Arctic",
-                           "Asia", "Atlantic", "Australia", "Brazil",
-                           "Canada", "Chile", "Etc", "Europe", "Indian",
-                           "Mexico", "Pacific", "US"):
+            toplevel = os.sep not in rel
+            if not toplevel and top not in (
+                    "Africa", "America", "Antarctica", "Arctic",
+                    "Asia", "Atlantic", "Australia", "Brazil",
+                    "Canada", "Chile", "Etc", "Europe", "Indian",
+                    "Mexico", "Pacific", "US"):
                 continue
             if name.endswith((".tab", ".list", ".zi")) or name in (
                     "iso3166.tab", "zone.tab", "zone1970.tab"):

@@ -231,6 +231,7 @@ addobj(r: ref R, o: ref Obj)
 getfunc(r: ref R): ref Func
 {
 	f := ref Func;
+	f.rr = r;
 	f.flags = u16(r);
 	f.jsmode = u8(r);
 	f.name = getatom(r);
@@ -449,27 +450,33 @@ getmodule(r: ref R): ref Mod
 	}
 	ne := leb(r);
 	t: int;
+	m.exports = array[ne] of Export;
 	for(i = 0; i < ne; i++){
 		t = u8(r);
-		if(t == 0)	# JS_EXPORT_TYPE_LOCAL
-			leb(r);
-		else{
-			leb(r);
-			getatom(r);
+		if(t == 0){	# JS_EXPORT_TYPE_LOCAL
+			m.exports[i].kind = 0;
+			m.exports[i].vidx = leb(r);
+			m.exports[i].name = getatom(r);
+		}else{
+			m.exports[i].kind = 1;
+			m.exports[i].req = leb(r);
+			m.exports[i].local = getatom(r);
+			m.exports[i].name = getatom(r);
 		}
-		getatom(r);
 	}
 	m.nexport = ne;
 	ns := leb(r);
+	m.stars = array[ns] of int;
 	for(i = 0; i < ns; i++)
-		leb(r);
+		m.stars[i] = leb(r);
 	m.nstar = ns;
 	ni := leb(r);
+	m.imports = array[ni] of Import;
 	for(i = 0; i < ni; i++){
-		leb(r);
-		u8(r);
-		getatom(r);
-		leb(r);
+		m.imports[i].vidx = leb(r);
+		m.imports[i].isstar = u8(r);
+		m.imports[i].name = getatom(r);
+		m.imports[i].req = leb(r);
 	}
 	m.nimport = ni;
 	m.tla = u8(r);

@@ -35,9 +35,27 @@ Big: adt {
 	bytes:	array of byte;
 };
 
+Export: adt {
+	name:	string;
+	kind:	int;
+	vidx:	int;
+	req:	int;
+	local:	string;
+};
+
+Import: adt {
+	vidx:	int;
+	isstar:	int;
+	name:	string;
+	req:	int;
+};
+
 Mod: adt {
 	name:	string;
 	reqs:	array of Prop;
+	exports:	array of Export;
+	imports:	array of Import;
+	stars:	array of int;
 	nexport:	int;
 	nstar:	int;
 	nimport:	int;
@@ -79,6 +97,9 @@ Obj: adt {
 	nullproto:	int;	# Object.create(null): no Object.prototype
 	gfn:	V;		# accessor getter
 	sfn:	V;		# accessor setter
+	cell:	ref Obj;	# live-binding cell for module exports
+	isbind:	int;		# namespace property is a live binding
+	isns:	int;		# module namespace exotic object
 };
 
 Func: adt {
@@ -99,6 +120,7 @@ Func: adt {
 	filename:	string;
 	props:	array of Prop;
 	nprop:	int;
+	rr:	ref R;		# atom/object table this code was decoded from
 };
 
 V: adt {

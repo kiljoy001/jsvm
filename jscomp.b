@@ -33,7 +33,9 @@ NK_INDEX, NK_UN, NK_PRE, NK_POST, NK_BIN, NK_LOGIC, NK_ASSIGN,
 NK_COND, NK_SEQ, NK_VAR, NK_DECL, NK_FUNCDECL, NK_IF, NK_WHILE,
 NK_DOWHILE, NK_FOR, NK_FORIN, NK_BLOCK, NK_RETURN, NK_BREAK,
 NK_CONTINUE, NK_THROW, NK_TRY, NK_EMPTY, NK_PROGRAM, NK_SWITCH,
-NK_CASE, NK_LABEL: con iota;
+NK_CASE, NK_LABEL, NK_DIMPORT, NK_ARROW, NK_CLASS, NK_CELT,
+NK_CLASSDECL, NK_SUPERCALL, NK_FIELDINIT, NK_GETTHIS,
+NK_SUPER, NK_NEWTARGET, NK_PRIVMEMBER: con iota;
 
 Node: adt {
 	k:	int;
@@ -101,6 +103,14 @@ ntok: int;
 tp: int;
 perr: string;
 srcs: string;
+# capabilities inherited by eval code: 0x40 new.target, 0x80 super(),
+# 0x100 super.prop, 0x200 arguments
+evallow: int;
+evalinit: int;
+evalhomev: JsRead->V;
+evalsuperv: JsRead->V;
+has_evalhome: int;
+has_evalsuper: int;
 
 isalpha(c: int): int
 {
@@ -526,6 +536,14 @@ parseStatement(): ref Node
 			semi();
 			return mknode(NK_EMPTY);
 		}
+		if(t.s == "class" && tp + 1 < ntok &&
+		   toks[tp+1].k == TK_ID){
+			cn := parseClass();
+			d := mknode(NK_CLASSDECL);
+			d.s = cn.s;
+			d.a = cn;
+			return d;
+		}
 		# label?
 		if(tp + 1 < ntok && toks[tp+1].k == TK_PUNC && toks[tp+1].s == ":"){
 			lab := t.s;
@@ -604,6 +622,138 @@ parseParams(): (ref Node, array of ref Node)
 	}
 	expectp(")");
 	return (nil, params);
+}
+
+# class body element kinds (NK_CELT.iv)
+CE_STATIC: con 1;
+CE_KINDMASK: con 6;	# 0 method, 2 getter, 4 setter
+CE_COMPUTED: con 8;
+CE_FIELD: con 16;
+CE_PRIVATE: con 32;
+CE_GEN: con 64;
+CE_ASYNC: con 128;
+CE_SBLOCK: con 256;
+
+parseClassElement(): ref Node
+{
+	staticf := 0;
+	kind := 0;
+	gen := 0;
+	asyncf := 0;
+	if(ideq("static")){
+		# `static` is a member name when followed by a call or initializer
+		nm := "";
+		if(tp + 1 < ntok)
+			nm = toks[tp+1].s;
+		if(nm == "(" || nm == "=" || nm == ";" || nm == "}"){
+			# plain member named static
+		}else{
+			tp++;
+			staticf = 1;
+			if(punc("{")){
+				e := mknode(NK_CELT);
+				e.iv = CE_STATIC | CE_SBLOCK;
+				e.a = parseBlock();
+				return e;
+			}
+		}
+	}
+	if(ideq("async")){
+		nm := "";
+		if(tp + 1 < ntok)
+			nm = toks[tp+1].s;
+		if(nm != "(" && nm != "=" && nm != ";"){
+			tp++;
+			asyncf = 1;
+		}
+	}
+	if(ideq("get") || ideq("set")){
+		nm := "";
+		if(tp + 1 < ntok)
+			nm = toks[tp+1].s;
+		if(nm != "(" && nm != "=" && nm != ";"){
+			if(ideq("get"))
+				kind = 2;
+			else
+				kind = 4;
+			tp++;
+		}
+	}
+	if(punc("*")){
+		tp++;
+		gen = 1;
+	}
+	e := mknode(NK_CELT);
+	e.iv = staticf | kind | (gen << 6) | (asyncf << 7);
+	if(punc("[")){
+		tp++;
+		e.iv = e.iv | CE_COMPUTED;
+		e.a = parseAssign();
+		expectp("]");
+		e.s = "";
+	}else if(punc("#")){
+		tp++;
+		nm := expectid();
+		e.iv = e.iv | CE_PRIVATE;
+		e.s = "#" + nm;
+	}else{
+		t := cur();
+		if(t.k == TK_ID || t.k == TK_STR || t.k == TK_NUM){
+			e.s = t.s;
+			tp++;
+		}else{
+			perr = "expected class element name";
+			return nil;
+		}
+	}
+	if(punc("(")){
+		expectp("(");
+		(nil3, params) := parseParams();
+		body := parseBlock();
+		mfn := mknode(NK_FUNC);
+		mfn.s = e.s;
+		mfn.kids = params;
+		mfn.n = len params;
+		mfn.a = body;
+		e.b = mfn;
+	}else{
+		e.iv = e.iv | CE_FIELD;
+		if(eatp("="))
+			e.b = parseAssign();
+		semi();
+	}
+	return e;
+}
+
+parseClass(): ref Node
+{
+	tp++;	# class
+	n := mknode(NK_CLASS);
+	n.s = "";
+	if(cur().k == TK_ID && !ideq("extends") && !punc("{")){
+		n.s = cur().s;
+		tp++;
+	}
+	if(ideq("extends")){
+		tp++;
+		n.a = parseAssign();
+	}
+	expectp("{");
+	els: array of ref Node = nil;
+	ne := 0;
+	while(perr == "" && tp < ntok && !punc("}")){
+		if(eatp(";"))
+			continue;
+		e := parseClassElement();
+		if(e == nil)
+			break;
+		els = listadd(els, ne, e);
+		ne++;
+	}
+	expectp("}");
+	n.kids = els;
+	n.n = ne;
+	return n;
 }
 
 parseIf(): ref Node
@@ -833,10 +983,41 @@ assignop(s: string): int
 		s == "&&=" || s == "||=" || s == "??=";
 }
 
+mkarrow(params: array of ref Node, np: int, body: ref Node,
+        isexpr: int): ref Node
+{
+	n := mknode(NK_ARROW);
+	n.kids = params;
+	n.n = np;
+	n.a = body;
+	if(isexpr != 0)
+		n.s = "expr";
+	else
+		n.s = "block";
+	return n;
+}
+
 parseAssign(): ref Node
 {
 	left := parseConditional();
 	if(left == nil || perr != "") return left;
+	if(punc("=>")){
+		tp++;
+		params: array of ref Node = nil;
+		if(left.k != NK_IDENT){
+			perr = "invalid arrow parameter";
+			return left;
+		}
+		params = listadd(params, 0, left);
+		body: ref Node;
+		isexpr := 1;
+		if(punc("{")){
+			isexpr = 0;
+			body = parseBlock();
+		}else
+			body = parseAssign();
+		return mkarrow(params, 1, body, isexpr);
+	}
 	if(punc("?") || !(cur().k == TK_PUNC && assignop(cur().s)))
 		return left;
 	op := cur().s;
@@ -933,6 +1114,12 @@ parseUnary(): ref Node
 	}
 	if(t.k == TK_ID && t.s == "new"){
 		tp++;
+		if(punc(".") && tp + 1 < ntok && toks[tp+1].s == "target"){
+			if((evallow & 16r40) == 0)
+				perr = "SyntaxError: new.target not allowed";
+			tp += 2;
+			return mknode(NK_NEWTARGET);
+		}
 		n := mknode(NK_NEW);
 		n.a = parseUnary();
 		# if parseUnary already consumed a call, fold it
@@ -953,6 +1140,15 @@ parsePostfix(e: ref Node): ref Node
 		if(e == nil) return e;
 		if(punc(".") || punc("?.")){
 			tp++;
+			if(punc("#")){
+				tp++;
+				nm := expectid();
+				n := mknode(NK_PRIVMEMBER);
+				n.a = e;
+				n.s = "#" + nm;
+				e = n;
+				continue;
+			}
 			name := expectid();
 			n := mknode(NK_MEMBER);
 			n.a = e;
@@ -1024,6 +1220,24 @@ parsePrimary(): ref Node
 		if(t.s == "null"){ tp++; return mknode(NK_NULL); }
 		if(t.s == "true"){ tp++; return mknode(NK_TRUE); }
 		if(t.s == "false"){ tp++; return mknode(NK_FALSE); }
+		if(t.s == "class")
+			return parseClass();
+		if(t.s == "super"){
+			if((evallow & 16r180) == 0)
+				perr = "SyntaxError: super not allowed";
+			tp++;
+			return mknode(NK_SUPER);
+		}
+		if(t.s == "import"){
+			tp++;
+			expectp("(");
+			n := mknode(NK_DIMPORT);
+			n.a = parseAssign();
+			if(eatp(","))
+				n.b = parseAssign();
+			expectp(")");
+			return n;
+		}
 		if(t.s == "function"){
 			tp++;
 			name := "";
@@ -1041,10 +1255,56 @@ parsePrimary(): ref Node
 			n.a = body;
 			return n;
 		}
+		if(t.s == "arguments" && evalinit != 0)
+			perr = "SyntaxError: arguments not allowed here";
 		tp++;
 		return mkid(t.s);
 	}
+	if(punc("#")){
+		tp++;
+		nm := expectid();
+		id := mknode(NK_IDENT);
+		id.s = "#" + nm;
+		return id;
+	}
 	if(punc("(")){
+		# look ahead for an arrow parameter list
+		save := tp;
+		savd := perr;
+		tp++;
+		params: array of ref Node = nil;
+		np := 0;
+		ok := 1;
+		while(tp < ntok && !punc(")")){
+			if(cur().k != TK_ID){
+				ok = 0;
+				break;
+			}
+			params = listadd(params, np, mkid(cur().s));
+			np++;
+			tp++;
+			if(punc(",")){
+				tp++;
+				continue;
+			}
+			break;
+		}
+		if(ok && tp < ntok && punc(")")){
+			tp++;
+			if(punc("=>")){
+				tp++;
+				isexpr := 1;
+				body: ref Node;
+				if(punc("{")){
+					isexpr = 0;
+					body = parseBlock();
+				}else
+					body = parseAssign();
+				return mkarrow(params, np, body, isexpr);
+			}
+		}
+		tp = save;
+		perr = savd;
 		tp++;
 		e := parseExpr();
 		expectp(")");
@@ -1107,7 +1367,7 @@ parsePrimary(): ref Node
 # opcode lookup by name
 opnum(name: string): int
 {
-	for(i := 0; i < 248; i++)
+	for(i := 0; i < 256; i++)
 		if(meta->opname(i) == name)
 			return i;
 	return -1;
@@ -1139,6 +1399,8 @@ CC: adt {
 	ncp:	int;
 	strict:	int;
 	direct:	int;
+	isarrow:	int;
+	thislocal:	int;
 	t0:	int;
 	t1:	int;
 	t2:	int;
@@ -1151,6 +1413,9 @@ CC: adt {
 	err:	string;
 	lits:	array of ref Node;
 	nlit:	int;
+	pnames:	array of string;
+	pkinds:	array of int;
+	np:	int;
 };
 
 ccnew(parent: ref CC): ref CC
@@ -1166,6 +1431,8 @@ ccnew(parent: ref CC): ref CC
 	c.cp = array[8] of JsRead->V;
 	c.strict = 0;
 	c.direct = 0;
+	c.isarrow = 0;
+	c.thislocal = -1;
 	c.t0 = addvar(c, " <t0>");
 	c.t1 = addvar(c, " <t1>");
 	c.t2 = addvar(c, " <t2>");
@@ -1175,6 +1442,9 @@ ccnew(parent: ref CC): ref CC
 	c.blockdepth = 0;
 	c.lexnames = nil;
 	c.nlex = 0;
+	c.pnames = nil;
+	c.pkinds = nil;
+	c.np = 0;
 	c.err = "";
 	return c;
 }
@@ -1352,6 +1622,9 @@ collectDecls(c: ref CC, n: ref Node)
 			}
 	NK_FUNCDECL =>
 		addvar(c, n.s);
+	NK_CLASSDECL =>
+		addvar(c, n.s);
+		marklex(c, n.s);
 	NK_BLOCK or NK_PROGRAM =>
 		for(i := 0; i < n.n; i++)
 			collectDecls(c, n.kids[i]);
@@ -1379,6 +1652,36 @@ collectDecls(c: ref CC, n: ref Node)
 		for(i := 0; i < n.n; i++)
 			collectDecls(c, n.kids[i]);
 	}
+}
+
+# private-name kind: 1 field, 2 method, 3 getter, 4 setter
+pkind(c: ref CC, name: string): int
+{
+	for(q := c; q != nil; q = q.parent)
+		for(i := 0; i < q.np; i++)
+			if(q.pnames[i] == name)
+				return q.pkinds[i];
+	return 0;
+}
+
+addpname(c: ref CC, name: string, kind: int)
+{
+	for(i := 0; i < c.np; i++)
+		if(c.pnames[i] == name){
+			c.pkinds[i] = kind;
+			return;
+		}
+	na := array[c.np + 1] of string;
+	nk := array[c.np + 1] of int;
+	for(i = 0; i < c.np; i++){
+		na[i] = c.pnames[i];
+		nk[i] = c.pkinds[i];
+	}
+	na[c.np] = name;
+	nk[c.np] = kind;
+	c.pnames = na;
+	c.pkinds = nk;
+	c.np++;
 }
 
 marklex(c: ref CC, name: string)
@@ -1450,6 +1753,9 @@ collectNames(nnames: array of string, nn: int, n: ref Node): (array of string, i
 				nn = len nnames;
 			}
 	NK_FUNCDECL =>
+		nnames = addname(nnames, nn, n.s);
+		nn = len nnames;
+	NK_CLASSDECL =>
 		nnames = addname(nnames, nn, n.s);
 		nn = len nnames;
 	NK_BLOCK or NK_PROGRAM =>
@@ -1604,6 +1910,9 @@ gen(c: ref CC, n: ref Node)
 		storeName(c, n.s, 0);
 		if(c.blockdepth == 0)
 			emitdynset(c, n.s);
+	NK_CLASSDECL =>
+		genExpr(c, n.a);
+		storeName(c, n.s, 0);
 	NK_IF =>
 		genExpr(c, n.a);
 		jf := emitjump(c, "if_false");
@@ -1715,9 +2024,52 @@ genExpr(c: ref CC, n: ref Node)
 	NK_NULL => emitop(c, "null");
 	NK_TRUE => emitop(c, "push_true");
 	NK_FALSE => emitop(c, "push_false");
-	NK_THIS => emitop(c, "push_this");
+	NK_THIS =>
+		if(c.thislocal >= 0){
+			emitop(c, "get_loc_checkthis");
+			emit16(c, c.thislocal);
+		}else if(c.isarrow != 0)
+			loadName(c, "this");
+		else
+			emitop(c, "push_this");
 	NK_IDENT =>
 		loadName(c, n.s);
+	NK_NEWTARGET =>
+		emitop(c, "special_object");
+		emitb(c, 3);
+	NK_SUPER =>
+		c.err = "unexpected super";
+	NK_CLASS =>
+		genClass(c, n);
+	NK_FIELDINIT =>
+		loadName(c, " <fields>");
+		emitop(c, "dup");
+		jf := emitjump(c, "if_false");
+		loadName(c, "this");
+		emitop(c, "swap");
+		emitop(c, "call_method");
+		emit16(c, 0);
+		patch(c, jf);
+	NK_SUPERCALL =>
+		genCall(c, n);
+	NK_PRIVMEMBER =>
+		pk := pkind(c, n.s);
+		genExpr(c, n.a);
+		if(pk == 1){
+			loadName(c, n.s);
+			emitop(c, "get_private_field");
+		}else if(pk == 2){
+			loadName(c, n.s);
+			emitop(c, "check_brand");
+			emitop(c, "nip");
+		}else{
+			c.err = "unsupported private member";
+		}
+	NK_ARROW =>
+		fv := genFunc(c, n);
+		cp := addcp(c, fv);
+		emitop(c, "fclosure");
+		emit32(c, cp);
 	NK_ARRAY =>
 		for(i := 0; i < n.n; i++){
 			if(n.kids[i] == nil)
@@ -1735,14 +2087,45 @@ genExpr(c: ref CC, n: ref Node)
 			emitopatom(c, "define_field", atomid(rc, p.s));
 		}
 	NK_MEMBER =>
-		genExpr(c, n.a);
-		emitopatom(c, "get_field", atomid(rc, n.s));
+		if(n.a.k == NK_SUPER){
+			if((evallow & 16r100) == 0){
+				c.err = "SyntaxError: super property not allowed";
+				return;
+			}
+			loadName(c, "this");
+			emitHome(c);
+			emitop(c, "get_super");
+			emitopatom(c, "push_atom_value", atomid(rc, n.s));
+			emitop(c, "get_super_value");
+		}else{
+			genExpr(c, n.a);
+			emitopatom(c, "get_field", atomid(rc, n.s));
+		}
 	NK_INDEX =>
-		genExpr(c, n.a);
-		genExpr(c, n.b);
-		emitop(c, "get_array_el");
+		if(n.a.k == NK_SUPER){
+			if((evallow & 16r100) == 0){
+				c.err = "SyntaxError: super property not allowed";
+				return;
+			}
+			loadName(c, "this");
+			emitHome(c);
+			emitop(c, "get_super");
+			genExpr(c, n.b);
+			emitop(c, "get_super_value");
+		}else{
+			genExpr(c, n.a);
+			genExpr(c, n.b);
+			emitop(c, "get_array_el");
+		}
 	NK_CALL =>
 		genCall(c, n);
+	NK_DIMPORT =>
+		genExpr(c, n.a);
+		if(n.b != nil)
+			genExpr(c, n.b);
+		else
+			emitop(c, "undefined");
+		emitop(c, "import");
 	NK_NEW =>
 		genNew(c, n);
 	NK_FUNC =>
@@ -1759,6 +2142,13 @@ genExpr(c: ref CC, n: ref Node)
 	NK_BIN =>
 		if(n.s == "&&" || n.s == "||" || n.s == "??"){
 			genLogical(c, n);
+			return;
+		}
+		if(n.s == "in" && n.a != nil && n.a.k == NK_IDENT &&
+		   len n.a.s > 0 && n.a.s[0] == '#'){
+			genExpr(c, n.b);
+			genExpr(c, n.a);
+			emitop(c, "private_in");
 			return;
 		}
 		genExpr(c, n.a);
@@ -1982,8 +2372,111 @@ pushstr(c: ref CC, x: string)
 	emit32(c, cp);
 }
 
+locslot(c: ref CC, name: string): int
+{
+	(k, idx) := resolve(c, name);
+	if(k == 2)
+		return idx + c.nparam;
+	return idx;
+}
+
+pushconstv(c: ref CC, v: JsRead->V)
+{
+	cp := addcp(c, v);
+	emitop(c, "push_const");
+	emit32(c, cp);
+}
+
+emitHome(c: ref CC)
+{
+	(k, idx) := resolve(c, " <home>");
+	if(k == 1 || k == 2 || k == 3){
+		emitHome(c);
+		return;
+	}
+	if(has_evalhome != 0){
+		pushconstv(c, evalhomev);
+		return;
+	}
+	c.err = "SyntaxError: super property not allowed";
+}
+
+emitSuperCtor(c: ref CC)
+{
+	(k, idx) := resolve(c, " <super>");
+	if(k == 1 || k == 2 || k == 3){
+		loadName(c, " <super>");
+		return;
+	}
+	if(has_evalsuper != 0){
+		pushconstv(c, evalsuperv);
+		return;
+	}
+	c.err = "SyntaxError: super call not allowed";
+}
+
 genCall(c: ref CC, n: ref Node)
 {
+	if(n.a != nil && n.a.k == NK_SUPER){
+		if((evallow & 16r80) == 0){
+			c.err = "SyntaxError: super call not allowed";
+			return;
+		}
+		emitSuperCtor(c);
+		emitop(c, "special_object");
+		emitb(c, 3);
+		for(i := 0; i < n.n; i++)
+			genExpr(c, n.kids[i]);
+		emitop(c, "call_constructor");
+		emit16(c, n.n);
+		emitop(c, "put_loc_check_init");
+		emit16(c, locslot(c, "this"));
+		emitop(c, "undefined");
+		return;
+	}
+	if(n.a != nil && n.a.k == NK_MEMBER && n.a.a.k == NK_SUPER){
+		loadName(c, "this");
+		emitHome(c);
+		emitop(c, "get_super");
+		emitopatom(c, "push_atom_value", atomid(rc, n.a.s));
+		emitop(c, "get_array_el");
+		for(i := 0; i < n.n; i++)
+			genExpr(c, n.kids[i]);
+		emitop(c, "call_method");
+		emit16(c, n.n);
+		return;
+	}
+	if(n.a != nil && n.a.k == NK_INDEX && n.a.a.k == NK_SUPER){
+		loadName(c, "this");
+		emitHome(c);
+		emitop(c, "get_super");
+		genExpr(c, n.a.b);
+		emitop(c, "get_array_el");
+		for(i := 0; i < n.n; i++)
+			genExpr(c, n.kids[i]);
+		emitop(c, "call_method");
+		emit16(c, n.n);
+		return;
+	}
+	if(n.a != nil && n.a.k == NK_PRIVMEMBER){
+		pk := pkind(c, n.a.s);
+		genExpr(c, n.a.a);
+		if(pk == 1){
+			emitop(c, "dup");
+			loadName(c, n.a.s);
+			emitop(c, "get_private_field");
+		}else if(pk == 2){
+			loadName(c, n.a.s);
+			emitop(c, "check_brand");
+		}else{
+			c.err = "unsupported private call";
+		}
+		for(i := 0; i < n.n; i++)
+			genExpr(c, n.kids[i]);
+		emitop(c, "call_method");
+		emit16(c, n.n);
+		return;
+	}
 	if(n.a != nil && n.a.k == NK_IDENT && n.a.s == "eval"){
 		(k, idx) := resolve(c, "eval");
 		if(k == 0 || k == 4){
@@ -2139,6 +2632,42 @@ genUpdate(c: ref CC, n: ref Node, prefix: int)
 genAssign(c: ref CC, n: ref Node)
 {
 	t := n.a;
+	if(t != nil && t.k == NK_PRIVMEMBER){
+		genExpr(c, t.a);
+		putloc(c, c.t0);
+		genExpr(c, n.b);
+		putloc(c, c.t1);
+		getloc(c, c.t0);
+		getloc(c, c.t1);
+		loadName(c, t.s);
+		emitop(c, "put_private_field");
+		getloc(c, c.t1);
+		return;
+	}
+	if(t != nil && t.k == NK_MEMBER && t.a.k == NK_SUPER){
+		genExpr(c, n.b);
+		putloc(c, c.t1);
+		loadName(c, "this");
+		emitHome(c);
+		emitop(c, "get_super");
+		emitopatom(c, "push_atom_value", atomid(rc, t.s));
+		getloc(c, c.t1);
+		emitop(c, "put_super_value");
+		getloc(c, c.t1);
+		return;
+	}
+	if(t != nil && t.k == NK_INDEX && t.a.k == NK_SUPER){
+		genExpr(c, n.b);
+		putloc(c, c.t1);
+		loadName(c, "this");
+		emitHome(c);
+		emitop(c, "get_super");
+		genExpr(c, t.b);
+		getloc(c, c.t1);
+		emitop(c, "put_super_value");
+		getloc(c, c.t1);
+		return;
+	}
 	if(t != nil && t.k == NK_IDENT){
 		if(n.s == "="){
 			genExpr(c, n.b);
@@ -2279,23 +2808,46 @@ genSwitch(c: ref CC, n: ref Node)
 
 genFunc(c: ref CC, n: ref Node): JsRead->V
 {
+	oldev := evallow;
+	if(n.k != NK_ARROW)
+		evallow = evallow | 16r40 | 16r200;
 	fc := ccnew(c);
 	fc.direct = c.direct;
+	isarrow := 0;
+	if(n.k == NK_ARROW){
+		fc.isarrow = 1;
+		isarrow = 1;
+	}
 	for(i := 0; i < n.n; i++)
 		addparam(fc, n.kids[i].s);
 	body := n.a;
-	collectDecls(fc, body);
+	isexpr := isarrow != 0 && n.s == "expr";
+	if(!isexpr)
+		collectDecls(fc, body);
 	for(i = 0; i < fc.nlex; i++){
 		emitopatom(fc, "get_var", atomid(rc, "__tdz"));
 		putloc(fc, addvar(fc, fc.lexnames[i]));
 	}
-	argidx := addvar(fc, "arguments");
-	emitop(fc, "special_object");
-	emitb(fc, 1);
-	putloc(fc, argidx);
-	genStmts(fc, body);
-	emitop(fc, "undefined");
-	emitop(fc, "return");
+	if(isarrow == 0){
+		argidx := addvar(fc, "arguments");
+		emitop(fc, "special_object");
+		emitb(fc, 1);
+		putloc(fc, argidx);
+		thisidx := addvar(fc, "this");
+		emitop(fc, "push_this");
+		putloc(fc, thisidx);
+	}
+	if(isexpr){
+		genExpr(fc, body);
+		emitop(fc, "return");
+	}else{
+		genStmts(fc, body);
+		emitop(fc, "undefined");
+		emitop(fc, "return");
+	}
+	evallow = oldev;
+	if(fc.err != "" && c.err == "")
+		c.err = fc.err;
 	f := buildfunc(fc, n.s);
 	fv: JsRead->V;
 	fv.tag = JsRead->VFUNC;
@@ -2341,6 +2893,348 @@ buildfunc(c: ref CC, name: string): ref JsRead->Func
 	return f;
 }
 
+# ---------------- classes ----------------
+
+# kind: 0 method, 1 base ctor, 2 derived ctor
+genClassFunc(c: ref CC, mfn: ref Node, kind: int, fivar: int): JsRead->V
+{
+	oldev2 := evallow;
+	evallow = 16r40 | 16r200;
+	if(kind == 0)
+		evallow = evallow | 16r100;
+	else if(kind == 2)
+		evallow = evallow | 16r180;
+	fc := ccnew(c);
+	fc.strict = 1;
+	fc.direct = c.direct;
+	fi: int;
+	if(mfn != nil){
+		for(fi = 0; fi < mfn.n; fi++)
+			addparam(fc, mfn.kids[fi].s);
+	}
+	body: ref Node;
+	body = nil;
+	if(mfn != nil)
+		body = mfn.a;
+	if(body != nil)
+		collectDecls(fc, body);
+	for(fi = 0; fi < fc.nlex; fi++){
+		emitopatom(fc, "get_var", atomid(rc, "__tdz"));
+		putloc(fc, addvar(fc, fc.lexnames[fi]));
+	}
+	thisidx := -1;
+	if(kind == 0){
+		argidx0 := addvar(fc, "arguments");
+		emitop(fc, "special_object");
+		emitb(fc, 1);
+		putloc(fc, argidx0);
+		thisidx = addvar(fc, "this");
+		emitop(fc, "push_this");
+		putloc(fc, thisidx);
+	}
+	if(kind == 1){
+		argidx := addvar(fc, "arguments");
+		emitop(fc, "special_object");
+		emitb(fc, 1);
+		putloc(fc, argidx);
+		thisidx = addvar(fc, "this");
+		emitop(fc, "push_this");
+		putloc(fc, thisidx);
+		emitop(fc, "check_ctor");
+	}else if(kind == 2){
+		thisidx = addvar(fc, "this");
+		emitop(fc, "set_loc_uninitialized");
+		emit16(fc, thisidx + fc.nparam);
+		fc.thislocal = thisidx + fc.nparam;
+		emitop(fc, "check_ctor");
+	}
+	if(kind == 0){
+		# method: initialize the home object local
+		h := addvar(fc, " <home>");
+		emitop(fc, "special_object");
+		emitb(fc, 4);
+		putloc(fc, h);
+	}
+	if(kind == 1 && fivar >= 0){
+		loadName(fc, " <fields>");
+		emitop(fc, "dup");
+		jf0 := emitjump(fc, "if_false");
+		emitop(fc, "push_this");
+		emitop(fc, "swap");
+		emitop(fc, "call_method");
+		emit16(fc, 0);
+		emitop(fc, "drop");
+		patch(fc, jf0);
+	}
+	if(kind == 2 && mfn == nil){
+		loadName(fc, " <super>");
+		emitop(fc, "special_object");
+		emitb(fc, 3);
+		emitop(fc, "special_object");
+		emitb(fc, 1);
+		emitop(fc, "apply");
+		emit16(fc, 1);
+		emitop(fc, "put_loc_check_init");
+		emit16(fc, thisidx + fc.nparam);
+	}
+	if(body != nil)
+		genStmts(fc, body);
+	if(kind != 2 && fivar >= 0){
+		loadName(fc, " <fields>");
+		emitop(fc, "dup");
+		jf1 := emitjump(fc, "if_false");
+		emitop(fc, "push_this");
+		emitop(fc, "swap");
+		emitop(fc, "call_method");
+		emit16(fc, 0);
+		emitop(fc, "drop");
+		patch(fc, jf1);
+	}
+	if(kind == 2){
+		emitop(fc, "get_loc_checkthis");
+		emit16(fc, thisidx + fc.nparam);
+	}else
+		emitop(fc, "push_this");
+	emitop(fc, "return");
+	evallow = oldev2;
+	if(fc.err != "" && c.err == "")
+		c.err = fc.err;
+	f := buildfunc(fc, "");
+	fv: JsRead->V;
+	fv.tag = JsRead->VFUNC;
+	fv.f = f;
+	return fv;
+}
+
+# instance or static initializer function for fields and static blocks
+genFieldsFunc(c: ref CC, els: array of ref Node, isstatic: int,
+              needbrand: int): JsRead->V
+{
+	oldev3 := evallow;
+	evallow = 0;
+	fc := ccnew(c);
+	fc.strict = 1;
+	fc.direct = c.direct;
+	h := addvar(fc, " <home>");
+	emitop(fc, "special_object");
+	emitb(fc, 4);
+	putloc(fc, h);
+	tix := addvar(fc, "this");
+	emitop(fc, "push_this");
+	putloc(fc, tix);
+	if(isstatic == 0 && needbrand != 0){
+		emitop(fc, "push_this");
+		getloc(fc, h);
+		emitop(fc, "add_brand");
+	}
+	for(i := 0; i < len els; i++){
+		e := els[i];
+		estatic := (e.iv & CE_STATIC) != 0;
+		if(estatic != isstatic)
+			continue;
+		if((e.iv & CE_SBLOCK) != 0){
+			if(isstatic != 0)
+				genStmts(fc, e.a);
+			continue;
+		}
+		if((e.iv & CE_FIELD) == 0)
+			continue;
+		init: ref Node;
+		init = e.b;
+		emitop(fc, "push_this");
+		if((e.iv & CE_PRIVATE) != 0){
+			loadName(fc, e.s);
+			if(init != nil)
+				genExpr(fc, init);
+			else
+				emitop(fc, "undefined");
+			emitop(fc, "define_private_field");
+		}else if((e.iv & CE_COMPUTED) != 0){
+			genExpr(fc, e.a);
+			if(init != nil)
+				genExpr(fc, init);
+			else
+				emitop(fc, "undefined");
+			emitop(fc, "define_array_el");
+			emitop(fc, "drop");
+			emitop(fc, "drop");
+		}else{
+			if(init != nil)
+				genExpr(fc, init);
+			else
+				emitop(fc, "undefined");
+			emitopatom(fc, "define_field", atomid(rc, e.s));
+		}
+	}
+	evallow = oldev3;
+	if(fc.err != "" && c.err == "")
+		c.err = fc.err;
+	emitop(fc, "undefined");
+	emitop(fc, "return");
+	f := buildfunc(fc, "");
+	fv: JsRead->V;
+	fv.tag = JsRead->VFUNC;
+	fv.f = f;
+	return fv;
+}
+
+pushfunc(c: ref CC, fv: JsRead->V)
+{
+	cp := addcp(c, fv);
+	emitop(c, "fclosure");
+	emit32(c, cp);
+}
+
+genClass(c: ref CC, n: ref Node)
+{
+	derived := n.a != nil;
+	haspriv := 0;
+	hasifield := 0;
+	hasstatic := 0;
+	ctoridx := -1;
+	for(i := 0; i < n.n; i++){
+		e := n.kids[i];
+		if((e.iv & CE_PRIVATE) != 0)
+			haspriv = 1;
+		if((e.iv & CE_STATIC) != 0)
+			hasstatic = 1;
+		if((e.iv & CE_FIELD) != 0 && (e.iv & CE_STATIC) == 0)
+			hasifield = 1;
+		if((e.iv & CE_SBLOCK) != 0)
+			hasstatic = 1;
+		if(ctoridx < 0 && (e.iv & CE_FIELD) == 0 &&
+		   (e.iv & (CE_STATIC | CE_KINDMASK | CE_COMPUTED)) == 0 &&
+		   e.s == "constructor")
+			ctoridx = i;
+	}
+	# heritage, saved in a local for super()
+	if(derived){
+		genExpr(c, n.a);
+		pv := addvar(c, " <super>");
+		emitop(c, "dup");
+		putloc(c, pv);
+	}else
+		emitop(c, "undefined");
+	# private names are locals shared by every method of the class
+	for(i = 0; i < n.n; i++){
+		e := n.kids[i];
+		if((e.iv & CE_PRIVATE) == 0)
+			continue;
+		pk := 1;
+		if((e.iv & CE_FIELD) == 0 && (e.iv & CE_SBLOCK) == 0){
+			k := (e.iv & CE_KINDMASK) >> 1;
+			if(k == 0)
+				pk = 2;
+			else if(k == 1)
+				pk = 3;
+			else
+				pk = 4;
+		}
+		emitopatom(c, "private_symbol", atomid(rc, e.s));
+		vi := addvar(c, e.s);
+		putloc(c, vi);
+		addpname(c, e.s, pk);
+	}
+	fivar := -1;
+	if(hasifield != 0)
+		fivar = addvar(c, " <fields>");
+	# constructor
+	ctorfn: ref Node;
+	ctorfn = nil;
+	if(ctoridx >= 0)
+		ctorfn = n.kids[ctoridx].b;
+	ckind := 1;
+	if(derived)
+		ckind = 2;
+	cv := genClassFunc(c, ctorfn, ckind, fivar);
+	pushfunc(c, cv);
+	emitopatom(c, "define_class", atomid(rc, n.s));
+	if(derived)
+		emitb(c, 1);
+	else
+		emitb(c, 0);
+	# stack: ctor proto
+	if(haspriv != 0){
+		emitop(c, "dup");
+		emitop(c, "null");
+		emitop(c, "swap");
+		emitop(c, "add_brand");
+	}
+	# instance elements
+	for(i = 0; i < n.n; i++){
+		e := n.kids[i];
+		if((e.iv & CE_STATIC) != 0)
+			continue;
+		if((e.iv & CE_FIELD) != 0 || (e.iv & CE_SBLOCK) != 0)
+			continue;
+		if((e.iv & CE_PRIVATE) != 0){
+			mv := genClassFunc(c, e.b, 0, -1);
+			pushfunc(c, mv);
+			emitop(c, "set_home_object");
+			emitopatom(c, "set_name", atomid(rc, e.s));
+			putloc(c, addvar(c, e.s));
+			continue;
+		}
+		mv := genClassFunc(c, e.b, 0, -1);
+		if((e.iv & CE_COMPUTED) != 0){
+			genExpr(c, e.a);
+			pushfunc(c, mv);
+			emitop(c, "define_method_computed");
+			emitb(c, (e.iv & CE_KINDMASK) >> 1);
+		}else{
+			pushfunc(c, mv);
+			emitopatom(c, "define_method", atomid(rc, e.s));
+			emitb(c, (e.iv & CE_KINDMASK) >> 1);
+		}
+	}
+	# instance field initializer
+	if(fivar >= 0){
+		fv := genFieldsFunc(c, n.kids, 0, haspriv);
+		pushfunc(c, fv);
+		emitop(c, "set_home_object");
+		putloc(c, fivar);
+	}
+	# static side
+	if(hasstatic != 0){
+		emitop(c, "swap");
+		for(i = 0; i < n.n; i++){
+			e := n.kids[i];
+			if((e.iv & CE_STATIC) == 0)
+				continue;
+			if((e.iv & CE_FIELD) != 0 || (e.iv & CE_SBLOCK) != 0)
+				continue;
+			if((e.iv & CE_PRIVATE) != 0){
+				mv := genClassFunc(c, e.b, 0, -1);
+				pushfunc(c, mv);
+				emitop(c, "set_home_object");
+				emitopatom(c, "set_name", atomid(rc, e.s));
+				putloc(c, addvar(c, e.s));
+				continue;
+			}
+			mv := genClassFunc(c, e.b, 0, -1);
+			if((e.iv & CE_COMPUTED) != 0){
+				genExpr(c, e.a);
+				pushfunc(c, mv);
+				emitop(c, "define_method_computed");
+				emitb(c, (e.iv & CE_KINDMASK) >> 1);
+			}else{
+				pushfunc(c, mv);
+				emitopatom(c, "define_method", atomid(rc, e.s));
+				emitb(c, (e.iv & CE_KINDMASK) >> 1);
+			}
+		}
+		# static fields and blocks run with the constructor as this
+		sf := genFieldsFunc(c, n.kids, 1, 0);
+		emitop(c, "dup");
+		pushfunc(c, sf);
+		emitop(c, "call_method");
+		emit16(c, 0);
+		emitop(c, "drop");
+		emitop(c, "swap");
+	}
+	emitop(c, "drop");
+}
+
 # ---------------- public entry ----------------
 
 init(): string
@@ -2367,6 +3261,24 @@ compile(r: ref JsRead->R, src: string, mode: int,
 		return (nil, e);
 	tp = 0;
 	perr = "";
+	evallow = 0;
+	evalinit = 0;
+	has_evalhome = 0;
+	has_evalsuper = 0;
+	if(mode == 1 && parent != nil){
+		evallow = parent.flags;
+		if((parent.flags & 16r200) == 0)
+			evalinit = 1;
+		for(pi := 0; pi < len parent.props; pi++){
+			if(parent.props[pi].name == "@@home"){
+				evalhomev = parent.props[pi].val;
+				has_evalhome = 1;
+			}else if(parent.props[pi].name == "@@super"){
+				evalsuperv = parent.props[pi].val;
+				has_evalsuper = 1;
+			}
+		}
+	}
 	prog := parseProgram();
 	if(perr != "")
 		return (nil, perr);
@@ -2411,6 +3323,9 @@ compile(r: ref JsRead->R, src: string, mode: int,
 	c.strict = st;
 	c.direct = mode;
 	collectDecls(c, prog);
+	thisidx0 := addvar(c, "this");
+	emitop(c, "push_this");
+	putloc(c, thisidx0);
 	for(i := 0; i < c.nlex; i++){
 		emitopatom(c, "get_var", atomid(rc, "__tdz"));
 		putloc(c, addvar(c, c.lexnames[i]));

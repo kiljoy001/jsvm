@@ -49,8 +49,31 @@ printval(v: JsRead->V, ind: string)
 	JsRead->VFUNC =>
 		printfunc(v.f, ind);
 	JsRead->VMOD =>
-		sys->print("module \"%s\" reqs=%d exports=%d imports=%d tla=%d\n",
-			v.m.name, len v.m.reqs, v.m.nexport, v.m.nimport, v.m.tla);
+		sys->print("module \"%s\" reqs=%d exports=%d imports=%d stars=%d tla=%d\n",
+			v.m.name, len v.m.reqs, v.m.nexport, v.m.nimport,
+			v.m.nstar, v.m.tla);
+		for(i := 0; i < len v.m.reqs; i++)
+			sys->print("%s  req %d: %s\n", ind, i,
+				v.m.reqs[i].name);
+		for(i = 0; i < v.m.nexport; i++){
+			ex := v.m.exports[i];
+			if(ex.kind == 0)
+				sys->print("%s  export %s = local %d\n",
+					ind, ex.name, ex.vidx);
+			else
+				sys->print("%s  export %s = req %d . %s\n",
+					ind, ex.name, ex.req, ex.local);
+		}
+		for(i = 0; i < v.m.nstar; i++)
+			sys->print("%s  star from req %d\n", ind,
+				v.m.stars[i]);
+		for(i = 0; i < v.m.nimport; i++)
+			sys->print("%s  import %s idx=%d star=%d req=%d\n",
+				ind, v.m.imports[i].name,
+				v.m.imports[i].vidx, v.m.imports[i].isstar,
+				v.m.imports[i].req);
+		if(v.m.func != nil)
+			printfunc(v.m.func, ind + "  ");
 	}
 }
 

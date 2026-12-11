@@ -27,7 +27,7 @@ OK_PLAIN, OK_DOC, OK_ELEM, OK_CLASS, OK_LIST, OK_PROMISE, OK_RESP, OK_DATE,
 OK_ITER, OK_REF, OK_BOX, OK_CATCH, OK_ACCESSOR, OK_GEN, OK_SYMBOL,
 OK_BOUND, OK_GLOBAL, OK_STRPROTO, OK_SUPER, OK_MAP, OK_SET, OK_PROXY,
 OK_ASYNC,
-OK_ABUF, OK_DVIEW, OK_FORIN, OK_REGEX: con iota;
+OK_ABUF, OK_DVIEW, OK_FORIN, OK_REGEX, OK_LIVEBIND: con iota;
 
 VNATIVE: con 10;
 
@@ -155,7 +155,8 @@ N_TD_DUR_TOTAL, N_TD_DUR_ADD, N_TD_DUR_SUB, N_TD_PDATE_TOZDT,
 N_TD_PDT_TOZDT, N_TD_TOLOCALE, N_TD_WITHCAL, N_TD_ZDT_WITHTZ, N_TD_PDT_ROUND,
 N_TD_PDT_WITHPT, N_TD_ZDT_WITHPT,
 N_TD_INST_FROMMS, N_TD_INST_FROMNS, N_TD_INST_TOZDTISO,
-N_TD_ZDT_GETTZTRANS,
+N_TD_ZDT_GETTZTRANS, N_TD_ZDT_STARTOFDAY, N_TD_PDATE_TOPYM,
+N_TD_PDATE_TOPMD,
 N_TD_G_OFFSETNS, N_TD_G_OFFSET, N_TD_G_HOURSINDAY,
 N_SAB_CTOR, N_SAB_SLICE, N_SAB_GROW, N_SAB_MAXLEN, N_SAB_GROWABLE,
 N_SAB_TAG, N_ATOMICS_ADD, N_ATOMICS_SUB, N_ATOMICS_AND,
@@ -323,12 +324,24 @@ errprotos: array of ref JsRead->Obj;
 constructing: int;
 trace: int;
 quiet: int;
+symcount: int;
 curop: int;
 curpc: int;
 curgobj: ref JsRead->Obj;
 lastfield: string;
 curg: ref G;
 currr: ref JsRead->R;
+moddir: string;
+modspec: array of string;
+modns: array of JsRead->V;
+moderr: array of JsRead->V;
+modloading: array of int;
+moddefer: array of int;
+moddone: array of int;
+modmods: array of ref JsRead->Mod;
+modn: int;
+rootm: ref JsRead->Mod;
+amblist: list of string;
 gens: array of ref Frame;
 ngen: int;
 yieldval: JsRead->V;
@@ -1449,6 +1462,21 @@ resolvep(p: JsRead->V, v: JsRead->V)
 		enqueue(ts[i].onf, v, ts[i].deriv, 0);
 }
 
+# fulfill without the thenable lookup (a deferred namespace must not
+# evaluate itself just because the host resolves the import promise)
+fulfillp(p: JsRead->V, v: JsRead->V)
+{
+	if(p.tag != JsRead->VOBJ || p.o.nkind != OK_PROMISE || p.o.pstate != 0)
+		return;
+	p.o.pstate = 1;
+	p.o.pval = v;
+	n := p.o.nthen;
+	ts := p.o.thens;
+	p.o.nthen = 0;
+	for(i := 0; i < n; i++)
+		enqueue(ts[i].onf, v, ts[i].deriv, 0);
+}
+
 rejectp(p: JsRead->V, v: JsRead->V)
 {
 	if(p.tag != JsRead->VOBJ || p.o.nkind != OK_PROMISE || p.o.pstate != 0)
@@ -1885,6 +1913,37 @@ propekey(v: JsRead->V): string
 		return strval(p);
 	}
 	return strval(v);
+}
+
+# module namespace [[DefineOwnProperty]]: only no-change redefinitions
+defnsprop(o: ref JsRead->Obj, key: string, desc: ref JsRead->Obj): int
+{
+	found := -1;
+	for(i := 0; i < o.nprop; i++)
+		if(o.props[i].name == key){
+			found = i;
+			break;
+		}
+	if(found < 0)
+		return 0;
+	if(dhas(desc, "get") || dhas(desc, "set"))
+		return 0;
+	fl := o.props[found].flags;
+	curw := (fl & P_NONWRITE) == 0;
+	cure := (fl & P_NONENUM) == 0;
+	if(dhas(desc, "configurable") &&
+	   truthy(dget(desc, "configurable")))
+		return 0;
+	if(dhas(desc, "enumerable") &&
+	   truthy(dget(desc, "enumerable")) != cure)
+		return 0;
+	if(dhas(desc, "writable") &&
+	   truthy(dget(desc, "writable")) != curw)
+		return 0;
+	if(dhas(desc, "value") &&
+	   !sameval(getplain(o, key), dget(desc, "value")))
+		return 0;
+	return 1;
 }
 
 # define one property from a descriptor object; returns 1, throws TypeError
@@ -2465,8 +2524,13 @@ nativeName(id: int): string
 getplain(o: ref JsRead->Obj, name: string): JsRead->V
 {
 	for(i := 0; i < o.nprop; i++)
-		if(o.props[i].name == name)
-			return o.props[i].val;
+		if(o.props[i].name == name){
+			v := o.props[i].val;
+			if(v.tag == JsRead->VOBJ && v.o != nil &&
+			   v.o.isbind != 0 && v.o.cell != nil)
+				return v.o.cell.pval;
+			return v;
+		}
 	return mkundef();
 }
 
@@ -2485,10 +2549,20 @@ datefmt(o: ref JsRead->Obj): string
 getprop(v: JsRead->V, name: string): JsRead->V
 {
 	lastfield = name;
+	if(v.tag == JsRead->VOBJ && v.o.isns != 0){
+		for(di := 0; di < modn; di++)
+			if(moddefer[di] != 0 &&
+			   modns[di].tag == JsRead->VOBJ &&
+			   modns[di].o == v.o){
+				moddefer[di] = 0;
+				evalmodule(di);
+				break;
+			}
+	}
 	if(name == "__proto__" && v.tag == JsRead->VOBJ &&
 	   !hasplain(v.o, "__proto__")){
 		if(v.o.nullproto != 0)
-			return mknull();
+			return mkundef();
 		if(v.o.proto != nil)
 			return mkobj(v.o.proto);
 		return mkobj(objproto);
@@ -2576,6 +2650,19 @@ getprop(v: JsRead->V, name: string): JsRead->V
 		}
 		if(pv.tag != JsRead->VUNDEF)
 			return pv;
+		# Function.prototype may be patched by the program
+		if(funcproto != nil){
+			pp0 := getplain(funcproto, name);
+			if(pp0.tag == JsRead->VOBJ &&
+			   pp0.o.nkind == OK_ACCESSOR){
+				gv0 := pp0.o.gfn;
+				if(gv0.tag == JsRead->VFUNC ||
+				   gv0.tag == VNATIVE)
+					return callv(curg, currr, gv0, v, nil);
+			}
+			if(pp0.tag != JsRead->VUNDEF)
+				return pp0;
+		}
 		if(name == "toString")
 			return nat(name, N_TOSTRING);
 		if(name == "valueOf")
@@ -3241,6 +3328,20 @@ getprop(v: JsRead->V, name: string): JsRead->V
 				return mkint(o.off);
 			return mkint(o.nelem);
 		}
+		# consult Array.prototype so own overrides take effect
+		if(o.takind == 0 && arrproto != nil &&
+		   hasplain(arrproto, name)){
+			pv1 := getplain(arrproto, name);
+			if(pv1.tag == JsRead->VOBJ &&
+			   pv1.o.nkind == OK_ACCESSOR){
+				gv1 := pv1.o.gfn;
+				if(gv1.tag == JsRead->VFUNC ||
+				   gv1.tag == VNATIVE)
+					return callv(curg, currr, gv1, v, nil);
+				return mkundef();
+			}
+			return pv1;
+		}
 		if(name == "map")
 			return nat(name, N_ARR_MAP);
 		if(name == "filter")
@@ -3781,6 +3882,10 @@ getprop(v: JsRead->V, name: string): JsRead->V
 setprop(v: JsRead->V, name: string, val: JsRead->V)
 {
 	setok = 1;
+	if(v.tag == JsRead->VOBJ && v.o.isns != 0){
+		setok = 0;
+		return;
+	}
 	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_GLOBAL){
 		setg(curg, name, val);
 		return;
@@ -4609,10 +4714,11 @@ setindex(v: JsRead->V, key: JsRead->V, val: JsRead->V)
 resolveatom(rr: ref JsRead->R, a: int): string
 {
 	if(a >= 0 && a < GCMAX){
-		if(atomcache[a] != nil)
+		if(atomcache[a] != nil && atomowner[a] == rr)
 			return atomcache[a];
 		s := jsread->resolve(rr, a);
 		atomcache[a] = s;
+		atomowner[a] = rr;
 		return s;
 	}
 	return jsread->resolve(rr, a);
@@ -5890,90 +5996,14 @@ tdchecktz(v: JsRead->V)
 {
 	if(v.tag == JsRead->VUNDEF)
 		return;
-	if(v.tag == JsRead->VOBJ)
-		return;
+	if(v.tag == JsRead->VOBJ){
+		if(v.o.cls == TD_ZDT)
+			return;
+		typethrow("time zone must be a string");
+	}
 	if(v.tag != JsRead->VSTR)
 		typethrow("time zone must be a string");
-	tz := v.s;
-	if((len tz) == 0)
-		errthrow(E_RANGE, "invalid time zone");
-	if(tz == "UTC" || tz == "utc" || tz == "Z")
-		return;
-	if(tzisname(tz) != 0)
-		return;
-	# an ISO date-time string is usable as an offset time zone
-	isodt := 0;
-	if(len tz >= 16 && tz[4] == '-' && tz[7] == '-')
-		isodt = 1;
-	if(len tz >= 15 && tz[8] == 'T' || (len tz >= 15 && tz[8] == 't'))
-		isodt = 1;
-	if(isodt != 0){
-		if((len tz) >= 7 && tz[0] == '-' && tz[1:7] == "000000")
-			errthrow(E_RANGE, "invalid time zone");
-		for(bi := 0; bi < len tz; bi++)
-			if(tz[bi] == '['){
-				bj := bi + 1;
-				while(bj < len tz && tz[bj] != ']')
-					bj++;
-				bann := tz[bi+1:bj];
-				if((len bann) > 0 && (bann[0] == '+' || bann[0] == '-'))
-					for(k := 0; k + 2 < len bann; k++)
-						if(bann[k] == ':' &&
-						   bann[k+1] == '6' && bann[k+2] == '0')
-							errthrow(E_RANGE, "leap second in time zone");
-			}
-		inb := 0;
-		ostart := -1;
-		oz := 0;
-		for(i := 10; i < len tz; i++){
-			c := tz[i];
-			if(c == '['){
-				inb = 1;
-				continue;
-			}
-			if(c == ']'){
-				inb = 0;
-				continue;
-			}
-			if(inb != 0)
-				continue;
-			if(c == 'Z' || c == 'z')
-				return;
-			if(c == '+' || c == '-'){
-				ostart = i;
-				break;
-			}
-		}
-		if(ostart < 0){
-			for(bk := 10; bk < len tz; bk++)
-				if(tz[bk] == '[')
-					return;
-			errthrow(E_RANGE, "invalid time zone");
-		}
-		oend := len tz;
-		for(i = ostart; i < len tz; i++)
-			if(tz[i] == '['){
-				oend = i;
-				break;
-			}
-		if(tdvalidtzoff(tz[ostart:oend]) == 0)
-			errthrow(E_RANGE, "invalid time zone");
-		return;
-	}
-	# fixed offsets +HH:MM / -HH:MM (and HHMM)
-	if((tz[0] == '+' || tz[0] == '-') && (len tz == 5 || len tz == 6)){
-		bad := 0;
-		for(i := 1; i < len tz; i++){
-			c := tz[i];
-			if(c == ':')
-				continue;
-			if(c < '0' || c > '9')
-				bad = 1;
-		}
-		if(!bad)
-			return;
-	}
-	errthrow(E_RANGE, "invalid time zone");
+	tdtzid(v);
 }
 
 tfloor(a: int, b: int): int
@@ -6815,6 +6845,8 @@ tdcheckcal(v: JsRead->V)
 			return;
 		typethrow("calendar must be a string");
 	}
+	if(v.tag == JsRead->VNULL)
+		typethrow("calendar must be a string");
 	if(v.tag != JsRead->VSTR)
 		typethrow("calendar must be a string");
 	cal := tdcalcanon(v.s);
@@ -6853,6 +6885,8 @@ tdcalalias(l: string): string
 
 tdcalcanon(sx: string): string
 {
+	if(sx == "")
+		errthrow(E_RANGE, "invalid calendar");
 	l := tdlower(sx);
 	l = tdcalalias(l);
 	if(tdknowncal(l))
@@ -6895,6 +6929,8 @@ tdcalinput(x: JsRead->V): string
 {
 	if(x.tag == JsRead->VSTR)
 		return tdcalcanon(x.s);
+	if(x.tag == JsRead->VUNDEF)
+		return "";
 	if(x.tag == JsRead->VOBJ){
 		if(x.o.cls == TD_PDATE || x.o.cls == TD_DATETIME ||
 		   x.o.cls == TD_PYM || x.o.cls == TD_PMD ||
@@ -6902,11 +6938,17 @@ tdcalinput(x: JsRead->V): string
 			return tdcalv(x.o);
 		if(x.o.nkind == OK_PLAIN){
 			cv := getprop(x, "calendar");
+			if(cv.tag == JsRead->VUNDEF)
+				return "";
 			tdcheckcal(cv);
 			if(cv.tag == JsRead->VSTR)
 				return tdcalcanon(cv.s);
+			if(cv.tag == JsRead->VOBJ && cv.o.cls >= TD_PDATE &&
+			   cv.o.cls <= TD_ZDT)
+				return tdcalv(cv.o);
 		}
 	}
+	typethrow("calendar must be a string");
 	return "";
 }
 
@@ -7093,46 +7135,100 @@ tdparse_time(s: string): (int, int, int, int, int, int, int)
 	if(k1 != 2)
 		return (0, 0, 0, 0, 0, 0, 0);
 	i += 2;
-	if(i < len s && s[i] == ':')
-		i++;
-	else if(i + 2 <= len s && s[i] >= '0' && s[i] <= '9')
-		basic = 1;
-	else
-		return (0, 0, 0, 0, 0, 0, 0);
-	(mi, k2) := tdnum(s, i, 2);
-	if(k2 != 2)
-		return (0, 0, 0, 0, 0, 0, 0);
-	i += 2;
+	mi := 0;
 	se := 0;
 	ms := 0;
 	us := 0;
 	ns := 0;
-	if(i < len s && (s[i] == '.' || s[i] == ','))
+	if(i == len s)
+		return (h, mi, se, ms, us, ns, 1);
+	if(s[i] == ':'){
+		i++;
+	}else if(s[i] >= '0' && s[i] <= '9'){
+		basic = 1;
+	}else
 		return (0, 0, 0, 0, 0, 0, 0);
-	if(i < len s && (s[i] == ':' || basic == 1)){
-		if(s[i] == ':')
-			i++;
-		(se, kk) = tdnum(s, i, 2);
-		if(kk != 2)
+	(mi, kk) = tdnum(s, i, 2);
+	if(kk != 2)
+		return (0, 0, 0, 0, 0, 0, 0);
+	i += 2;
+	if(i == len s)
+		return (h, mi, se, ms, us, ns, 1);
+	if(basic == 0){
+		if(s[i] != ':')
 			return (0, 0, 0, 0, 0, 0, 0);
-		i += 2;
-		if(i < len s && (s[i] == '.' || s[i] == ',')){
-			i++;
-			frac := "";
-			for(; i < len s && s[i] >= '0' && s[i] <= '9'; i++)
-				frac += s[i:i+1];
-			if(len frac > 9 || len frac == 0)
-				return (0, 0, 0, 0, 0, 0, 0);
-			while(len frac < 9)
-				frac += "0";
-			ms = int frac[0:3];
-			us = int frac[3:6];
-			ns = int frac[6:9];
-		}
+		i++;
+	}
+	(se, kk) = tdnum(s, i, 2);
+	if(kk != 2)
+		return (0, 0, 0, 0, 0, 0, 0);
+	i += 2;
+	if(i < len s && (s[i] == '.' || s[i] == ',')){
+		i++;
+		frac := "";
+		for(; i < len s && s[i] >= '0' && s[i] <= '9'; i++)
+			frac += s[i:i+1];
+		if(len frac > 9 || len frac == 0)
+			return (0, 0, 0, 0, 0, 0, 0);
+		while(len frac < 9)
+			frac += "0";
+		ms = int frac[0:3];
+		us = int frac[3:6];
+		ns = int frac[6:9];
 	}
 	if(i != len s)
 		return (0, 0, 0, 0, 0, 0, 0);
 	return (h, mi, se, ms, us, ns, 1);
+}
+
+# ISO UTC offset -> seconds east of UTC (fractional seconds ignored)
+tdparse_offset(o: string): (int, int)
+{
+	n := len o;
+	if(n < 3 || (o[0] != '+' && o[0] != '-'))
+		return (0, 0);
+	sg := 1;
+	if(o[0] == '-')
+		sg = -1;
+	(h, k1) := tdnum(o, 1, 2);
+	if(k1 != 2 || h > 23)
+		return (0, 0);
+	i := 3;
+	mi := 0;
+	se := 0;
+	if(i < n){
+		if(o[i] == ':'){
+			i++;
+		}else if(!(o[i] >= '0' && o[i] <= '9'))
+			return (0, 0);
+		(m, k2) := tdnum(o, i, 2);
+		if(k2 != 2 || m > 59)
+			return (0, 0);
+		mi = m;
+		i += 2;
+	}
+	if(i < n){
+		if(o[i] == ':'){
+			i++;
+		}else if(!(o[i] >= '0' && o[i] <= '9'))
+			return (0, 0);
+		(x, k3) := tdnum(o, i, 2);
+		if(k3 != 2 || x > 59)
+			return (0, 0);
+		se = x;
+		i += 2;
+	}
+	if(i < n && (o[i] == '.' || o[i] == ',')){
+		i++;
+		nd := 0;
+		for(; i < n && o[i] >= '0' && o[i] <= '9'; i++)
+			nd++;
+		if(nd == 0 || nd > 9)
+			return (0, 0);
+	}
+	if(i != n)
+		return (0, 0);
+	return (sg * (h * 3600 + mi * 60 + se), 1);
 }
 
 tdvalidtzoff(o: string): int
@@ -7143,19 +7239,86 @@ tdvalidtzoff(o: string): int
 	(h, k1) := tdnum(o, 1, 2);
 	if(k1 != 2)
 		return 0;
+	if(h > 23)
+		return 0;
 	if(n == 3)
 		return 1;
 	if(o[3] == ':'){
 		if(n != 6)
 			return 0;
 		(m, k2) := tdnum(o, 4, 2);
-		return k2 == 2;
+		return k2 == 2 && m <= 59;
 	}
 	if(n == 5){
 		(m2, k3) := tdnum(o, 3, 2);
-		return k3 == 2;
+		return k3 == 2 && m2 <= 59;
 	}
 	return 0;
+}
+
+# canonical identifier for a time zone value: IANA name or offset string
+tdtzid(v: JsRead->V): string
+{
+	if(v.tag == JsRead->VOBJ){
+		if(v.o.cls == TD_ZDT)
+			return v.o.tstr;
+		typethrow("time zone must be a string");
+	}
+	if(v.tag != JsRead->VSTR)
+		typethrow("time zone must be a string");
+	s := v.s;
+	if(s == "")
+		errthrow(E_RANGE, "invalid time zone");
+	if(s == "Z" || s == "z")
+		return "UTC";
+	if(len s >= 7 && s[0] == '-' && s[1:7] == "000000")
+		errthrow(E_RANGE, "invalid time zone");
+	lzs := tdlower(s);
+	if(lzs == "utc" || lzs == "gmt")
+		return "UTC";
+	if(tzfind(s) >= 0)
+		return s;
+	lb := -1;
+	for(i := 0; i < len s; i++)
+		if(s[i] == '[')
+			lb = i;
+	if(lb >= 0 && len s > lb + 1 && s[len s - 1] == ']'){
+		ann := s[lb+1:len s-1];
+		if(len ann > 0 && ann[0] == '!')
+			ann = ann[1:];
+		if(len ann > 0 && (ann[0] == '+' || ann[0] == '-')){
+			if(tdvalidtzoff(ann) == 0)
+				errthrow(E_RANGE, "invalid time zone");
+			return ann;
+		}
+		if(ann != "")
+			return ann;
+	}
+	if(s[0] == '+' || s[0] == '-'){
+		if(tdvalidtzoff(s) == 0)
+			errthrow(E_RANGE, "invalid time zone");
+		return s;
+	}
+	tpos := -1;
+	for(i = 0; i < len s; i++)
+		if(s[i] == 'T' || s[i] == 't'){
+			tpos = i;
+			break;
+		}
+	if(tpos >= 0){
+		for(i = tpos; i < len s; i++){
+			if(s[i] == 'Z' || s[i] == 'z')
+				return "UTC";
+			if(s[i] == '+' || s[i] == '-'){
+				off := s[i:];
+				if(tdvalidtzoff(off) == 0)
+					errthrow(E_RANGE, "invalid time zone");
+				return off;
+			}
+		}
+	}
+	errthrow(E_RANGE, "invalid time zone");
+	return "";
 }
 
 tdoffsec(o: string): int
@@ -7288,12 +7451,20 @@ tdparse_duration(s: string): (big, big, big, big, big, big, big, big, big, big, 
 		return (big 0,big 0,big 0,big 0,big 0,big 0,big 0,big 0,big 0,big 0, 0);
 	i++;
 	intime := 0;
+	any := 0;
+	prevrank := 99;
+	hadfrac := 0;
 	while(i < len s){
 		if(s[i] == 'T'){
+			if(intime != 0)
+				return (big 0,big 0,big 0,big 0,big 0,big 0,big 0,big 0,big 0,big 0, 0);
 			intime = 1;
+			prevrank = 99;
 			i++;
 			continue;
 		}
+		if(hadfrac != 0)
+			return (big 0,big 0,big 0,big 0,big 0,big 0,big 0,big 0,big 0,big 0, 0);
 		n: big = big 0;
 		seen := 0;
 		for(; i < len s && s[i] >= '0' && s[i] <= '9'; i++){
@@ -7302,48 +7473,61 @@ tdparse_duration(s: string): (big, big, big, big, big, big, big, big, big, big, 
 		}
 		frac := 0;
 		fr := 0;
-		up := 0;
+		hasfrac := 0;
 		if(i < len s && (s[i] == '.' || s[i] == ',')){
+			hasfrac = 1;
 			i++;
 			for(; i < len s && s[i] >= '0' && s[i] <= '9'; i++){
-				if(fr < 9){
-					frac = frac * 10 + int s[i] - '0';
-					fr++;
-				}else if(fr == 9){
-					if(int s[i] - '0' >= 5)
-						up = 1;
-					fr++;
-				}
+				if(fr >= 9)
+					return (big 0,big 0,big 0,big 0,big 0,big 0,big 0,big 0,big 0,big 0, 0);
+				frac = frac * 10 + int s[i] - '0';
+				fr++;
 			}
+			if(fr == 0)
+				return (big 0,big 0,big 0,big 0,big 0,big 0,big 0,big 0,big 0,big 0, 0);
 			for(; fr < 9; fr++)
 				frac *= 10;
-			if(up != 0)
-				frac++;
 		}
 		if(seen == 0 || i >= len s)
 			return (big 0,big 0,big 0,big 0,big 0,big 0,big 0,big 0,big 0,big 0, 0);
 		c := s[i];
 		i++;
 		if(!intime){
-			if(c == 'Y') y = n;
-			else if(c == 'M') mo = n;
-			else if(c == 'W') w = n;
-			else if(c == 'D') d = n;
+			if(hasfrac != 0)
+				return (big 0,big 0,big 0,big 0,big 0,big 0,big 0,big 0,big 0,big 0, 0);
+			rk := 0;
+			if(c == 'Y'){ y = n; rk = 4; }
+			else if(c == 'M'){ mo = n; rk = 3; }
+			else if(c == 'W'){ w = n; rk = 2; }
+			else if(c == 'D'){ d = n; rk = 1; }
 			else return (big 0,big 0,big 0,big 0,big 0,big 0,big 0,big 0,big 0,big 0, 0);
+			if(rk >= prevrank)
+				return (big 0,big 0,big 0,big 0,big 0,big 0,big 0,big 0,big 0,big 0, 0);
+			prevrank = rk;
 		}else{
-			# fractions below the unit are accumulated and split later
+			rk := 0;
 			if(c == 'H'){
 				h = n;
 				subns += big frac * big 3600;
+				rk = 3;
 			}else if(c == 'M'){
 				mi = n;
 				subns += big frac * big 60;
+				rk = 2;
 			}else if(c == 'S'){
 				se = n;
 				subns += big frac;
+				rk = 1;
 			}else return (big 0,big 0,big 0,big 0,big 0,big 0,big 0,big 0,big 0,big 0, 0);
+			if(rk >= prevrank)
+				return (big 0,big 0,big 0,big 0,big 0,big 0,big 0,big 0,big 0,big 0, 0);
+			prevrank = rk;
 		}
+		hadfrac = hasfrac;
+		any = 1;
 	}
+	if(any == 0)
+		return (big 0,big 0,big 0,big 0,big 0,big 0,big 0,big 0,big 0,big 0, 0);
 	mi += subns / big 60000000000;
 	rem := subns % big 60000000000;
 	se += rem / big 1000000000;
@@ -7960,6 +8144,123 @@ tdbalance(r: ref Dur): ref Dur
 	return o;
 }
 
+# round an exact big integer through float64, as the spec stores duration fields
+tfdurfp(x: big): big
+{
+	return real2big(real x);
+}
+
+# Duration.prototype.add/subtract: no calendar units, balance only down from the
+# largest unit present in either operand.
+tdadddur2(a: ref Dur, b: ref Dur, sg: int): ref Dur
+{
+	if(a.y != big 0 || a.mo != big 0 || a.w != big 0 ||
+	   b.y != big 0 || b.mo != big 0 || b.w != big 0)
+		errthrow(E_RANGE, "calendar units are not allowed without relativeTo");
+	lr := 1;
+	vals := array[10] of big;
+	vals[0]=a.y + big sg * b.y; vals[1]=a.mo + big sg * b.mo;
+	vals[2]=a.w + big sg * b.w; vals[3]=a.d + big sg * b.d;
+	vals[4]=a.h + big sg * b.h; vals[5]=a.mi + big sg * b.mi;
+	vals[6]=a.s + big sg * b.s; vals[7]=a.ms + big sg * b.ms;
+	vals[8]=a.us + big sg * b.us; vals[9]=a.ns + big sg * b.ns;
+	if(vals[3] != big 0)
+		lr = 7;
+	else if(vals[4] != big 0)
+		lr = 6;
+	else if(vals[5] != big 0)
+		lr = 5;
+	else if(vals[6] != big 0)
+		lr = 4;
+	else if(vals[7] != big 0)
+		lr = 3;
+	else if(vals[8] != big 0)
+		lr = 2;
+	else if(vals[9] != big 0)
+		lr = 1;
+	r := ref Dur;
+	if(lr >= 4){
+		secs := vals[3] * big 86400 + vals[4] * big 3600 +
+			vals[5] * big 60 + vals[6];
+		ms := vals[7]; us := vals[8]; ns := vals[9];
+		us += ns / big 1000; ns = ns % big 1000;
+		ms += us / big 1000; us = us % big 1000;
+		secs += ms / big 1000; ms = ms % big 1000;
+		rem := ms * big 1000000 + us * big 1000 + ns;
+		if(rem < big 0 && secs > big 0){
+			secs = secs - big 1;
+			rem = rem + big 1000000000;
+		}else if(rem > big 0 && secs < big 0){
+			secs = secs + big 1;
+			rem = rem - big 1000000000;
+		}
+		if(secs >= big 9007199254740992 ||
+		   secs <= -big 9007199254740992)
+			errthrow(E_RANGE, "duration out of range");
+		if(lr >= 7){
+			r.d = secs / big 86400;
+			secs = secs % big 86400;
+		}
+		if(lr >= 6){
+			r.h = secs / big 3600;
+			secs = secs % big 3600;
+		}
+		if(lr >= 5){
+			r.mi = secs / big 60;
+			secs = secs % big 60;
+		}
+		if(lr >= 4)
+			r.s = secs;
+		r.ms = rem / big 1000000;
+		rem = rem % big 1000000;
+		r.us = rem / big 1000;
+		r.ns = rem % big 1000;
+	}else if(lr == 3){
+		ns := vals[9];
+		us := vals[8] + ns / big 1000;
+		ns = ns % big 1000;
+		ms := vals[7] + us / big 1000;
+		us = us % big 1000;
+		rem := us * big 1000 + ns;
+		if(rem < big 0 && ms > big 0){
+			ms = ms - big 1;
+			rem = rem + big 1000000;
+		}else if(rem > big 0 && ms < big 0){
+			ms = ms + big 1;
+			rem = rem - big 1000000;
+		}
+		r.ms = ms;
+		us = rem / big 1000;
+		ns = rem % big 1000;
+		if(ns < big 0 && us > big 0){
+			us = us - big 1;
+			ns = ns + big 1000;
+		}else if(ns > big 0 && us < big 0){
+			us = us + big 1;
+			ns = ns - big 1000;
+		}
+		r.us = us; r.ns = ns;
+	}else if(lr == 2){
+		ns := vals[9];
+		us := vals[8] + ns / big 1000;
+		ns = ns % big 1000;
+		if(ns < big 0 && us > big 0){
+			us = us - big 1;
+			ns = ns + big 1000;
+		}else if(ns > big 0 && us < big 0){
+			us = us + big 1;
+			ns = ns - big 1000;
+		}
+		r.us = us; r.ns = ns;
+	}else
+		r.ns = vals[9];
+	r.d = tfdurfp(r.d); r.h = tfdurfp(r.h); r.mi = tfdurfp(r.mi);
+	r.s = tfdurfp(r.s); r.ms = tfdurfp(r.ms); r.us = tfdurfp(r.us);
+	r.ns = tfdurfp(r.ns);
+	tdchkdur(r);
+	return r;
+}
+
 tdchkdur(r: ref Dur)
 {
 	secs: big = r.d * big 86400 + r.h * big 3600 +
@@ -8058,9 +8359,23 @@ tdobjint(v: JsRead->V, name: string, def: int): int
 tdmonthcode(v: JsRead->V): int
 {
 	x := getprop(v, "monthCode");
-	if(x.tag != JsRead->VSTR || len x.s < 3 || x.s[0] != 'M')
+	if(x.tag == JsRead->VUNDEF)
 		return -1;
-	return (int x.s[1] - '0') * 10 + int x.s[2] - '0';
+	if(x.tag != JsRead->VSTR)
+		typethrow("monthCode must be a string");
+	ok := 0;
+	mo := 0;
+	if(len x.s == 3 || (len x.s == 4 && x.s[3] == 'L')){
+		if(x.s[0] == 'M' && x.s[1] >= '0' && x.s[1] <= '9' &&
+		   x.s[2] >= '0' && x.s[2] <= '9'){
+			mo = (int x.s[1] - '0') * 10 + int x.s[2] - '0';
+			if(mo >= 1 && mo <= 13)
+				ok = 1;
+		}
+	}
+	if(ok == 0)
+		errthrow(E_RANGE, "invalid monthCode");
+	return mo;
 }
 
 tdmonthcode_isL(v: JsRead->V): int
@@ -8174,6 +8489,8 @@ tdgetprop(v: JsRead->V, name: string): JsRead->V
 		if(name == "since") return mknative(N_TD_PDATE_SINCE);
 		if(name == "toPlainDateTime") return mknative(N_TD_PDATE_TOPDT);
 		if(name == "toZonedDateTime") return mknative(N_TD_PDATE_TOZDT);
+		if(name == "toPlainYearMonth") return mknative(N_TD_PDATE_TOPYM);
+		if(name == "toPlainMonthDay") return mknative(N_TD_PDATE_TOPMD);
 		if(name == "withCalendar") return mknative(N_TD_WITHCAL);
 	}
 	if(c == TD_DATETIME){
@@ -8252,6 +8569,7 @@ tdgetprop(v: JsRead->V, name: string): JsRead->V
 		if(name == "getTimeZoneTransition")
 			return mknative(N_TD_ZDT_GETTZTRANS);
 		if(name == "withPlainTime") return mknative(N_TD_ZDT_WITHPT);
+		if(name == "startOfDay") return mknative(N_TD_ZDT_STARTOFDAY);
 		if(name == "offsetNanoseconds") return tdgetfield(v, N_TD_G_OFFSETNS);
 		if(name == "offset") return tdgetfield(v, N_TD_G_OFFSET);
 		if(name == "hoursInDay") return tdgetfield(v, N_TD_G_HOURSINDAY);
@@ -8606,8 +8924,11 @@ tdgetfield(v: JsRead->V, id: int): JsRead->V
 			return mknum(real o.tarr[7]);
 		return mkint(o.tus);
 	}
-	if(id == N_TD_G_MICROSECONDS)
+	if(id == N_TD_G_MICROSECONDS){
+		if(o.tarr != nil)
+			return mknum(real o.tarr[8]);
 		return mkint(o.tns);
+	}
 	if(id == N_TD_G_NANOSECONDS){
 		if(o.cls == TD_DURATION){
 			if(o.tarr != nil)
@@ -10178,19 +10499,10 @@ tdparse_instant(s0: string): (big, int, int)
 			break;
 		}
 	if(cut >= 0){
-		if(tdvalidoff(rest[cut:]) == 0)
+		(ov, ook) := tdparse_offset(rest[cut:]);
+		if(ook == 0)
 			return (big 0, 0, 0);
-		sign := 1;
-		if(rest[cut] == '-')
-			sign = -1;
-		(o1, k1) := tdnum(rest, cut+1, 2);
-		o2 := 0;
-		if(cut + 3 < len rest && rest[cut+3] == ':'){
-			(o2, k1) = tdnum(rest, cut+4, 2);
-		}else if(cut + 3 < len rest){
-			(o2, k1) = tdnum(rest, cut+3, 2);
-		}
-		off = sign * (o1 * 3600 + o2 * 60);
+		off = ov;
 		rest = rest[0:cut];
 	}
 	(h, mi, se, ms, us, ns, ok2) := tdparse_time(rest);
@@ -11238,6 +11550,7 @@ rxcneg: int;
 # atom and global-slot caches for the interpreter hot path
 GCMAX: con 65536;
 atomcache: array of string;
+atomowner: array of ref JsRead->R;
 gcaslot: array of int;
 gcagen: array of int;
 gggen: int;
@@ -13226,19 +13539,25 @@ doeval(g: ref G, rr: ref JsRead->R, src: string, mode: int,
 	}
 	oldp := evalparent;
 	olds := dynstrict;
+	oldnt := newtargetv;
 	if(mode == 1){
 		evalparent = curfr;
 		dynstrict = f.jsmode & 1;
-	}
+		if(curfr != nil)
+			newtargetv = curfr.newt;
+	}else
+		newtargetv = mkundef();
 	{
 		rv := run(g, rr, f, nil, recv, nil);
 		evalparent = oldp;
 		dynstrict = olds;
+		newtargetv = oldnt;
 		return rv;
 	} exception e {
 	"*" =>
 		evalparent = oldp;
 		dynstrict = olds;
+		newtargetv = oldnt;
 		raise e;
 	}
 }
@@ -14171,9 +14490,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			x := argat(argv, 0);
 			if(x.tag != JsRead->VBIG)
 				typethrow("epochNanoseconds must be a BigInt");
-			z := strval(argat(argv, 1));
-			if(z == "")
-				typethrow("timeZone is required");
+			z := tdtzid(argat(argv, 1));
 			(csec, cnsec) := tdbig2ep(x.bigv);
 			tdvalidsec(csec);
 			return tdzdt_new(csec, cnsec, z);
@@ -14224,7 +14541,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				if(!ok)
 					errthrow(E_RANGE, "invalid zoned datetime string");
 				if(zone == "")
-					errthrow(E_RANGE, "timeZone is required");
+					zone = tdtzid(x);
 				if(hadf == 0){
 					(lsecf, foff2) := tzutc(zone, fsec);
 					fsec = lsecf;
@@ -14236,24 +14553,20 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				return zv0;
 			}
 			if(x.tag == JsRead->VOBJ){
-				tdchecktz(getprop(x, "timeZone"));
 				ev := getprop(x, "epochNanoseconds");
 				if(ev.tag == JsRead->VBIG){
 					zv := getprop(x, "timeZone");
-					if(zv.tag != JsRead->VSTR || zv.s == "")
-						typethrow("timeZone is required");
+					ztz := tdtzid(zv);
 					(zsec, znsec) := tdbig2ep(ev.bigv);
 					tdvalidsec(zsec);
-					zv1 := tdzdt_new(zsec, znsec, zv.s);
+					zv1 := tdzdt_new(zsec, znsec, ztz);
 					ccz1 := tdcalinput(x);
 					if(ccz1 != "")
 						zv1.o.boxed = ccz1;
 					return zv1;
 				}
 				zv := getprop(x, "timeZone");
-				if(zv.tag != JsRead->VSTR || zv.s == "")
-					typethrow("timeZone is required");
-				zone = zv.s;
+				zone = tdtzid(zv);
 				o := tdaspdt(x);
 				(lsec, lnsec) := tdmkep(daysfrom(o.ty, o.tm,
 					o.td), o.th, o.tmi, o.ts, o.tms,
@@ -14498,14 +14811,18 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				errthrow(E_RANGE, "invalid ISO year-month");
 			o := tdnew(TD_PYM);
 			o.ty = y; o.tm = mo; o.td = 1;
-			if(argv != nil && len argv >= 3){
+			if(argv != nil && len argv >= 3 &&
+			   argv[2].tag != JsRead->VUNDEF){
 				tdcheckcal(argv[2]);
 				cc := tdcalinput(argv[2]);
 				if(cc != "")
 					o.boxed = cc;
-				if(len argv >= 4)
-					o.td = tdint(argv[3]);
 			}
+			if(argv != nil && len argv >= 4 &&
+			   argv[3].tag != JsRead->VUNDEF)
+				o.td = tdint(argv[3]);
+			if(!tdvalid(y, mo, o.td))
+				errthrow(E_RANGE, "invalid ISO year-month");
 			return mkobj(o);
 		}
 		if(id == N_TD_PYM_FROM){
@@ -14513,7 +14830,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			tdsetoverflow(argat(argv, 1));
 			if(tdis(x, TD_PYM)){
 				o := tdnew(TD_PYM);
-				o.ty = x.o.ty; o.tm = x.o.tm; o.td = 1;
+				o.ty = x.o.ty; o.tm = x.o.tm; o.td = x.o.td;
 				o.boxed = tdcalv(x.o);
 				return mkobj(o);
 			}
@@ -14805,10 +15122,21 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				typethrow("Temporal.PlainMonthDay is not a function");
 			mo := tdint(argat(argv, 0));
 			d := tdint(argat(argv, 1));
-			if(!tdvalid(1972, mo, d))
+			ry := 1972;
+			cal := "";
+			if(argv != nil && len argv >= 3 &&
+			   argv[2].tag != JsRead->VUNDEF){
+				tdcheckcal(argv[2]);
+				cal = tdcalinput(argv[2]);
+			}
+			if(argv != nil && len argv >= 4 &&
+			   argv[3].tag != JsRead->VUNDEF)
+				ry = tdint(argv[3]);
+			if(!tdvalid(ry, mo, d))
 				errthrow(E_RANGE, "invalid ISO month-day");
 			o := tdnew(TD_PMD);
-			o.ty = 1972; o.tm = mo; o.td = d;
+			o.ty = ry; o.tm = mo; o.td = d;
+			o.boxed = cal;
 			return mkobj(o);
 		}
 		if(id == N_TD_PMD_FROM){
@@ -14816,7 +15144,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			tdsetoverflow(argat(argv, 1));
 			if(tdis(x, TD_PMD)){
 				o := tdnew(TD_PMD);
-				o.tm = x.o.tm; o.td = x.o.td; o.ty = 1972;
+				o.tm = x.o.tm; o.td = x.o.td; o.ty = x.o.ty;
 				o.boxed = tdcalv(x.o);
 				return mkobj(o);
 			}
@@ -14826,13 +15154,20 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				(mo, d, ok) := tdparse_md(x.s);
 				if(ok == 0)
 					errthrow(E_RANGE, "invalid month-day");
-				if(!tdvalid(1972, mo, d))
+				ty := 1972;
+				if(!tdvalid(ty, mo, d))
 					errthrow(E_RANGE, "invalid month-day");
 				o := tdnew(TD_PMD);
-				o.ty = 1972; o.tm = mo; o.td = d;
+				o.ty = ty; o.tm = mo; o.td = d;
+				cc := tdcalinput(x);
+				if(cc != "")
+					o.boxed = cc;
 				return mkobj(o);
 			}
 			if(x.tag == JsRead->VOBJ){
+				calp := tdcalinput(x);
+				if(calp == "")
+					calp = "iso8601";
 				mo := tdmonthcode(x);
 				mv := getprop(x, "month");
 				if(mv.tag != JsRead->VUNDEF){
@@ -14856,6 +15191,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				}
 				o := tdnew(TD_PMD);
 				o.ty = 1972; o.tm = mo; o.td = d;
+				o.boxed = calp;
 				return mkobj(o);
 			}
 			typethrow("cannot convert to PlainMonthDay");
@@ -15320,21 +15656,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			asg := 1;
 			if(id == N_TD_DUR_SUB)
 				asg = -1;
-			ar2 := ref Dur;
-			ar2.y = ar.y + big asg * br.y;
-			ar2.mo = ar.mo + big asg * br.mo;
-			ar2.w = ar.w + big asg * br.w;
-			ar2.d = ar.d + big asg * br.d;
-			ar2.h = ar.h; ar2.mi = ar.mi; ar2.s = ar.s;
-			ar2.ms = ar.ms; ar2.us = ar.us; ar2.ns = ar.ns;
-			ar2.h = ar2.h + big asg * br.h;
-			ar2.mi = ar2.mi + big asg * br.mi;
-			ar2.s = ar2.s + big asg * br.s;
-			ar2.ms = ar2.ms + big asg * br.ms;
-			ar2.us = ar2.us + big asg * br.us;
-			ar2.ns = ar2.ns + big asg * br.ns;
-			tdchkdur(ar2);
-			return tdmkdur(tdbalance(ar2));
+			return tdmkdur(tdadddur2(ar, br, asg));
 		}
 		if(id == N_TD_DUR_ROUND){
 			tdbrand(recv, "Duration");
@@ -16475,6 +16797,32 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			}
 			return mkobj(r);
 		}
+		if(id == N_TD_PDATE_TOPYM){
+			if(recv.tag != JsRead->VOBJ || recv.o.cls != TD_PDATE)
+				typethrow("not a PlainDate");
+			o := tdnew(TD_PYM);
+			o.boxed = tdcalv(recv.o);
+			o.ty = recv.o.ty; o.tm = recv.o.tm; o.td = 1;
+			return mkobj(o);
+		}
+		if(id == N_TD_PDATE_TOPMD){
+			if(recv.tag != JsRead->VOBJ || recv.o.cls != TD_PDATE)
+				typethrow("not a PlainDate");
+			o := tdnew(TD_PMD);
+			o.boxed = tdcalv(recv.o);
+			o.ty = recv.o.ty; o.tm = recv.o.tm; o.td = recv.o.td;
+			return mkobj(o);
+		}
+		if(id == N_TD_ZDT_STARTOFDAY){
+			if(recv.tag != JsRead->VOBJ || recv.o.cls != TD_ZDT)
+				typethrow("not a ZonedDateTime");
+			o := recv.o;
+			lsec := big daysfrom(o.ty, o.tm, o.td) * big 86400;
+			(esec, eoff) := tzutc(o.tstr, lsec);
+			r := tdzdt_new(esec, 0, o.tstr);
+			r.o.boxed = tdcalv(o);
+			return r;
+		}
 		if(id == N_TD_PTIME_TOPDT){
 			o := recv.o;
 			dv := argat(argv, 0);
@@ -16518,10 +16866,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(recv.tag != JsRead->VOBJ || recv.o.cls != TD_INSTANT)
 				typethrow("not an Instant");
 			tv := argat(argv, 0);
-			tdchecktz(tv);
-			tz := strval(tv);
-			if(tz == "")
-				tz = "UTC";
+			tz := "UTC";
+			if(tv.tag != JsRead->VUNDEF)
+				tz = tdtzid(tv);
 			return tdzdt_new(recv.o.tsec, recv.o.tnsec, tz);
 		}
 		if(id == N_TD_ZDT_GETTZTRANS){
@@ -16550,20 +16897,23 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return mkobj(o);
 		}
 		if(id == N_TD_NOW_PDATE){
-			if(argv != nil && len argv >= 1)
-				tdchecktz(argv[0]);
+			if(argv != nil && len argv >= 1 &&
+			   argv[0].tag != JsRead->VUNDEF)
+				tdtzid(argv[0]);
 			(y, mo, d, h, mi, se, mm, wd) := dateparts(nowms());
 			return tdmkdate(y, mo, d);
 		}
 		if(id == N_TD_NOW_PTIME){
-			if(argv != nil && len argv >= 1)
-				tdchecktz(argv[0]);
+			if(argv != nil && len argv >= 1 &&
+			   argv[0].tag != JsRead->VUNDEF)
+				tdtzid(argv[0]);
 			(y, mo, d, h, mi, se, mm, wd) := dateparts(nowms());
 			return tdmktime(h, mi, se, mm, 0, 0);
 		}
 		if(id == N_TD_NOW_PDT){
-			if(argv != nil && len argv >= 1)
-				tdchecktz(argv[0]);
+			if(argv != nil && len argv >= 1 &&
+			   argv[0].tag != JsRead->VUNDEF)
+				tdtzid(argv[0]);
 			(y, mo, d, h, mi, se, mm, wd) := dateparts(nowms());
 			o := tdnew(TD_DATETIME);
 			o.ty = y; o.tm = mo; o.td = d;
@@ -16572,11 +16922,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return mkobj(o);
 		}
 		if(id == N_TD_NOW_ZDT){
-			if(argv != nil && len argv >= 1)
-				tdchecktz(argv[0]);
-			z := strval(argat(argv, 0));
-			if(z == "")
-				z = "UTC";
+			z := "UTC";
+			if(argv != nil && len argv >= 1 &&
+			   argv[0].tag != JsRead->VUNDEF)
+				z = tdtzid(argv[0]);
 			(nsec1, nns1) := tdbig2ep(big (int nowms()) * big 1000000);
 			return tdzdt_new(nsec1, nns1, z);
 		}
@@ -17111,10 +17460,11 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 	if(id == N_BIGINT_CTOR){
 		x := argat(argv, 0);
 		if(x.tag == JsRead->VREAL){
-			b := big x.r;
-			if(real b != x.r)
+			z := x.r;
+			if(isnanx(z) || isinfx(z) ||
+			   (mt != nil && z != mt->floor(z)))
 				errthrow(E_RANGE, "The number " + strval(x) + " cannot be converted to a BigInt");
-			return mkbig(b);
+			return mkbig(strbig(sys->sprint("%.0f", z)));
 		}
 		if(x.tag == JsRead->VBIG)
 			return x;
@@ -17409,13 +17759,18 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			typethrow("not a symbol");
 		if(id == N_SYM_VALUEOF)
 			return recv;
+		(sd0, sh0) := symdesc(recv.o);
 		if(id == N_SYM_DESC){
 			dv := getplain(recv.o, "@@symdesc");
 			if(dv.tag == JsRead->VSTR)
 				return dv;
-			return mkstr(recv.o.boxed);
+			if(!sh0)
+				return mkundef();
+			return mkstr(sd0);
 		}
-		return mkstr("Symbol(" + recv.o.boxed + ")");
+		if(!sh0)
+			return mkstr("Symbol()");
+		return mkstr("Symbol(" + sd0 + ")");
 	}
 	if(id == N_SYM_FOR || id == N_SYM_KEYFOR){
 		av := argat(argv, 0);
@@ -17433,12 +17788,12 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		return mkobj(o);
 	}
 	if(id == N_SYMBOL){
-		desc := "";
-		if(argv != nil && len argv >= 1)
-			desc = strval(argv[0]);
+		symcount++;
 		o := ref JsRead->Obj;
 		o.nkind = OK_SYMBOL;
-		o.boxed = desc;
+		o.boxed = "@@sym:u:" + sys->sprint("%d", symcount);
+		if(argv != nil && len argv >= 1 && argv[0].tag != JsRead->VUNDEF)
+			o.boxed += ":" + strval(argv[0]);
 		return mkobj(o);
 	}
 	if(id >= N_ARR_EVERY && id <= N_ARR_OF){
@@ -18329,9 +18684,11 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				}
 				return mkbool(defok);
 			}
-			if(ov.tag == JsRead->VOBJ)
+			if(ov.tag == JsRead->VOBJ){
+				if(ov.o.isns != 0)
+					return mkbool(defnsprop(ov.o, kn, dsc));
 				defpropobj(ov.o, kn, dsc);
-			else if(ov.tag == JsRead->VFUNC)
+			}else if(ov.tag == JsRead->VFUNC)
 				defpropfun(ov.f, kn, dsc);
 			return mkbool(1);
 		}
@@ -20890,8 +21247,11 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				return mkobj(o.proto);
 			return mkobj(objproto);
 		}
-		if(id == N_OBJ_OWNNAMES)
+		if(id == N_OBJ_OWNNAMES){
+			if(o.isns != 0)
+				return mkobj(objkeys(o));
 			return mkobj(objkeysall(o));
+		}
 		if(id == N_OBJ_NAMES || id == N_OBJ_KEYITER || id == N_OBJ_VALUES ||
 		   id == N_OBJ_ENTRIES){
 			ks := objkeys(o);
@@ -21236,6 +21596,11 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					argv[2]);
 				if(defok == 0)
 					typethrow("proxy defineProperty returned false");
+				return argv[0];
+			}
+			if(argv[0].o.isns != 0){
+				if(defnsprop(argv[0].o, key, dsc) == 0)
+					typethrow("Cannot define property");
 				return argv[0];
 			}
 			defpropobj(argv[0].o, key, dsc);
@@ -22850,7 +23215,11 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			   sv.o.nkind == OK_SYMBOL){
 				if(constructing)
 					typethrow("cannot convert a Symbol to a string");
-				pv = mkstr("Symbol(" + sv.o.boxed + ")");
+				(sd1, sh1) := symdesc(sv.o);
+				if(!sh1)
+					pv = mkstr("Symbol()");
+				else
+					pv = mkstr("Symbol(" + sd1 + ")");
 			}else{
 				if(sv.tag == JsRead->VOBJ ||
 				   sv.tag == JsRead->VFUNC)
@@ -22995,6 +23364,575 @@ timerproc2(ms: int, t: ref Task)
 	timerch <-= t;
 }
 
+modbase(spec: string): string
+{
+	for(i := 0; i < len spec; i++)
+		if(spec[i] == ':')
+			return "";
+	j := 0;
+	for(i = 0; i < len spec; i++)
+		if(spec[i] == '/')
+			j = i + 1;
+	return spec[j:];
+}
+
+# package a closure cell as a namespace live binding
+mkbind(cell: ref JsRead->Obj): JsRead->V
+{
+	bo := ref JsRead->Obj;
+	bo.nkind = OK_PLAIN;
+	bo.isbind = 1;
+	bo.cell = cell;
+	return mkobj(bo);
+}
+
+addamb(idx: int, name: string)
+{
+	amblist = sys->sprint("%d:%s", idx, name) :: amblist;
+}
+
+isamb(idx: int, name: string): int
+{
+	k := sys->sprint("%d:%s", idx, name);
+	for(l := amblist; l != nil; l = tl l)
+		if(hd l == k)
+			return 1;
+	return 0;
+}
+
+modindex(nm: string): int
+{
+	for(i := 0; i < modn; i++)
+		if(modspec[i] == nm)
+			return i;
+	return -1;
+}
+
+exportidx(m: ref JsRead->Mod, name: string): int
+{
+	for(i := 0; i < m.nexport; i++)
+		if(m.exports[i].name == name)
+			return i;
+	return -1;
+}
+
+# the cell behind a namespace export, or nil
+nsgetcell(ns: JsRead->V, name: string): ref JsRead->Obj
+{
+	if(ns.tag != JsRead->VOBJ)
+		return nil;
+	for(i := 0; i < ns.o.nprop; i++){
+		p := ns.o.props[i];
+		if(p.name != name)
+			continue;
+		if(p.val.tag == JsRead->VOBJ && p.val.o != nil &&
+		   p.val.o.isbind != 0)
+			return p.val.o.cell;
+	}
+	return nil;
+}
+
+# read a module from the bundle and register it without evaluating it
+registermodule(nm: string): int
+{
+	if(nm == "" || moddir == "" || modn >= len modspec)
+		return -1;
+	(data, err) := readfile(moddir + "/" + nm + ".bc");
+	if(err != ""){
+		(em, e2) := readfile(moddir + "/" + nm + ".bc.err");
+		if(e2 == "" && len em > 0){
+			me := mkerr(E_SYNTAX,
+				"module '" + nm + "' failed to compile");
+			throwval = me;
+			raise "js: throw";
+		}
+		return -1;
+	}
+	(r2, rerr) := jsread->read(data);
+	if(rerr != "" || r2.root.tag != JsRead->VMOD ||
+	   r2.root.m == nil || r2.root.m.func == nil)
+		return -1;
+	m := r2.root.m;
+	nsi := modn;
+	ns := ref JsRead->Obj;
+	ns.nkind = OK_PLAIN;
+	ns.isns = 1;
+	ns.nullproto = 1;
+	modspec[nsi] = nm;
+	modns[nsi] = mkobj(ns);
+	modmods[nsi] = m;
+	modloading[nsi] = 0;
+	modn++;
+	return nsi;
+}
+
+# load and evaluate a module from the per-directory bytecode bundle
+loadmodule(spec: string): JsRead->V
+{
+	nm := modbase(spec);
+	if(nm == "" || moddir == "")
+		return mkundef();
+	i1 := modindex(nm);
+	if(i1 >= 0){
+		if(moderr[i1].tag != JsRead->VUNDEF){
+			throwval = moderr[i1];
+			raise "js: throw";
+		}
+		if(moddone[i1] == 0 && modloading[i1] == 0){
+			moddefer[i1] = 0;
+			evalmodule(i1);
+		}
+		return modns[i1];
+	}
+	nsi := registermodule(nm);
+	if(nsi < 0)
+		return mkundef();
+	evalmodule(nsi);
+	return modns[nsi];
+}
+
+# link imports and evaluate a registered module
+evalmodule(nsi: int)
+{
+	if(moddone[nsi] != 0)
+		return;
+	modloading[nsi] = 1;
+	m := modmods[nsi];
+	f := m.func;
+	ns := modns[nsi].o;
+	# evaluate side-effect dependencies (bare imports have no import entry)
+	for(ri := 0; ri < len m.reqs; ri++)
+		loadmodule(m.reqs[ri].name);
+	env := array[f.nclose] of ref JsRead->Obj;
+	for(i2 := 0; i2 < f.nclose; i2++){
+		e := ref JsRead->Obj;
+		e.pval = mkundef();
+		env[i2] = e;
+	}
+	for(i3 := 0; i3 < m.nimport; i3++){
+		imp := m.imports[i3];
+		depname := "";
+		if(imp.req >= 0 && imp.req < len m.reqs)
+			depname = m.reqs[imp.req].name;
+		dep := loadmodule(depname);
+		if(imp.vidx < 0 || imp.vidx >= len env)
+			continue;
+		if(dep.tag == JsRead->VUNDEF){
+			env[imp.vidx].pval = mkundef();
+			continue;
+		}
+		if(imp.isstar != 0 || imp.name == "*"){
+			env[imp.vidx].pval = dep;
+			continue;
+		}
+		di1 := modindex(modbase(depname));
+		if(di1 >= 0 && isamb(di1, imp.name)){
+			ie := mkerr(E_SYNTAX,
+				"ambiguous import " + imp.name);
+			moderr[nsi] = ie;
+			throwval = ie;
+			raise "js: throw";
+		}
+		dc := nsgetcell(dep, imp.name);
+		if(dc != nil)
+			env[imp.vidx] = dc;
+		else
+			env[imp.vidx].pval = getprop(dep, imp.name);
+	}
+	mv: JsRead->V;
+	mv.tag = JsRead->VFUNC;
+	mv.f = f;
+	mv.env = env;
+	# link phase: initialize hoisted module bindings with this === true
+	callv(curg, currr, mv, mkbool(1), nil);
+	# evaluation phase: run the module body with this === undefined
+	bodyp := callv(curg, currr, mv, mkundef(), nil);
+	if(bodyp.tag == JsRead->VOBJ && bodyp.o.nkind == OK_PROMISE &&
+	   bodyp.o.pstate == 2){
+		e := bodyp.o.pval;
+		bodyp.o.pstate = 1;
+		bodyp.o.pval = mkundef();
+		moderr[nsi] = e;
+		throwval = e;
+		raise "js: throw";
+	}
+	fillmodule(nsi, env);
+	modloading[nsi] = 0;
+	moddone[nsi] = 1;
+}
+
+# populate a module namespace from its export table
+fillmodule(nsi: int, env: array of ref JsRead->Obj)
+{
+	m := modmods[nsi];
+	ns := modns[nsi].o;
+	# local exports first: cells exist and are readable by re-exports
+	for(i4 := 0; i4 < m.nexport; i4++){
+		ex := m.exports[i4];
+		if(ex.kind != 0)
+			continue;
+		if(ex.vidx >= 0 && ex.vidx < len env){
+			setplain(ns, ex.name, mkbind(env[ex.vidx]));
+			pfset(ns, ex.name, P_NONCONF, 1);
+		}
+	}
+	# indirect re-exports share the dependency's cell
+	for(i4 = 0; i4 < m.nexport; i4++){
+		ex := m.exports[i4];
+		if(ex.kind == 0)
+			continue;
+		depname := "";
+		if(ex.req >= 0 && ex.req < len m.reqs)
+			depname = m.reqs[ex.req].name;
+		dep := loadmodule(depname);
+		if(dep.tag != JsRead->VUNDEF && ex.local != "*"){
+			di0 := modindex(modbase(depname));
+			if(di0 >= 0 && isamb(di0, ex.local)){
+				ae := mkerr(E_SYNTAX,
+					"ambiguous export " + ex.local);
+				moderr[nsi] = ae;
+				throwval = ae;
+				raise "js: throw";
+			}
+			di := modindex(modbase(depname));
+			if(di >= 0 && modloading[di] != 0){
+				ei := exportidx(modmods[di], ex.local);
+				if(ei >= 0 &&
+				   modmods[di].exports[ei].kind != 0){
+					ce := mkerr(E_SYNTAX,
+						"circular import of " +
+						ex.local);
+					moderr[nsi] = ce;
+					throwval = ce;
+					raise "js: throw";
+				}
+			}
+		}
+		dc: ref JsRead->Obj;
+		if(dep.tag == JsRead->VUNDEF)
+			dc = ref JsRead->Obj;
+		else if(ex.local == "*")
+			dc = ref JsRead->Obj;
+		else
+			dc = nsgetcell(dep, ex.local);
+		if(dc == nil)
+			dc = ref JsRead->Obj;
+		if(dc.pval.tag == JsRead->VUNDEF){
+			if(ex.local == "*" && dep.tag != JsRead->VUNDEF)
+				dc.pval = dep;
+			else if(dep.tag != JsRead->VUNDEF)
+				dc.pval = getprop(dep, ex.local);
+			else
+				dc.pval = mkundef();
+		}
+		setplain(ns, ex.name, mkbind(dc));
+		pfset(ns, ex.name, P_NONCONF, 1);
+	}
+	# export * from ...
+	snames: list of string = nil;
+	scells: list of ref JsRead->Obj = nil;
+	for(si := 0; si < m.nstar; si++){
+		req := m.stars[si];
+		if(req < 0 || req >= len m.reqs)
+			continue;
+		dep := loadmodule(m.reqs[req].name);
+		if(dep.tag == JsRead->VUNDEF || dep.tag != JsRead->VOBJ)
+			continue;
+		for(pi := 0; pi < dep.o.nprop; pi++){
+			pn := dep.o.props[pi].name;
+			if(pn == "default" || pn == "@@toStringTag")
+				continue;
+			dc := nsgetcell(dep, pn);
+			if(dc == nil)
+				continue;
+			if(hasplain(ns, pn)){
+				prev: ref JsRead->Obj;
+				prev = nil;
+				wasstar := 0;
+				sl := snames;
+				cl := scells;
+				for(; sl != nil; sl = tl sl){
+					if(hd sl == pn){
+						wasstar = 1;
+						prev = hd cl;
+						break;
+					}
+					cl = tl cl;
+				}
+				if(wasstar && prev != dc){
+					pv0 := prev.pval;
+					dv0 := dc.pval;
+					if(pv0.tag == JsRead->VOBJ &&
+					   dv0.tag == JsRead->VOBJ &&
+					   pv0.o == dv0.o)
+						continue;
+					addamb(nsi, pn);
+					continue;
+				}
+				continue;
+			}
+			snames = pn :: snames;
+			scells = dc :: scells;
+			setplain(ns, pn, mkbind(dc));
+			pfset(ns, pn, P_NONCONF, 1);
+		}
+	}
+	# ambiguous star exports are omitted from the namespace
+	for(l := amblist; l != nil; l = tl l){
+		k := hd l;
+		cpos := 0;
+		for(ci := 0; ci < len k; ci++)
+			if(k[ci] == ':'){ cpos = ci; break; }
+		if(cpos == 0)
+			continue;
+		if(int k[0:cpos] == nsi){
+			an := k[cpos+1:];
+			delprop(mkobj(ns), mkstr(an));
+		}
+	}
+	setplain(ns, "@@toStringTag", mkstr("Module"));
+	pfset(ns, "@@toStringTag",
+		P_NONENUM | P_NONWRITE | P_NONCONF, 1);
+	ns.frozen = 1;
+}
+
+# register the root module so a dynamic self-import reuses its namespace
+registerroot(m: ref JsRead->Mod): int
+{
+	nm := modbase(m.name);
+	if(nm == "" || modn >= len modspec)
+		return -1;
+	i := modindex(nm);
+	if(i >= 0)
+		return i;
+	nsi := modn;
+	ns := ref JsRead->Obj;
+	ns.nkind = OK_PLAIN;
+	ns.isns = 1;
+	ns.nullproto = 1;
+	modspec[nsi] = nm;
+	modns[nsi] = mkobj(ns);
+	modmods[nsi] = m;
+	modloading[nsi] = 1;
+	modn++;
+	return nsi;
+}
+
+readtext(path: string): (string, string)
+{
+	(buf, err) := readfile(path);
+	if(err != "")
+		return ("", err);
+	return (string buf[0:len buf], "");
+}
+
+# evaluate the asynchronous transitive dependencies of a deferred module
+deferwalk(i: int, seen: array of int)
+{
+	if(i < 0 || i >= modn || seen[i] != 0)
+		return;
+	seen[i] = 1;
+	if(modmods[i].tla != 0){
+		evalmodule(i);
+		return;
+	}
+	m := modmods[i];
+	for(k := 0; k < len m.reqs; k++){
+		nm := modbase(m.reqs[k].name);
+		di := modindex(nm);
+		if(di < 0)
+			di = registermodule(nm);
+		if(di >= 0)
+			deferwalk(di, seen);
+	}
+}
+
+deferprep(i: int)
+{
+	seen := array[len modspec] of int;
+	m := modmods[i];
+	for(k := 0; k < len m.reqs; k++){
+		nm := modbase(m.reqs[k].name);
+		di := modindex(nm);
+		if(di < 0)
+			di = registermodule(nm);
+		if(di >= 0){
+			if(modmods[di].tla != 0)
+				evalmodule(di);
+			else
+				deferwalk(di, seen);
+		}
+	}
+}
+
+# dynamic import: validate options, honor text/json modules, load a real module
+importinto(g: ref G, rr: ref JsRead->R, spv: JsRead->V,
+           ov: JsRead->V, pr: JsRead->V, phase: int)
+{
+	spec := strval(toprim(g, rr, spv, "string"));
+	typ := "";
+	if(ov.tag != JsRead->VUNDEF){
+		if(!((ov.tag == JsRead->VOBJ &&
+		      ov.o.nkind != OK_SYMBOL) ||
+		     ov.tag == JsRead->VFUNC)){
+			rejectp(pr, mkerr(E_TYPE,
+				"import options must be an object"));
+			return;
+		}
+		w := getprop(ov, "with");
+		if(w.tag != JsRead->VUNDEF){
+			if(!((w.tag == JsRead->VOBJ &&
+			      w.o.nkind != OK_SYMBOL) ||
+			     w.tag == JsRead->VFUNC)){
+				rejectp(pr, mkerr(E_TYPE,
+					"import attributes must be an object"));
+				return;
+			}
+			ks: ref JsRead->Obj;
+			if(w.o.nkind == OK_PROXY)
+				ks = objkeysall(w.o);
+			else
+				ks = objkeys(w.o);
+			for(i := 0; i < ks.nelem; i++){
+				if(ks.elems[i].tag != JsRead->VSTR)
+					continue;
+				kn := ks.elems[i].s;
+				if(len kn >= 2 && kn[0:2] == "@@")
+					continue;
+				if(w.o.nkind == OK_PROXY){
+					dsc := proxy_desc(w, kn);
+					if(dsc.tag != JsRead->VOBJ)
+						continue;
+					if(!truthy(getprop(dsc, "enumerable")))
+						continue;
+				}
+				vv := getprop(w, kn);
+				if(vv.tag != JsRead->VSTR){
+					rejectp(pr, mkerr(E_TYPE,
+						"import attribute value must be a string"));
+					return;
+				}
+				if(kn == "type")
+					typ = vv.s;
+			}
+		}
+	}
+	if(typ == "text" || typ == "json"){
+		(txt, err) := readtext(moddir + "/" + modbase(spec));
+		if(err != ""){
+			rejectp(pr, mkerr(E_TYPE,
+				"Cannot find module '" + spec + "'"));
+			return;
+		}
+		dv := mkstr(txt);
+		if(typ == "json"){
+			jv := getg(g, "JSON");
+			pf := getprop(jv, "parse");
+			dv = callv(g, rr, pf, jv,
+				array[1] of {* => mkstr(txt)});
+		}
+		ns := ref JsRead->Obj;
+		ns.nkind = OK_PLAIN;
+		ns.isns = 1;
+		ns.nullproto = 1;
+		setplain(ns, "default", dv);
+		pfset(ns, "default", P_NONCONF, 1);
+		setplain(ns, "@@toStringTag", mkstr("Module"));
+		pfset(ns, "@@toStringTag",
+			P_NONENUM | P_NONWRITE | P_NONCONF, 1);
+		ns.frozen = 1;
+		resolvep(pr, mkobj(ns));
+		return;
+	}
+	if(phase == 2){
+		# source phase imports are not available for source text modules
+		i := modindex(modbase(spec));
+		if(i < 0)
+			i = registermodule(modbase(spec));
+		if(i < 0){
+			rejectp(pr, mkerr(E_TYPE,
+				"Cannot find module '" + spec + "'"));
+			return;
+		}
+		rejectp(pr, mkerr(E_SYNTAX,
+			"source phase import is not available"));
+		return;
+	}
+	if(phase == 1){
+		i := modindex(modbase(spec));
+		if(i < 0)
+			i = registermodule(modbase(spec));
+		if(i < 0){
+			rejectp(pr, mkerr(E_TYPE,
+				"Cannot find module '" + spec + "'"));
+			return;
+		}
+		if(moderr[i].tag != JsRead->VUNDEF){
+			rejectp(pr, moderr[i]);
+			return;
+		}
+		if(modmods[i].tla != 0){
+			evalmodule(i);
+		}else{
+			moddefer[i] = 1;
+			deferprep(i);
+		}
+		fulfillp(pr, modns[i]);
+		return;
+	}
+	dep := loadmodule(spec);
+	if(dep.tag == JsRead->VUNDEF){
+		rejectp(pr, mkerr(E_TYPE,
+			"Cannot find module '" + spec + "'"));
+		return;
+	}
+	resolvep(pr, dep);
+}
+
+# closure cells and import bindings for the root module
+rootenv(m: ref JsRead->Mod): array of ref JsRead->Obj
+{
+	f := m.func;
+	for(ri := 0; ri < len m.reqs; ri++)
+		loadmodule(m.reqs[ri].name);
+	env := array[f.nclose] of ref JsRead->Obj;
+	for(i2 := 0; i2 < f.nclose; i2++){
+		e := ref JsRead->Obj;
+		e.pval = mkundef();
+		env[i2] = e;
+	}
+	for(i3 := 0; i3 < m.nimport; i3++){
+		imp := m.imports[i3];
+		if(imp.vidx < 0 || imp.vidx >= len env)
+			continue;
+		depname := "";
+		if(imp.req >= 0 && imp.req < len m.reqs)
+			depname = m.reqs[imp.req].name;
+		dep := loadmodule(depname);
+		if(dep.tag == JsRead->VUNDEF){
+			env[imp.vidx].pval = mkundef();
+			continue;
+		}
+		if(imp.isstar != 0 || imp.name == "*"){
+			env[imp.vidx].pval = dep;
+			continue;
+		}
+		di1 := modindex(modbase(depname));
+		if(di1 >= 0 && isamb(di1, imp.name)){
+			ie := mkerr(E_SYNTAX,
+				"ambiguous import " + imp.name);
+			throwval = ie;
+			raise "js: throw";
+		}
+		dc := nsgetcell(dep, imp.name);
+		if(dc != nil)
+			env[imp.vidx] = dc;
+		else
+			env[imp.vidx].pval = getprop(dep, imp.name);
+	}
+	return env;
+}
+
 readfile(path: string): (array of byte, string)
 {
 	fd := sys->open(path, Sys->OREAD);
@@ -23061,7 +23999,9 @@ K_FOR_AWAIT_OF_START, K_FOR_AWAIT_OF_NEXT,
 K_PRIVATE_SYMBOL, K_DEFINE_PRIVATE_FIELD, K_GET_PRIVATE_FIELD,
 K_PUT_PRIVATE_FIELD, K_ADD_BRAND, K_CHECK_BRAND, K_PRIVATE_IN,
 K_WITH_GET_VAR, K_WITH_PUT_VAR, K_WITH_DELETE_VAR, K_WITH_MAKE_REF,
-K_WITH_GET_REF, K_YIELD_STAR, K_ASYNC_YIELD_STAR, K_ITER_CALL: con iota;
+K_WITH_GET_REF, K_YIELD_STAR, K_ASYNC_YIELD_STAR, K_ITER_CALL,
+K_APPLY_EVAL, K_IMPORT, K_IMPORT_DEFER, K_IMPORT_SOURCE, K_DEFINE_CLASS_COMPUTED,
+K_PUT_VAR_REF_CHECK_INIT, K_MAKE_VAR_REF_REF: con iota;
 
 kind: array of int;
 
@@ -23162,6 +24102,13 @@ initkind()
 		OpName("add_loc", K_ADD_LOC),
 		OpName("rest", K_REST),
 		OpName("apply", K_APPLY),
+		OpName("apply_eval", K_APPLY_EVAL),
+		OpName("import", K_IMPORT),
+		OpName("import_defer", K_IMPORT_DEFER),
+		OpName("import_source", K_IMPORT_SOURCE),
+		OpName("define_class_computed", K_DEFINE_CLASS_COMPUTED),
+		OpName("put_var_ref_check_init", K_PUT_VAR_REF_CHECK_INIT),
+		OpName("make_var_ref_ref", K_MAKE_VAR_REF_REF),
 		OpName("set_home_object", K_SET_HOME_OBJECT),
 		OpName("get_super_value", K_GET_SUPER_VALUE),
 		OpName("put_super_value", K_PUT_SUPER_VALUE),
@@ -23318,7 +24265,7 @@ initkind()
 	kind = array[256] of int;
 	for(i := 0; i < 256; i++)
 		kind[i] = K_INVALID;
-	for(i = 0; i < 248; i++){
+	for(i = 0; i < 256; i++){
 		nm := meta->opname(i);
 		for(j := 0; j < len ktab; j++)
 			if(nm == ktab[j].name){
@@ -23522,6 +24469,8 @@ mkint(n: int): JsRead->V
 
 Frame: adt {
 	f:	ref JsRead->Func;
+	rr:	ref JsRead->R;
+	newt:	JsRead->V;
 	pc:	int;
 	sp:	int;
 	stk:	array of JsRead->V;
@@ -23752,6 +24701,8 @@ refset(g: ref G, fr: ref Frame, rv: JsRead->V, val: JsRead->V)
 		return;
 	if(rv.o.refkind == 0)
 		setg(g, rv.o.boxed, val);
+	else if(rv.o.refkind == 3)
+		vrefset(fr, rv.o.off, val);
 	else if(rv.o.off >= 0 && rv.o.off < len fr.loc)
 		locset(fr, rv.o.off, val);
 }
@@ -23762,6 +24713,8 @@ refget(g: ref G, fr: ref Frame, rv: JsRead->V): JsRead->V
 		return mkundef();
 	if(rv.o.refkind == 0)
 		return getg(g, rv.o.boxed);
+	if(rv.o.refkind == 3)
+		return vrefget(fr, rv.o.off);
 	if(rv.o.off >= 0 && rv.o.off < len fr.loc)
 		return locget(fr, rv.o.off);
 	return mkundef();
@@ -24990,6 +25943,8 @@ hasprop(v: JsRead->V, name: string, depth: int): int
 {
 	if(depth > 32)
 		return 0;
+	if(v.tag == JsRead->VOBJ && v.o.isns != 0)
+		return hasplain(v.o, name);
 	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_PROXY){
 		tr := proxytrap(v, "has");
 		if(tr.tag == JsRead->VFUNC || tr.tag == VNATIVE){
@@ -25386,9 +26341,50 @@ flatten(o: ref JsRead->Obj, depth: int, out: ref JsRead->Obj, lim: int)
 	}
 }
 
+# module namespace [[OwnPropertyKeys]]: exported names sorted, then symbols
+nskeys(o: ref JsRead->Obj, all: int): ref JsRead->Obj
+{
+	n := 0;
+	for(i := 0; i < o.nprop; i++){
+		nm := o.props[i].name;
+		if(!(len nm >= 2 && nm[0:2] == "@@"))
+			n++;
+	}
+	a := array[n] of string;
+	n = 0;
+	for(i = 0; i < o.nprop; i++){
+		nm := o.props[i].name;
+		if(!(len nm >= 2 && nm[0:2] == "@@")){
+			a[n] = nm;
+			n++;
+		}
+	}
+	for(i = 1; i < n; i++){
+		v := a[i];
+		j := i - 1;
+		while(j >= 0 && strcmp2(a[j], v) > 0){
+			a[j + 1] = a[j];
+			j--;
+		}
+		a[j + 1] = v;
+	}
+	k := newlist();
+	for(i = 0; i < n; i++)
+		listpush(k, mkstr(a[i]));
+	if(all != 0)
+		for(i = 0; i < o.nprop; i++){
+			nm := o.props[i].name;
+			if(len nm >= 2 && nm[0:2] == "@@")
+				listpush(k, mkstr(nm));
+		}
+	return k;
+}
+
 objkeys(o: ref JsRead->Obj): ref JsRead->Obj
 {
 	i: int;
+	if(o.isns != 0)
+		return nskeys(o, 0);
 	if(o.nkind == OK_PROXY){
 		pv := mkobj(o);
 		all := objkeysall(o);
@@ -25445,6 +26441,8 @@ objkeys(o: ref JsRead->Obj): ref JsRead->Obj
 objkeysall(o: ref JsRead->Obj): ref JsRead->Obj
 {
 	i: int;
+	if(o.isns != 0)
+		return nskeys(o, 1);
 	if(o.nkind == OK_PROXY){
 		pv := mkobj(o);
 		tr := proxytrap(pv, "ownKeys");
@@ -25588,13 +26586,13 @@ toprim(g: ref G, rr: ref JsRead->R, v: JsRead->V, hint: string): JsRead->V
 		}
 	}
 	if(v.tag == JsRead->VFUNC){
-		fv := getfprop(v.f, "valueOf");
+		fv := getprop(v, "valueOf");
 		if(fv.tag == JsRead->VFUNC || fv.tag == VNATIVE){
 			r := callv(g, rr, fv, v, nil);
 			if(r.tag != JsRead->VOBJ && r.tag != JsRead->VFUNC)
 				return r;
 		}
-		tv := getfprop(v.f, "toString");
+		tv := getprop(v, "toString");
 		if(tv.tag == JsRead->VFUNC || tv.tag == VNATIVE){
 			r := callv(g, rr, tv, v, nil);
 			if(r.tag != JsRead->VOBJ && r.tag != JsRead->VFUNC)
@@ -25779,8 +26777,12 @@ strval(v: JsRead->V): string
 		return joinarray(v.o, ",");
 	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_DATE)
 		return datefmt(v.o);
-	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_SYMBOL)
-		return "Symbol(" + v.o.boxed + ")";
+	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_SYMBOL){
+		(sd2, sh2) := symdesc(v.o);
+		if(!sh2)
+			return "Symbol()";
+		return "Symbol(" + sd2 + ")";
+	}
 	if(v.tag == JsRead->VOBJ)
 		return "[object Object]";
 	return "undefined";
@@ -25872,6 +26874,9 @@ mkframe(f: ref JsRead->Func, args: array of JsRead->V, recv: JsRead->V,
 {
 	fr := ref Frame;
 	fr.f = f;
+	fr.rr = f.rr;
+	fr.newt = newtargetv;
+	newtargetv = mkundef();
 	fr.thisv = recv;
 	fr.env = env;
 	fr.pc = 0;
@@ -25894,6 +26899,23 @@ mkframe(f: ref JsRead->Func, args: array of JsRead->V, recv: JsRead->V,
 			fr.args[i] = args[i];
 	}
 	return fr;
+}
+
+# description and presence for a symbol object
+symdesc(o: ref JsRead->Obj): (string, int)
+{
+	b := o.boxed;
+	if(len b >= 8 && b[0:8] == "@@sym:f:")
+		return (b[8:], 1);
+	if(len b >= 8 && b[0:8] == "@@sym:u:"){
+		k := 8;
+		while(k < len b && b[k] != ':')
+			k++;
+		if(k < len b)
+			return (b[k+1:], 1);
+		return ("", 0);
+	}
+	return (b, 1);
 }
 
 pvkey(sym: JsRead->V): string
@@ -26367,6 +27389,7 @@ reenter(fr: ref Frame, fv: JsRead->V, argv: array of JsRead->V, recv: JsRead->V)
 	if(trace)
 		sys->print("reenter %s nstack%d nargs%d\n", nf.name, nf.nstack, nf.nargs);
 	fr.f = nf;
+	fr.rr = nf.rr;
 	fr.pc = 0;
 	fr.sp = 0;
 	fr.ncatch = 0;
@@ -26466,6 +27489,8 @@ runframe(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 
 runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 {
+	if(fr.rr != nil)
+		rr = fr.rr;
 	for(;;){
 	    {
 		for(;;){
@@ -26689,9 +27714,17 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				nv.f = fr.f;
 				pushv(fr, nv);
 			}else if(so == 3){
-				pushv(fr, newtargetv);
+				pushv(fr, fr.newt);
 			}else if(so == 4){
 				pushv(fr, getfprop(fr.f, "@@home"));
+			}else if(so == 6){
+				mo := ref JsRead->Obj;
+				mo.nkind = OK_PLAIN;
+				mo.nullproto = 1;
+				setplain(mo, "url",
+					mkstr("file://" + moddir + "/" +
+					fr.f.filename));
+				pushv(fr, mkobj(mo));
 			}else
 				pushv(fr, mkundef());
 		K_IS_UNDEF or K_IS_NULL =>
@@ -26751,7 +27784,10 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 		K_DELETE =>
 			kv := popv(fr);
 			ov := popv(fr);
-			pushv(fr, mkbool(delprop(ov, kv)));
+			dok := delprop(ov, kv);
+			if(dok == 0 && curstrict != 0)
+				typethrow("Cannot delete property");
+			pushv(fr, mkbool(dok));
 		K_REGEXP =>
 			fl := popv(fr);
 			pt := popv(fr);
@@ -26850,6 +27886,8 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			val := popv(fr);
 			ov := popv(fr);
 			setprop(ov, nm, val);
+			if(!setok && curstrict != 0)
+				typethrow("attempt to set a readonly property");
 		K_GET_ARRAY =>
 			key := popv(fr);
 			ov := popv(fr);
@@ -26878,8 +27916,12 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			val := popv(fr);
 			key := popv(fr);
 			ov := popv(fr);
-			if(faststore(ov, key, val) < 0)
+			setok = 1;
+			if(faststore(ov, key, val) < 0){
 				setindex(ov, key, val);
+				if(!setok && curstrict != 0)
+					typethrow("attempt to set a readonly property");
+			}
 		K_TO_PROPKEY =>
 			ov := topv(fr);
 			if(ov.tag != JsRead->VSTR && ov.tag != JsRead->VOBJ)
@@ -26909,7 +27951,8 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			diff := op32(fr.f.code, fr.pc);
 			fr.pc += diff;
 		K_CHECK_CTOR =>
-			# called with new from our call_constructor path; no-op
+			if(fr.newt.tag == JsRead->VUNDEF)
+				typethrow("class constructors must be invoked with 'new'");
 		K_INIT_CTOR =>
 			sv := getfprop(fr.f, "@@super");
 			thv := fr.thisv;
@@ -26917,9 +27960,12 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				thv = newthis();
 			if(sv.tag == JsRead->VFUNC || sv.tag == VNATIVE ||
 			   sv.tag == JsRead->VOBJ){
+				oldnt2 := newtargetv;
+				newtargetv = fr.newt;
 				constructing = 1;
 				rv2 := callv(g, rr, sv, thv, fr.args);
 				constructing = 0;
+				newtargetv = oldnt2;
 				if(rv2.tag == JsRead->VOBJ)
 					thv = rv2;
 			}
@@ -27005,6 +28051,38 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			}
 			pushv(fr, ct);
 			pushv(fr, mkobj(po));
+		K_DEFINE_CLASS_COMPUTED =>
+			nm := resolveatom(rr, op32(fr.f.code, fr.pc));
+			cflags := int fr.f.code[fr.pc + 4];
+			fr.pc += 5;
+			ct := closurize(fr, popv(fr));
+			parent := popv(fr);
+			nmv := topv(fr);
+			cname := "";
+			if(nmv.tag == JsRead->VSTR)
+				cname = nmv.s;
+			else if(nmv.tag != JsRead->VUNDEF)
+				cname = strval(toprim(g, rr, nmv, "string"));
+			po := ref JsRead->Obj;
+			po.nkind = OK_PLAIN;
+			setplain(po, "constructor", ct);
+			markhidden(po, "constructor");
+			if(parent.tag == JsRead->VFUNC ||
+			   parent.tag == JsRead->VOBJ ||
+			   parent.tag == VNATIVE){
+				pv := getprop(parent, "prototype");
+				if(pv.tag == JsRead->VOBJ)
+					po.proto = pv.o;
+			}
+			if(ct.tag == JsRead->VFUNC){
+				setfprop(ct.f, "@@super", parent);
+				setfprop(ct.f, "@@home", mkobj(po));
+				setfprop(ct.f, "prototype", mkobj(po));
+				if(cname != "")
+					ct.f.name = cname;
+			}
+			pushv(fr, ct);
+			pushv(fr, mkobj(po));
 		K_FOR_IN_START =>
 			ov := popv(fr);
 			ks := newlist();
@@ -27047,6 +28125,16 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 		K_PUT_VAR_REF or K_PUT_VAR_REF_CHECK =>
 			vrefset(fr, op16(fr.f.code, fr.pc), popv(fr));
 			fr.pc += 2;
+		K_PUT_VAR_REF_CHECK_INIT =>
+			vi := op16(fr.f.code, fr.pc);
+			fr.pc += 2;
+			vv := popv(fr);
+			if(fr.env != nil && vi >= 0 && vi < len fr.env &&
+			   fr.env[vi] != nil &&
+			   fr.env[vi].pval.tag != JsRead->VUNDEF)
+				errthrow(E_REF,
+					"variable already initialized");
+			vrefset(fr, vi, vv);
 		K_SET_VAR_REF =>
 			vrefset(fr, op16(fr.f.code, fr.pc), topv(fr));
 			fr.pc += 2;
@@ -27153,7 +28241,34 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			aitv := fr.stk[fr.sp-3];
 			anxt := fr.stk[fr.sp-2];
 			ares := callv(g, rr, anxt, aitv, nil);
-			pushv(fr, ares);
+			if(ares.tag == JsRead->VOBJ &&
+			   ares.o.nkind == OK_PROMISE){
+				pushv(fr, ares);
+			}else{
+				# sync iterator: for-await awaits the yielded value
+				av := mkundef();
+				ad := 0;
+				if(ares.tag == JsRead->VOBJ){
+					av = getprop(ares, "value");
+					ad = truthy(getprop(ares, "done"));
+				}
+				if(!ad && av.tag == JsRead->VOBJ &&
+				   av.o.nkind == OK_PROMISE){
+					if(av.o.pstate == 2){
+						throwval = av.o.pval;
+						raise "js: throw";
+					}
+					if(av.o.pstate == 1)
+						av = av.o.pval;
+					else
+						av = mkundef();
+				}
+				ro := ref JsRead->Obj;
+				ro.nkind = OK_PLAIN;
+				setplain(ro, "value", av);
+				setplain(ro, "done", mkbool(ad));
+				pushv(fr, mkobj(ro));
+			}
 		K_FOR_OF_NEXT =>
 			delta := int fr.f.code[fr.pc];
 			fr.pc++;
@@ -27254,6 +28369,12 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				rk = 1;
 			pushv(fr, mkref(nm, rk, idx));
 			pushv(fr, mkundef());
+		K_MAKE_VAR_REF_REF =>
+			nm := resolveatom(rr, op32(fr.f.code, fr.pc));
+			idx := op16(fr.f.code, fr.pc + 4);
+			fr.pc += 6;
+			pushv(fr, mkref(nm, 3, idx));
+			pushv(fr, mkstr(nm));
 		K_GET_REF_VALUE =>
 			base := fr.stk[fr.sp-2];
 			if(base.tag == JsRead->VOBJ && base.o.nkind == OK_REF)
@@ -27350,8 +28471,11 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 						val = tacoerce(o.takind, val);
 					o.elems[i] = val;
 				}
-			}else
+			}else{
 				setprop(ov, propekey(key), val);
+				if(!setok && curstrict != 0)
+					typethrow("attempt to set a readonly property");
+			}
 			fr.sp--;
 		K_APPEND =>
 			enum := popv(fr);
@@ -27410,11 +28534,17 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				}else if(so.nkind == OK_PLAIN){
 					for(i := 0; i < so.nprop; i++){
 						nm := so.props[i].name;
+						if((so.props[i].flags & P_NONENUM) != 0)
+							continue;
 						skip := 0;
-						if(exc.tag == JsRead->VOBJ && exc.o.nkind == OK_LIST)
+						if(exc.tag == JsRead->VOBJ &&
+						   exc.o.nkind == OK_LIST){
 							for(j := 0; j < exc.o.nelem; j++)
 								if(strval(exc.o.elems[j]) == nm)
 									skip = 1;
+						}else if(exc.tag == JsRead->VOBJ &&
+						   hasplain(exc.o, nm))
+							skip = 1;
 						if(!skip)
 							setprop(tgt, nm, getprop(src, nm));
 					}
@@ -27638,6 +28768,33 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 						tv2, argv2));
 			}else
 				pushv(fr, callv(g, rr, fv2, tv2, argv2));
+		K_APPLY_EVAL =>
+			ai := op16(fr.f.code, fr.pc);
+			fr.pc += 2;
+			av := popv(fr);
+			fv2 := popv(fr);
+			argv2 := arglist(av);
+			pushv(fr, callv(g, rr, fv2, mkundef(), argv2));
+		K_IMPORT or K_IMPORT_DEFER or K_IMPORT_SOURCE =>
+			ov2 := popv(fr);	# import options
+			spv := popv(fr);
+			pr := newpromise();
+			ph := 0;
+			if(kind[op] == K_IMPORT_DEFER)
+				ph = 1;
+			else if(kind[op] == K_IMPORT_SOURCE)
+				ph = 2;
+			{
+				importinto(g, rr, spv, ov2, pr, ph);
+			} exception e {
+			"js: throw" =>
+				rejectp(pr, throwval);
+				throwval.tag = JsRead->VUNDEF;
+			"*" =>
+				rejectp(pr,
+				  mkerr(E_ERROR, "module evaluation failed"));
+			}
+			pushv(fr, pr);
 		K_DEFINE_METHOD_COMPUTED =>
 			fl2 := int fr.f.code[fr.pc];
 			fr.pc++;
@@ -27645,6 +28802,8 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			kv2 := popv(fr);
 			ovm := topv(fr);
 			mnm := propekey(kv2);
+			if(mnm == "prototype" && ovm.tag == JsRead->VFUNC)
+				typethrow("Cannot redefine property: prototype");
 			if(mval.tag == JsRead->VFUNC){
 				mval.f.name = mnm;
 				setfprop(mval.f, "@@home", ovm);
@@ -28002,8 +29161,21 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 					else
 						yes = av.tag == JsRead->VOBJ &&
 							av.o.etype == cls;
-				}else if(ct.b == N_OBJECT_CTOR)
-					yes = av.tag == JsRead->VOBJ;
+				}else if(ct.b == N_OBJECT_CTOR){
+					yes = 0;
+					if(av.tag == JsRead->VOBJ){
+						cur := av.o.proto;
+						if(cur == nil && av.o.nullproto == 0)
+							yes = 1;
+						for(k := 0; cur != nil && k < 32; k++){
+							if(cur == objproto){
+								yes = 1;
+								break;
+							}
+							cur = cur.proto;
+						}
+					}
+				}
 				else if(ct.b == N_ARRAY_CTOR)
 					yes = av.tag == JsRead->VOBJ && av.o.nkind == OK_LIST;
 				else if(ct.b == N_FUNCTION)
@@ -28221,6 +29393,7 @@ init(nil: ref Draw->Context, argv: list of string)
 	rxbn = 0;
 	rxadv = 1;
 	atomcache = array[GCMAX] of string;
+	atomowner = array[GCMAX] of ref JsRead->R;
 	gcaslot = array[GCMAX] of int;
 	gcagen = array[GCMAX] of int;
 	gggen = 1;
@@ -28229,6 +29402,15 @@ init(nil: ref Draw->Context, argv: list of string)
 	natdel = array[4096] of int;
 	natname = array[4096] of string;
 	natlen = array[4096] of int;
+	modspec = array[64] of string;
+	modns = array[64] of JsRead->V;
+	moderr = array[64] of JsRead->V;
+	modloading = array[64] of int;
+	moddefer = array[64] of int;
+	moddone = array[64] of int;
+	modmods = array[64] of ref JsRead->Mod;
+	modn = 0;
+	amblist = nil;
 	for(ni := 0; ni < len natlen; ni++)
 		natlen[ni] = -1;
 	chn_year = array[] of {-25537, -25153, -24799, -24444, -24061, -23707, -23352, -22968, -22614, -22259, -21875, -21521, -21137, -20783, -20429, -20045, -19691, -19336, -18952, -18597, -18213, -17859, -17505, -17121, -16767, -16413, -16028, -15674, -15319, -14935, -14581, -14198, -13844, -13489, -13105, -12750, -12396, -12012, -11658, -11274, -10920, -10566, -10182, -9827, -9473, -9088, -8734, -8380, -7996, -7642, -7258, -6904, -6549, -6165, -5811, -5456, -5072, -4718, -4335, -3980, -3626, -3242, -2887, -2533, -2149, -1794, -1441, -1057, -702, -318, 36, 391, 775, 1129, 1483, 1867, 2221, 2605, 2959, 3314, 3698, 4053, 4407, 4791, 5145, 5529, 5883, 6237, 6621, 6976, 7331, 7715, 8069, 8423, 8806, 9161, 9545, 9899, 10254, 10638, 10992, 11346, 11730, 12084, 12439, 12823, 13177, 13562, 13916, 14270, 14654, 15008, 15362, 15746, 16101, 16485, 16839, 17194, 17578, 17932, 18286, 18670, 19024, 19379, 19763, 20117, 20501, 20855, 21209, 21593, 21948, 22302, 22686, 23041, 23425, 23779, 24133, 24517, 24871, 25225, 25609, 25964, 26319, 26703, 27057, 27441, 27795, 28149, 28533, 28887, 29242, 29626, 29981, 30365, 30719, 31073, 31456, 31811, 32165, 32549, 32904, 33258, 33642, 33996, 34380, 34734, 35089, 35473, 35827, 36182, 36566, 36920, 37304, 37658, 38012, 38396, 38751, 39105, 39489, 39844, 40198, 40582, 40936, 41320, 41674, 42029, 42413, 42767, 43122, 43505, 43859, 44243, 44597, 44952, 45336, 45691, 46045, 46429, 46783};
@@ -28244,12 +29426,21 @@ init(nil: ref Draw->Context, argv: list of string)
 	initkind();
 
 	argv = tl argv;
-	while(argv != nil && (hd argv == "-t" || hd argv == "-q")){
-		if(hd argv == "-t")
+	while(argv != nil){
+		if(hd argv == "-t"){
 			trace = 1;
-		else
+			argv = tl argv;
+		}else if(hd argv == "-q"){
 			quiet = 1;
-		argv = tl argv;
+			argv = tl argv;
+		}else if(hd argv == "-m"){
+			argv = tl argv;
+			if(argv != nil){
+				moddir = hd argv;
+				argv = tl argv;
+			}
+		}else
+			break;
 	}
 	if(argv == nil){
 		sys->print("usage: jsvm file.bc [dom-address]\n");
@@ -28278,6 +29469,7 @@ init(nil: ref Draw->Context, argv: list of string)
 	currr = rr;
 	root := rr.root;
 if(root.tag == JsRead->VMOD && root.m != nil && root.m.func != nil){
+		rootm = root.m;
 		modv: JsRead->V;
 		modv.tag = JsRead->VFUNC;
 		modv.f = root.m.func;
@@ -28319,6 +29511,8 @@ if(root.tag != JsRead->VFUNC){
 	setplain(tdpro[TD_PDATE], "since", mkn(N_TD_PDATE_SINCE, "since"));
 	setplain(tdpro[TD_PDATE], "toPlainDateTime", mkn(N_TD_PDATE_TOPDT, "toPlainDateTime"));
 	setplain(tdpro[TD_PDATE], "toZonedDateTime", mkn(N_TD_PDATE_TOZDT, "toZonedDateTime"));
+	setplain(tdpro[TD_PDATE], "toPlainYearMonth", mkn(N_TD_PDATE_TOPYM, "toPlainYearMonth"));
+	setplain(tdpro[TD_PDATE], "toPlainMonthDay", mkn(N_TD_PDATE_TOPMD, "toPlainMonthDay"));
 	setplain(tdpro[TD_PTIME], "constructor", mknative(N_TD_PTIME_CTOR));
 	setplain(tdpro[TD_PTIME], "toString", mkn(N_TD_TOSTRING, "toString"));
 	setplain(tdpro[TD_PTIME], "toJSON", mkn(N_TD_TOJSON, "toJSON"));
@@ -28350,6 +29544,7 @@ if(root.tag != JsRead->VFUNC){
 	setplain(tdpro[TD_ZDT], "round", mkn(N_TD_ZDT_ROUND, "round"));
 	setplain(tdpro[TD_ZDT], "withPlainTime", mkn(N_TD_ZDT_WITHPT, "withPlainTime"));
 	setplain(tdpro[TD_ZDT], "withTimeZone", mkn(N_TD_ZDT_WITHTZ, "withTimeZone"));
+	setplain(tdpro[TD_ZDT], "startOfDay", mkn(N_TD_ZDT_STARTOFDAY, "startOfDay"));
 	setplain(tdpro[TD_ZDT], "getTimeZoneTransition", mkn(N_TD_ZDT_GETTZTRANS, "getTimeZoneTransition"));
 	setplain(tdpro[TD_PYM], "constructor", mknative(N_TD_PYM_CTOR));
 	setplain(tdpro[TD_PYM], "toString", mkn(N_TD_TOSTRING, "toString"));
@@ -28540,12 +29735,15 @@ if(root.tag != JsRead->VFUNC){
 	natlen[N_TD_COMPARE] = 2;
 	natlen[N_TD_TOLOCALE] = 0;
 	natlen[N_TD_PDATE_TOPDT] = 0;
+	natlen[N_TD_PDATE_TOPYM] = 0;
+	natlen[N_TD_PDATE_TOPMD] = 0;
 	natlen[N_TD_PDT_TODATE] = 0;
 	natlen[N_TD_PDT_TOTIME] = 0;
 	natlen[N_TD_ZDT_TOINST] = 0;
 	natlen[N_TD_ZDT_TODATE] = 0;
 	natlen[N_TD_ZDT_TOTIME] = 0;
 	natlen[N_TD_ZDT_TOPDT] = 0;
+	natlen[N_TD_ZDT_STARTOFDAY] = 0;
 	natlen[N_TD_PDT_WITHPT] = 0;
 	natlen[N_TD_ZDT_WITHPT] = 0;
 	natlen[N_TD_ZDT_GETTZTRANS] = 1;
@@ -29142,6 +30340,11 @@ if(root.tag != JsRead->VFUNC){
 
 	promiseproto = ref JsRead->Obj;
 	promiseproto.nkind = OK_PLAIN;
+	promiseproto.proto = objproto;
+	setplain(promiseproto, "constructor",
+		mkn(N_PROMISE_CTOR, "constructor"));
+	setplain(promiseproto, "@@toStringTag", mkstr("Promise"));
+	pfset(promiseproto, "@@toStringTag", P_NONENUM | P_NONWRITE, 1);
 	setplain(promiseproto, "then", mkn(N_THEN, "then"));
 	setplain(promiseproto, "catch", mkn(N_CATCH, "catch"));
 	setplain(promiseproto, "finally", mkn(N_PROMISE_FINALLY, "finally"));
@@ -29810,7 +31013,19 @@ if(root.tag != JsRead->VFUNC){
 	# uncaught JS exceptions end the program with a "test:" line, so a
 	# failed test is a normal exit with a marker (and emu shuts down)
 	{
-		v := run(g, rr, root.f, nil, mkundef(), nil);
+		v: JsRead->V;
+		if(rootm != nil){
+			rsi := registerroot(rootm);
+			re := rootenv(rootm);
+			run(g, rr, root.f, nil, mkbool(1), re);
+			v = run(g, rr, root.f, nil, mkundef(), re);
+			if(rsi >= 0){
+				fillmodule(rsi, re);
+				modloading[rsi] = 0;
+				moddone[rsi] = 1;
+			}
+		}else
+			v = run(g, rr, root.f, nil, mkundef(), nil);
 		if(!quiet && (v.tag == JsRead->VINT || v.tag == JsRead->VREAL ||
 		   v.tag == JsRead->VSTR || v.tag == JsRead->VBOOL))
 			printv(v);

@@ -11,38 +11,39 @@
 #include <string.h>
 #include "quickjs.h"
 
-/* load a module from the filesystem so -m can resolve imports and fixtures */
+/*
+ * Compile-time loader. Imports are linked by jsvm from the bytecode bundle,
+ * so the compiler only needs a placeholder module; loading the real file here
+ * would recurse forever on a self-import or a cycle.
+ */
+static JSModuleDef *empty_mod;
+static JSValue empty_mod_val = JS_UNDEFINED;
+
 static JSModuleDef *
 file_module_loader(JSContext *ctx, const char *name, void *opaque)
 {
-    FILE *f;
-    long n;
-    char *buf;
     JSValue v;
-    JSModuleDef *m;
 
-    (void)opaque;
-    f = fopen(name, "rb");
-    if(!f){
-        JS_ThrowReferenceError(ctx, "could not load module '%s'", name);
-        return NULL;
-    }
-    fseek(f, 0, SEEK_END);
-    n = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    buf = malloc(n + 1);
-    if(!buf){ fclose(f); return NULL; }
-    if(fread(buf, 1, n, f) != (size_t)n){ free(buf); fclose(f); return NULL; }
-    fclose(f);
-    buf[n] = 0;
-    v = JS_Eval(ctx, buf, n, name,
+    (void)name; (void)opaque;
+    if(empty_mod)
+        return empty_mod;
+    v = JS_Eval(ctx, "", 0, "<empty module>",
                 JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
-    free(buf);
     if(JS_IsException(v))
         return NULL;
-    m = JS_VALUE_GET_PTR(v);
-    JS_FreeValue(ctx, v);	/* the module is already referenced */
-    return m;
+    empty_mod_val = v;
+    empty_mod = JS_VALUE_GET_PTR(v);
+    return empty_mod;
+}
+
+static void
+free_loader_modules(JSContext *ctx)
+{
+    if(!JS_IsUndefined(empty_mod_val)){
+        JS_FreeValue(ctx, empty_mod_val);
+        empty_mod_val = JS_UNDEFINED;
+        empty_mod = NULL;
+    }
 }
 
 /* resolve "x.js" relative to the importer, leave explicit paths alone */
@@ -149,6 +150,7 @@ main(int argc, char **argv)
         argv[1], n, blen);
     js_free(ctx, buf);
     JS_FreeValue(ctx, v);
+    free_loader_modules(ctx);
     JS_FreeContext(ctx);
     JS_FreeRuntime(rt);
     free(src);

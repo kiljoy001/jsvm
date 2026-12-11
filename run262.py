@@ -27,6 +27,7 @@ UTF-8, a compiler that hangs, an emulator that dies: each is turned into
 a result for that test and the run continues.
 """
 import concurrent.futures as futures
+import hashlib
 import json
 import os
 import re
@@ -73,6 +74,9 @@ FULL_DIRS = ["test/language", "test/built-ins", "test/intl402",
 HEAVY = re.compile(r"/(property-escapes|unicodeSets)/generated/")
 
 _tls = threading.local()
+# Generated RegExp stress tests are memory-bandwidth heavy: running too many
+# concurrently makes each one exceed the heavy timeout and time out en masse.
+_heavy_sem = threading.Semaphore(8)
 
 
 def frontmatter(src):
@@ -137,6 +141,81 @@ def dead_reason(out, rc):
         if line.startswith("test: ") or "Broken:" in line or "panic:" in line:
             return line.strip()
     return "exit %d" % rc
+
+
+_modlock = threading.Lock()
+_moddone = {}
+
+
+def module_bundle(path, opts):
+    """Compile the .js files next to a module test for runtime import()."""
+    d = os.path.dirname(os.path.abspath(path))
+    with _modlock:
+        if d in _moddone:
+            return _moddone[d]
+        h = hashlib.sha1((d + str(os.path.getmtime(QJSBC))).encode()).hexdigest()[:12]
+        out = os.path.join(EMU_ROOT, "mods", h)
+        try:
+            os.makedirs(out, exist_ok=True)
+            for f in sorted(os.listdir(d)):
+                src = os.path.join(d, f)
+                if not f.endswith(".js"):
+                    if os.path.isfile(src):
+                        dst0 = os.path.join(out, f)
+                        try:
+                            with open(src, "rb") as sf, \
+                                 open(dst0, "wb") as df:
+                                df.write(sf.read())
+                        except Exception:
+                            pass
+                    continue
+                dst = os.path.join(out, f + ".bc")
+                if os.path.exists(dst) and \
+                   os.path.getmtime(dst) >= os.path.getmtime(src):
+                    continue
+                try:
+                    cr = subprocess.run([QJSBC, src, dst, "-m"],
+                                        capture_output=True, text=True,
+                                        timeout=opts["compile_timeout"])
+                    ep = dst + ".err"
+                    if cr.returncode != 0:
+                        with open(ep, "w", encoding="utf-8") as ef:
+                            ef.write((cr.stderr or "SyntaxError").strip())
+                    elif os.path.exists(ep):
+                        os.unlink(ep)
+                except Exception:
+                    pass
+        except Exception:
+            _moddone[d] = None
+            return None
+        _moddone[d] = h
+        return h
+
+
+def run_to_file(cmd, path, timeout):
+    """Run cmd with output to path, killing its whole process group on timeout.
+
+    emu can leave descendants behind if only the direct child is signalled;
+    they keep burning CPU and starve the other workers.
+    """
+    with open(path, "wb") as of:
+        p = subprocess.Popen(cmd, stdout=of, stderr=subprocess.STDOUT,
+                             start_new_session=True)
+        try:
+            return p.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(os.getpgid(p.pid), signal.SIGKILL)
+            except Exception:
+                try:
+                    p.kill()
+                except Exception:
+                    pass
+            try:
+                p.wait(timeout=10)
+            except Exception:
+                pass
+            raise
 
 
 def run_one(path, opts):
@@ -216,6 +295,27 @@ def run_one(path, opts):
         except Exception as e:
             return ("error", "stage module: %s" % e, time.time() - t0, rel)
 
+    modh = None
+    if is_module or "import(" in text:
+        modh = module_bundle(path, opts)
+    if modh:
+        # the test may import itself; the imported copy must be the staged
+        # source (harness includes + test source), not the bare test file
+        dst = os.path.join(EMU_ROOT, "mods", modh,
+                           os.path.basename(path) + ".bc")
+        try:
+            cr = subprocess.run([QJSBC, js, dst, "-m"],
+                                capture_output=True, text=True,
+                                timeout=opts["compile_timeout"])
+            ep = dst + ".err"
+            if cr.returncode != 0:
+                with open(ep, "w", encoding="utf-8") as ef:
+                    ef.write((cr.stderr or "SyntaxError").strip())
+            elif os.path.exists(ep):
+                os.unlink(ep)
+        except Exception:
+            pass
+
     cmd = [QJSBC, js, bc]
     if is_module:
         cmd.append("-m")
@@ -248,17 +348,25 @@ def run_one(path, opts):
         tmo = opts["heavy"]
     # output goes to a file, not a pipe: a runaway print loop must not
     # turn into a hundred megabytes in this process
+    heavy = HEAVY.search(rel) is not None
+    if heavy:
+        _heavy_sem.acquire()
     try:
-        with open(outpath, "wb") as of:
-            r = subprocess.run(
-                [EMU, "-r", EMU_ROOT, "/dis/sh.dis", "-c",
-                 "/dis/jsvm.dis -q /tmp/%s" % os.path.basename(bc)],
-                stdout=of, stderr=subprocess.STDOUT,
-                timeout=tmo)
-    except subprocess.TimeoutExpired:
-        return ("timeout", "> %.1fs" % tmo, time.time() - t0, rel)
-    except Exception as e:
-        return ("error", "emu: %s" % e, time.time() - t0, rel)
+        try:
+            runargs = "/dis/jsvm.dis -q"
+            if modh:
+                runargs += " -m /mods/%s" % modh
+            runargs += " /tmp/%s" % os.path.basename(bc)
+            rc = run_to_file(
+                [EMU, "-r", EMU_ROOT, "/dis/sh.dis", "-c", runargs],
+                outpath, tmo)
+        except subprocess.TimeoutExpired:
+            return ("timeout", "> %.1fs" % tmo, time.time() - t0, rel)
+        except Exception as e:
+            return ("error", "emu: %s" % e, time.time() - t0, rel)
+    finally:
+        if heavy:
+            _heavy_sem.release()
 
     if opts["slow"] > 0 and time.time() - t1 > opts["slow"]:
         print("SLOW %.1fs %s" % (time.time() - t1, rel), flush=True)
@@ -272,7 +380,7 @@ def run_one(path, opts):
     except Exception as e:
         return ("error", "output: %s" % e, time.time() - t0, rel)
 
-    if phase == "runtime":
+    if phase == "runtime" or phase == "resolution":
         hits = [l for l in out.splitlines() if l.startswith("test: uncaught")]
         if any(("test: uncaught " + etype) in l for l in hits):
             return ("pass", "", time.time() - t0, rel)
@@ -284,8 +392,8 @@ def run_one(path, opts):
         for line in out.splitlines():
             if line.startswith("Test262:AsyncTestFailure:"):
                 return ("runtime-fail", line.strip(), time.time() - t0, rel)
-    if r.returncode != 0 or "Broken" in out or "test:" in out:
-        return ("runtime-fail", dead_reason(out, r.returncode),
+    if rc != 0 or "Broken" in out or "test:" in out:
+        return ("runtime-fail", dead_reason(out, rc),
                 time.time() - t0, rel)
     if async_test and "Test262:AsyncTestComplete" not in out:
         return ("runtime-fail", "async test did not complete",
@@ -354,6 +462,9 @@ def main():
         sys.exit("missing jsvm.dis; run ./build.sh")
 
     tests = find_tests(dirs)
+    # the generated stress suite is 10-20x slower than everything else; run it
+    # last so ordinary progress is visible and it cannot mask a stuck worker
+    tests.sort(key=lambda p: (1 if HEAVY.search(p) else 0, p))
     if limit:
         tests = tests[:limit]
     print("%d tests from %d directories, %d job(s)"
@@ -374,7 +485,7 @@ def main():
                     rows[n] = ("error", "worker: %s" % e, 0.0,
                                os.path.relpath(tests[n], ROOT))
                 done += 1
-                if done % 500 == 0:
+                if done % 100 == 0:
                     dt = time.time() - t0
                     rate = done / dt if dt else 0
                     print("  %d/%d  %.0f/s  eta %.0fs"
