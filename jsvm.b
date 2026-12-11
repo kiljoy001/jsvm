@@ -13161,8 +13161,8 @@ rxparse_seq(pat: string): int
 					if(gb < 0)
 						errthrow(E_SYNTAX,
 							"invalid named capture reference");
-					rxadd(11, 0, 0, "", 1, 1);
-					rxoff[rxn-1] = gb;
+					rxadd(11, 0, 0, jnm, 1, 1);
+					rxoff[rxn-1] = -1;
 					i = kj + 1;
 					(mnk, mxk, nik, lzk) := rxquant2(pat, i);
 					i = nik;
@@ -13517,6 +13517,8 @@ rxmatchat(text: string, pos: int, ai: int): int
 	mx := rxmax[ai];
 	if(k == 11){
 		gidb := rxoff[ai];
+		if(gidb < 0)
+			gidb = rxnamepick(rxset[ai]);
 		sb := -1;
 		eb := -1;
 		if(gidb >= 0 && gidb < 64){
@@ -13722,6 +13724,21 @@ rxisrx(v: JsRead->V): int
 }
 
 # getcapture: captured text for group id, -1 if the group did not match
+# pick the group id for a name: the participating one among duplicates
+rxnamepick(nm: string): int
+{
+	first := -1;
+	for(gg := 1; gg < rxng && gg < 64; gg++){
+		if(rxgnames[gg] != nm)
+			continue;
+		if(first < 0)
+			first = gg;
+		if(rxsave[gg] >= 0 && rxend[gg] >= rxsave[gg])
+			return gg;
+	}
+	return first;
+}
+
 rxsubst(rep: string, matched: string, pre: string, post: string): string
 {
 	out := "";
@@ -13773,14 +13790,11 @@ rxsubst(rep: string, matched: string, pre: string, post: string): string
 				j++;
 			}
 			if(j < len rep){
-				gb := -1;
+				gb := rxnamepick(nm);
 				hasn2 := 0;
-				for(gg := 1; gg < rxng && gg < 64; gg++){
+				for(gg := 1; gg < rxng && gg < 64; gg++)
 					if(rxgnames[gg] != "")
 						hasn2 = 1;
-					if(rxgnames[gg] == nm)
-						gb = gg;
-				}
 				if(gb >= 0 && rxsave[gb] >= 0 &&
 				   rxend[gb] >= rxsave[gb])
 					out += textcap[rxsave[gb]:rxend[gb]];
@@ -15736,13 +15750,16 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			gob := ref JsRead->Obj;
 			gob.nkind = OK_PLAIN;
 			for(gg = 1; gg < rxng && gg < 64; gg++){
-				if(rxgnames[gg] == "")
+				nm9 := rxgnames[gg];
+				if(nm9 == "" || hasplain(gob, nm9))
 					continue;
-				if(rxsave[gg] >= 0 && rxend[gg] >= rxsave[gg])
-					setplain(gob, rxgnames[gg],
-						mkstr(text[rxsave[gg]:rxend[gg]]));
+				gp := rxnamepick(nm9);
+				if(gp >= 0 && rxsave[gp] >= 0 &&
+				   rxend[gp] >= rxsave[gp])
+					setplain(gob, nm9,
+						mkstr(text[rxsave[gp]:rxend[gp]]));
 				else
-					setplain(gob, rxgnames[gg], mkundef());
+					setplain(gob, nm9, mkundef());
 			}
 			setplain(dd9, "groups", mkobj(gob));
 		}else
