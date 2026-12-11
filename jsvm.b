@@ -26838,7 +26838,7 @@ isgoney(f: ref JsRead->Func, name: string): int
 
 delprop(ov: JsRead->V, key: JsRead->V): int
 {
-	kn := strval(key);
+	kn := propekey(key);
 	if(ov.tag == JsRead->VOBJ && ov.o.nkind == OK_PROXY){
 		tr := proxytrap(ov, "deleteProperty");
 		if(tr.tag == JsRead->VFUNC || tr.tag == VNATIVE){
