@@ -4004,6 +4004,23 @@ setprop(v: JsRead->V, name: string, val: JsRead->V)
 	}
 	if(v.tag == VNATIVE){
 		np9 := getnatprop(v.b);
+		if(hasplain(np9, name)){
+			raw9 := getplain(np9, name);
+			if(raw9.tag == JsRead->VOBJ &&
+			   raw9.o.nkind == OK_ACCESSOR){
+				if(raw9.o.sfn.tag == JsRead->VFUNC ||
+				   raw9.o.sfn.tag == VNATIVE){
+					one9 := array[1] of JsRead->V;
+					one9[0] = val;
+					callv(curg, currr, raw9.o.sfn, v, one9);
+					return;
+				}
+				setok = 0;
+				if(curstrict != 0)
+					typethrow("attempt to set a readonly property");
+				return;
+			}
+		}
 		if(name == "name" || name == "length" ||
 		   name == "prototype" ||
 		   (hasplain(np9, name) &&
