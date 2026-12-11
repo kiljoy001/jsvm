@@ -8424,7 +8424,7 @@ tdmonthcode(v: JsRead->V): int
 	return mo;
 }
 
-tdmonthcodefull(v: JsRead->V): (int, int, int)
+tdmonthcodefull(v: JsRead->V, soft: int): (int, int, int)
 {
 	x := getprop(v, "monthCode");
 	if(x.tag == JsRead->VUNDEF)
@@ -8443,8 +8443,7 @@ tdmonthcodefull(v: JsRead->V): (int, int, int)
 		if(x.s[0] == 'M' && x.s[1] >= '0' && x.s[1] <= '9' &&
 		   x.s[2] >= '0' && x.s[2] <= '9'){
 			mo = (int x.s[1] - '0') * 10 + int x.s[2] - '0';
-			if(mo >= 1 && mo <= 13)
-				ok = 1;
+			ok = 1;
 			if(len x.s == 4)
 				isleap = 1;
 		}
@@ -9474,6 +9473,38 @@ tdoptstr(opts: JsRead->V, name: string, dflt: string): string
 		return sv;
 	}
 	return dflt;
+}
+
+tdcheckinc(inc: int, u: string): int
+{
+	if(inc < 1 || inc > 1000000000)
+		errthrow(E_RANGE, "invalid roundingIncrement");
+	max := 0;
+	if(u == "hour") max = 24;
+	else if(u == "minute") max = 60;
+	else if(u == "second") max = 60;
+	else if(u == "millisecond") max = 1000;
+	else if(u == "microsecond") max = 1000;
+	else if(u == "nanosecond") max = 1000;
+	else max = 0;
+	if(max == 0)
+		return inc;
+	if(inc >= max || max % inc != 0)
+		errthrow(E_RANGE, "invalid roundingIncrement");
+	return inc;
+}
+
+tdcheckincday(inc: int, u: string): int
+{
+	if(inc < 1 || inc > 1000000000)
+		errthrow(E_RANGE, "invalid roundingIncrement");
+	un := tdunitns(u);
+	if(un <= big 0 || un > big 86400000000000)
+		errthrow(E_RANGE, "invalid roundingIncrement");
+	maxd := big 86400000000000 / un;
+	if(big inc > maxd || maxd % big inc != big 0)
+		errthrow(E_RANGE, "invalid roundingIncrement");
+	return inc;
 }
 
 tdoptinc(opts: JsRead->V): int
@@ -11187,6 +11218,11 @@ tdparse_md(s0: string): (int, int, int)
 		ss = ss[2:];
 	if(len ss == 5 && ss[2] == '-')
 		return (int ss[0:2], int ss[3:5], 1);
+	if(len ss == 4 && ss[0] >= '0' && ss[0] <= '9' &&
+	   ss[1] >= '0' && ss[1] <= '9' &&
+	   ss[2] >= '0' && ss[2] <= '9' &&
+	   ss[3] >= '0' && ss[3] <= '9')
+		return (int ss[0:2], int ss[2:4], 1);
 	return (0, 0, 0);
 }
 
@@ -14693,9 +14729,11 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					zn := sx[lb+1:len sx-1];
 					if(len zn > 0 && zn[0] == '!')
 						zn = zn[1:];
-					if(!(len zn >= 5 && zn[0:5] == "u-ca=") &&
-					   zn != "" && zone == ""
-					   && !(len zn >= 5 && zn[0:5] == "u-ca="))
+					iskey := 0;
+					for(zi := 0; zi < len zn; zi++)
+						if(zn[zi] == '=')
+							iskey = 1;
+					if(iskey == 0 && zn != "" && zone == "")
 						zone = zn;
 					sx = sx[0:lb];
 				}
@@ -14751,6 +14789,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					(lsecf, foff2) := tzutc(zone, fsec);
 					fsec = lsecf;
 				}
+				tdvalidsec(fsec);
 				zv0 := tdzdt_new(fsec, fnsec, zone);
 				ccz := tdcalinput(x);
 				if(ccz != "")
@@ -15370,8 +15409,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		}
 		if(id == N_TD_PMD_FROM){
 			x := argat(argv, 0);
-			tdsetoverflow(argat(argv, 1));
 			if(tdis(x, TD_PMD)){
+				tdsetoverflow(argat(argv, 1));
 				o := tdnew(TD_PMD);
 				o.tm = x.o.tm; o.td = x.o.td; o.ty = x.o.ty;
 				o.boxed = tdcalv(x.o);
@@ -15380,7 +15419,21 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(x.tag == JsRead->VSTR){
 				tdcheckannots(x.s);
 				tdcheckcalannots(x.s);
+				tdnouz(x.s);
 				tdcheckdtpart(x.s);
+				ssv := tdstripannot(x.s);
+				for(siv := 0; siv < len ssv; siv++)
+					if(ssv[siv] == 'T' || ssv[siv] == 't' ||
+					   ssv[siv] == ' '){
+						ssv = ssv[0:siv];
+						break;
+					}
+				(yv0, mv0, dv0, okv0) := tdparse_date(ssv);
+				if(okv0 != 0 &&
+				   (mv0 < 1 || mv0 > 12 || dv0 < 1 ||
+				    dv0 > tddim(yv0, mv0)))
+					errthrow(E_RANGE,
+						"invalid month-day");
 				(mo, d, ok) := tdparse_md(x.s);
 				if(ok == 0)
 					errthrow(E_RANGE, "invalid month-day");
@@ -15400,12 +15453,19 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 						}
 					(yy2, mo3, dd3, oky2) :=
 						tdparse_date(ss2);
-					if(oky2 != 0)
+					if(oky2 != 0){
 						hasyear = 1;
+						if(yy2 < -271821 ||
+						   yy2 > 275760 ||
+						   !tdvalid(yy2, mo3, dd3))
+							errthrow(E_RANGE,
+							  "invalid month-day");
+					}
 					if(hasyear == 0)
 						errthrow(E_RANGE,
 						  "non-ISO month-day string needs a year");
 				}
+				tdsetoverflow(argat(argv, 1));
 				o := tdnew(TD_PMD);
 				o.ty = ty; o.tm = mo; o.td = d;
 				if(cc != "")
@@ -15426,15 +15486,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				m := 0;
 				if(hasm)
 					m = tdint(mv);
-				(mcv, hasmc, mcl) := tdmonthcodefull(x);
-				if(hasmc != 0){
-					if(mcv < 1 || mcv > tdmaxmonth(calp) ||
-					   (mcl != 0 && tdleapcal(calp) == 0))
-						errthrow(E_RANGE,
-							"invalid monthCode");
-				}
-				if(hasm != 0 &&
-				   (m < 1 || m > tdmaxmonth(calp)))
+				(mcv, hasmc, mcl) := tdmonthcodefull(x, 1);
+				if(hasm != 0 && m < 1)
 					errthrow(E_RANGE, "invalid month");
 				if(hasday != 0 && d < 1)
 					errthrow(E_RANGE, "invalid day");
@@ -15443,6 +15496,12 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				if(yv.tag != JsRead->VUNDEF)
 					ry = tdint(yv);
 				tdsetoverflow(argat(argv, 1));
+				if(hasday == 0 || (hasmc == 0 && hasm == 0))
+					typethrow("month and day are required");
+				if(hasmc != 0 &&
+				   (mcv < 1 || mcv > tdmaxmonth(calp) ||
+				    (mcl != 0 && tdleapcal(calp) == 0)))
+					errthrow(E_RANGE, "invalid monthCode");
 				if(hasmc != 0 && hasm != 0 && mcv != m)
 					errthrow(E_RANGE,
 						"month and monthCode conflict");
@@ -15456,7 +15515,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 						errthrow(E_RANGE, "invalid month-day");
 				}else{
 					if(mo < 1) mo = 1;
-					if(mo > 12) mo = 12;
+					if(mo > tdmaxmonth(calp))
+						mo = tdmaxmonth(calp);
 					if(d < 1) d = 1;
 					dim := tddim(ry, mo);
 					if(d > dim) d = dim;
@@ -15729,9 +15789,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(irsr == 0 || irsr > 7)
 				errthrow(E_RANGE, "invalid smallestUnit");
 			irinc := tdoptinc(iropts);
+			irinc = tdcheckincday(irinc, irsmall);
 			irmode := tdoptstr(iropts, "roundingMode", "halfExpand");
-			if(irsr == 7 && irinc != 1)
-				errthrow(E_RANGE, "invalid roundingIncrement");
 			unit := tdunitns(irsmall) * big irinc;
 			isec := recv.o.tsec;
 			ins := recv.o.tnsec;
@@ -15761,6 +15820,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(trsr == 0 || trsr > 6)
 				errthrow(E_RANGE, "invalid smallestUnit");
 			trinc := tdoptinc(tropts);
+			trinc = tdcheckinc(trinc, trsmall);
 			trmode := tdoptstr(tropts, "roundingMode", "halfExpand");
 			tbase := big (recv.o.th * 3600 + recv.o.tmi * 60 + recv.o.ts) *
 				big 1000000000 +
@@ -15787,9 +15847,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(zrsr == 0 || zrsr > 7)
 				errthrow(E_RANGE, "invalid smallestUnit");
 			zrinc := tdoptinc(zropts);
+			zrinc = tdcheckincday(zrinc, zrsmall);
 			zrmode := tdoptstr(zropts, "roundingMode", "halfExpand");
-			if(zrsr == 7 && zrinc != 1)
-				errthrow(E_RANGE, "invalid roundingIncrement");
 			zunit := tdunitns(zrsmall) * big zrinc;
 			zsec := recv.o.tsec;
 			zns := recv.o.tnsec;
@@ -15941,13 +16000,19 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				else if(r2.mo != big 0) rl = "month";
 				else if(r2.w != big 0) rl = "week";
 				else if(r2.d != big 0) rl = "day";
-				else rl = "hour";
+				else if(r2.h != big 0) rl = "hour";
+				else if(r2.mi != big 0) rl = "minute";
+				else if(r2.s != big 0) rl = "second";
+				else if(r2.ms != big 0) rl = "millisecond";
+				else if(r2.us != big 0) rl = "microsecond";
+				else rl = "nanosecond";
 				if(rsr > tdunitrank(rl)) rl = rsmall;
 			}
 			rlr := tdunitrank(rl);
 			if(rlr == 0 || rsr > rlr)
 				errthrow(E_RANGE, "invalid largestUnit");
 			rinc := tdoptinc(ropts2);
+			rinc = tdcheckinc(rinc, rsmall);
 			rmode := tdoptstr(ropts2, "roundingMode", "halfExpand");
 			if(r2.y != big 0 || r2.mo != big 0 || r2.w != big 0 ||
 			   rsr >= 8 || rlr >= 8){
@@ -15994,8 +16059,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(prr == 0 || prr > 7)
 				errthrow(E_RANGE, "invalid smallestUnit");
 			pinc2 := tdoptinc(prt);
-			if(prr == 7 && pinc2 != 1)
-				errthrow(E_RANGE, "invalid roundingIncrement");
+			pinc2 = tdcheckinc(pinc2, prsmall);
 			pmode2 := tdoptstr(prt, "roundingMode", "halfExpand");
 			daylen2 := big 86400000000000;
 			ptot := big daysfrom(recv.o.ty, recv.o.tm, recv.o.td) * daylen2 +
