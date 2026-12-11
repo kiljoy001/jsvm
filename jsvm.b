@@ -23676,6 +23676,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(res.tag != JsRead->VOBJ &&
 			   res.tag != JsRead->VNULL)
 				typethrow("exec result is not an object");
+			if(res.tag == JsRead->VOBJ &&
+			   res.o.nkind == OK_SYMBOL)
+				typethrow("exec result is not an object");
 		}else{
 			one := array[1] of JsRead->V;
 			one[0] = mkstr(sx);
