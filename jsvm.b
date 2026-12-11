@@ -15454,6 +15454,18 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			rxleft = text[0:st];
 			rxright = text[en:];
 		}
+		if(id == N_REGEX_TEST || id == N_REGEX_EXEC){
+			gst := (o.off & 33) != 0;
+			if(gst && hasplain(o, "lastIndex")){
+				rlx := getplain(o, "lastIndex");
+				if((rlx.tag == JsRead->VOBJ &&
+				    rlx.o.nkind == OK_ACCESSOR &&
+				    !(rlx.o.sfn.tag == JsRead->VFUNC ||
+				      rlx.o.sfn.tag == VNATIVE)) ||
+				   (pfget(o, "lastIndex") & P_NONWRITE) != 0)
+					typethrow("lastIndex is not writable");
+			}
+		}
 		if(id == N_REGEX_TEST){
 			if(st >= 0 && (o.off & 1) != 0)
 				o.nelem = en;
