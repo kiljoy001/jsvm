@@ -12574,6 +12574,11 @@ rxset: array of string;
 rxmin: array of int;
 rxmax: array of int;
 rxlazy: array of int;
+rxsave: array of int;
+rxend: array of int;
+rxng: int;
+rxgstack: array of int;
+rxgsn: int;
 rxoff: array of int;		# range list offset per class node
 rxcnt: array of int;		# range count per class node
 rxbounds: array of int;		# flat (first,last) code point pairs
@@ -13074,6 +13079,12 @@ rxvariants(pat: string): (array of string, int)
 rxparse(pat: string, flags: int): int
 {
 	rxn = 0;
+	rxng = 1;
+	rxgsn = 0;
+	for(gi0 := 0; gi0 < 64; gi0++){
+		rxsave[gi0] = -1;
+		rxend[gi0] = -1;
+	}
 	rxflags = flags;
 	rxnparts = 0;
 	rxpstart = nil;
@@ -13282,6 +13293,14 @@ rxparse_seq(pat: string): int
 				i += 3;
 				continue;
 			}
+			gid9 := rxng;
+			rxng++;
+			rxadd(9, 0, 0, "", 1, 1);
+			rxoff[rxn-1] = gid9;
+			if(rxgsn < 64){
+				rxgstack[rxgsn] = gid9;
+				rxgsn++;
+			}
 			if(len inner >= 2 && inner[0:1] == "?" &&
 			   inner[1:2] == "<"){
 				k3 := 2;
@@ -13295,7 +13314,16 @@ rxparse_seq(pat: string): int
 			i++;
 			continue;
 		}
-		if(c == ')' || c == '|'){
+		if(c == ')'){
+			if(rxgsn > 0){
+				rxgsn--;
+				rxadd(10, 0, 0, "", 1, 1);
+				rxoff[rxn-1] = rxgstack[rxgsn];
+			}
+			i++;
+			continue;
+		}
+		if(c == '|'){
 			i++;
 			continue;
 		}
@@ -13435,6 +13463,20 @@ rxmatchat(text: string, pos: int, ai: int): int
 	k := rxkind[ai];
 	mn := rxmin[ai];
 	mx := rxmax[ai];
+	if(k == 9){
+		gid9 := rxoff[ai];
+		if(gid9 >= 0 && gid9 < 64){
+			rxsave[gid9] = pos;
+			rxend[gid9] = -1;
+		}
+		return rxmatchat(text, pos, ai + 1);
+	}
+	if(k == 10){
+		gid9 := rxoff[ai];
+		if(gid9 >= 0 && gid9 < 64)
+			rxend[gid9] = pos;
+		return rxmatchat(text, pos, ai + 1);
+	}
 	if(k == 3 || k == 4){
 		if(!rxatom(text, pos, ai))
 			return -1;
@@ -15481,6 +15523,13 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			o.nelem = en;
 		no := newlist();
 		listpush(no, mkstr(text[st:en]));
+		for(gi := 1; gi < rxng && gi < 64; gi++){
+			if(rxsave[gi] >= 0 && rxend[gi] >= 0 &&
+			   rxsave[gi] <= rxend[gi])
+				listpush(no, mkstr(text[rxsave[gi]:rxend[gi]]));
+			else
+				listpush(no, mkundef());
+		}
 		d := ref JsRead->Obj;
 		d.nkind = OK_LIST;
 		d.elems = no.elems;
@@ -31155,6 +31204,9 @@ init(nil: ref Draw->Context, argv: list of string)
 	gggen = 1;
 	rxmin = array[RX_MAX] of int;
 	rxlazy = array[RX_MAX] of int;
+	rxsave = array[64] of int;
+	rxend = array[64] of int;
+	rxgstack = array[64] of int;
 	rxmax = array[RX_MAX] of int;
 	natdel = array[4096] of int;
 	natname = array[4096] of string;
