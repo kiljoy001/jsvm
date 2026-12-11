@@ -3322,7 +3322,8 @@ getprop(v: JsRead->V, name: string): JsRead->V
 		ni := arrayname(name);
 		if(ni >= 0)
 			return getindex(v, mkint(ni));
-		if(name == "length"){
+		if(name == "length" &&
+		   !(o.tstr == "@@args" && hasplain(o, "@@gone_length"))){
 			if(o.takind != 0 && o.pval.tag == JsRead->VOBJ &&
 			   o.pval.o.nkind == OK_ABUF &&
 			   o.pval.o.tstr == "detached")
@@ -21629,12 +21630,18 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(ov.tag == JsRead->VOBJ && ov.o.nkind == OK_LIST){
 				ao := ov.o;
 				if(kn == "length"){
-					if(ao.tstr == "@@args")
+					if(ao.tstr == "@@args"){
+						if(hasplain(ao, "@@gone_length"))
+							return mkundef();
 						setplain(d, "value",
 							mkint(ao.off));
-					else
-						setplain(d, "value",
-							mkint(ao.nelem));
+						setplain(d, "writable", mkbool(1));
+						setplain(d, "enumerable", mkbool(0));
+						setplain(d, "configurable", mkbool(1));
+						return mkobj(d);
+					}
+					setplain(d, "value",
+						mkint(ao.nelem));
 					setplain(d, "writable", mkbool(
 						(pfget(ao, "@@length") & P_NONWRITE) == 0));
 					setplain(d, "enumerable", mkbool(0));
@@ -23836,6 +23843,15 @@ evalmodule(nsi: int)
 			throwval = ie;
 			raise "js: throw";
 		}
+		di2 := modindex(modbase(depname));
+		if(di2 >= 0 && moddone[di2] != 0 &&
+		   !hasplain(dep.o, imp.name)){
+			ne := mkerr(E_SYNTAX,
+				"export '" + imp.name + "' not found");
+			moderr[nsi] = ne;
+			throwval = ne;
+			raise "js: throw";
+		}
 		dc := nsgetcell(dep, imp.name);
 		if(dc != nil)
 			env[imp.vidx] = dc;
@@ -23888,6 +23904,16 @@ fillmodule(nsi: int, env: array of ref JsRead->Obj)
 		if(ex.req >= 0 && ex.req < len m.reqs)
 			depname = m.reqs[ex.req].name;
 		dep := loadmodule(depname);
+		di3 := modindex(modbase(depname));
+		if(dep.tag != JsRead->VUNDEF && ex.local != "*" &&
+		   di3 >= 0 && moddone[di3] != 0 &&
+		   !hasplain(dep.o, ex.local)){
+			ne2 := mkerr(E_SYNTAX,
+				"export '" + ex.local + "' not found");
+			moderr[nsi] = ne2;
+			throwval = ne2;
+			raise "js: throw";
+		}
 		if(dep.tag != JsRead->VUNDEF && ex.local != "*"){
 			di0 := modindex(modbase(depname));
 			if(di0 >= 0 && isamb(di0, ex.local)){
@@ -24225,6 +24251,15 @@ rootenv(m: ref JsRead->Mod): array of ref JsRead->Obj
 			ie := mkerr(E_SYNTAX,
 				"ambiguous import " + imp.name);
 			throwval = ie;
+			raise "js: throw";
+		}
+		di2 := modindex(modbase(depname));
+		if(di2 >= 0 && moddone[di2] != 0 &&
+		   !hasplain(dep.o, imp.name)){
+			ne := mkerr(E_SYNTAX,
+				"export '" + imp.name + "' not found");
+			moderr[modn - 1] = ne;
+			throwval = ne;
 			raise "js: throw";
 		}
 		dc := nsgetcell(dep, imp.name);
@@ -25672,8 +25707,13 @@ delprop(ov: JsRead->V, key: JsRead->V): int
 			}
 			return 1;
 		}
-		if(kn == "length")
+		if(kn == "length"){
+			if(o.tstr == "@@args"){
+				setplain(o, "@@gone_length", mkbool(1));
+				return 1;
+			}
 			return 0;
+		}
 		n := 0;
 		found := 0;
 		for(j := 0; j < o.nprop; j++)
@@ -25686,7 +25726,7 @@ delprop(ov: JsRead->V, key: JsRead->V): int
 				n++;
 			}
 		o.nprop = n;
-		return found;
+		return 1;
 	}
 	if(ov.tag == JsRead->VOBJ && ov.o.nkind == OK_GLOBAL){
 		gi := find(curg, kn);
@@ -26280,7 +26320,9 @@ hasprop(v: JsRead->V, name: string, depth: int): int
 		return getprop(v, name).tag != JsRead->VUNDEF;
 	if(v.tag == JsRead->VOBJ){
 		if(v.o.nkind == OK_LIST){
-			if(name == "length")
+			if(name == "length" &&
+			   !(v.o.tstr == "@@args" &&
+			     hasplain(v.o, "@@gone_length")))
 				return 1;
 			i := arrayname(name);
 			if(i >= 0){
@@ -26819,7 +26861,8 @@ objkeysall(o: ref JsRead->Obj): ref JsRead->Obj
 				continue;
 			listpush(k, mkstr(sys->sprint("%d", i)));
 		}
-		listpush(k, mkstr("length"));
+		if(!(o.tstr == "@@args" && hasplain(o, "@@gone_length")))
+			listpush(k, mkstr("length"));
 		for(i = 0; i < o.nprop; i++){
 			nm := o.props[i].name;
 			if(len nm >= 2 && nm[0:2] == "@@" &&

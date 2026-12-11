@@ -107,6 +107,8 @@ srcs: string;
 # 0x100 super.prop, 0x200 arguments
 evallow: int;
 evalinit: int;
+classdepth: int;
+noin: int;
 evalhomev: JsRead->V;
 evalsuperv: JsRead->V;
 has_evalhome: int;
@@ -400,11 +402,15 @@ numvaltxt(txt: string, ishex: int): (int, real)
 
 cur(): Tok
 {
+	if(tp >= ntok || tp < 0)
+		return toks[ntok - 1];
 	return toks[tp];
 }
 
 tokis(k: int, s: string): int
 {
+	if(tp < 0)
+		return 0;
 	if(tp >= ntok) return 0;
 	t := toks[tp];
 	return t.k == k && t.s == s;
@@ -441,6 +447,28 @@ expectp(s: string)
 {
 	if(!eatp(s))
 		perr = "expected '" + s + "'";
+}
+
+kwd(s: string): int
+{
+	if(s == "break" || s == "case" || s == "catch" || s == "class")
+		return 1;
+	if(s == "const" || s == "continue" || s == "debugger" ||
+	   s == "default" || s == "delete" || s == "do" || s == "else")
+		return 1;
+	if(s == "enum" || s == "export" || s == "extends" || s == "false" ||
+	   s == "finally" || s == "for" || s == "function")
+		return 1;
+	if(s == "if" || s == "import" || s == "in" || s == "instanceof" ||
+	   s == "new" || s == "null" || s == "return")
+		return 1;
+	if(s == "super" || s == "switch" || s == "this" || s == "throw" ||
+	   s == "true" || s == "try" || s == "typeof")
+		return 1;
+	if(s == "var" || s == "void" || s == "while" || s == "with" ||
+	   s == "yield")
+		return 1;
+	return 0;
 }
 
 expectid(): string
@@ -484,6 +512,8 @@ parseProgram(): ref Node
 
 parseBlock(): ref Node
 {
+	sv := noin;
+	noin = 0;
 	n := mknode(NK_BLOCK);
 	expectp("{");
 	while(perr == "" && tp < ntok && !punc("}")){
@@ -494,6 +524,7 @@ parseBlock(): ref Node
 		}
 	}
 	expectp("}");
+	noin = sv;
 	return n;
 }
 
@@ -572,6 +603,8 @@ parseVar(kind: string): ref Node
 	for(;;){
 		name := expectid();
 		if(perr != "") return n;
+		if(kwd(name))
+			perr = "SyntaxError: reserved word as identifier";
 		d := mknode(NK_DECL);
 		d.s = name;
 		d.a = mkid(name);
@@ -590,6 +623,8 @@ parseFunctionDecl(): ref Node
 {
 	tp++;
 	name := expectid();
+	if(kwd(name))
+		perr = "SyntaxError: reserved word as identifier";
 	expectp("(");
 	(nil2, params) := parseParams();
 	body := parseBlock();
@@ -615,6 +650,8 @@ parseParams(): (ref Node, array of ref Node)
 		}
 		name := expectid();
 		if(perr != "") break;
+		if(kwd(name))
+			perr = "SyntaxError: reserved word as identifier";
 		params = listadd(params, np, mkid(name));
 		np++;
 		if(!eatp(","))
@@ -727,6 +764,12 @@ parseClassElement(): ref Node
 
 parseClass(): ref Node
 {
+	els: array of ref Node = nil;
+	ne := 0;
+	pnm := array[256] of {* => ""};
+	pkd := array[256] of {* => 0};
+	npn := 0;
+	classdepth++;
 	tp++;	# class
 	n := mknode(NK_CLASS);
 	n.s = "";
@@ -739,20 +782,40 @@ parseClass(): ref Node
 		n.a = parseAssign();
 	}
 	expectp("{");
-	els: array of ref Node = nil;
-	ne := 0;
 	while(perr == "" && tp < ntok && !punc("}")){
 		if(eatp(";"))
 			continue;
 		e := parseClassElement();
 		if(e == nil)
 			break;
+		if((e.iv & CE_PRIVATE) != 0){
+			kd := 1;
+			if((e.iv & (CE_FIELD | CE_SBLOCK)) == 0){
+				kk := (e.iv & CE_KINDMASK) >> 1;
+				if(kk == 0)
+					kd = 2;
+				else if(kk == 1)
+					kd = 3;
+				else
+					kd = 4;
+			}
+			for(i := 0; i < npn; i++)
+				if(pnm[i] == e.s &&
+				   !(kd >= 3 && pkd[i] >= 3 && kd != pkd[i]))
+					perr = "SyntaxError: duplicate private name";
+			if(npn < len pnm){
+				pnm[npn] = e.s;
+				pkd[npn] = kd;
+				npn++;
+			}
+		}
 		els = listadd(els, ne, e);
 		ne++;
 	}
 	expectp("}");
 	n.kids = els;
 	n.n = ne;
+	classdepth--;
 	return n;
 }
 
@@ -801,6 +864,7 @@ parseDoWhile(): ref Node
 
 parseFor(): ref Node
 {
+	oldno := noin;
 	tp++;
 	expectp("(");
 	n := mknode(NK_FOR);
@@ -810,24 +874,33 @@ parseFor(): ref Node
 		# parse a single declarator but keep it as a declaration node
 		k := cur().s;
 		tp++;
+		noin = 1;
+		hasinit := 0;
 		vn := mknode(NK_VAR);
 		vn.s = k;
 		vn.kids = nil;
 		vn.n = 0;
 		for(;;){
 			name := expectid();
+			if(kwd(name))
+				perr = "SyntaxError: reserved word as identifier";
 			d := mknode(NK_DECL);
 			d.s = name;
 			d.a = mkid(name);
-			if(eatp("="))
+			if(eatp("=")){
 				d.b = parseAssign();
+				hasinit = 1;
+			}
 			vn.kids = listadd(vn.kids, vn.n, d);
 			vn.n++;
 			if(!eatp(",")) break;
 		}
 		n.a = vn;
+		noin = oldno;
 		if(ideq("in") || ideq("of")){
 			op := cur().s;
+			if(hasinit != 0 && (op == "of" || k != "var"))
+				perr = "SyntaxError: initializer in for-" + op;
 			tp++;
 			n.b = parseExpr();
 			expectp(")");
@@ -837,9 +910,13 @@ parseFor(): ref Node
 			return n;
 		}
 	}else{
+		noin = 1;
 		e := parseExpr();
+		noin = oldno;
 		if(ideq("in") || ideq("of")){
 			op := cur().s;
+			if(op == "of" && e != nil && e.k == NK_ASSIGN)
+				perr = "SyntaxError: invalid for-of left side";
 			tp++;
 			n.b = parseExpr();
 			expectp(")");
@@ -903,6 +980,8 @@ parseTry(): ref Node
 		tp++;
 		if(eatp("(")){
 			n.s = expectid();
+			if(kwd(n.s))
+				perr = "SyntaxError: reserved word as identifier";
 			expectp(")");
 		}
 		n.b = parseBlock();
@@ -986,6 +1065,10 @@ assignop(s: string): int
 mkarrow(params: array of ref Node, np: int, body: ref Node,
         isexpr: int): ref Node
 {
+	for(i := 0; i < np; i++)
+		for(j := i + 1; j < np; j++)
+			if(params[i].s == params[j].s)
+				perr = "SyntaxError: duplicate arrow parameter";
 	n := mknode(NK_ARROW);
 	n.kids = params;
 	n.n = np;
@@ -1002,6 +1085,8 @@ parseAssign(): ref Node
 	left := parseConditional();
 	if(left == nil || perr != "") return left;
 	if(punc("=>")){
+		if(toks[tp].nl != 0)
+			perr = "SyntaxError: line terminator before =>";
 		tp++;
 		params: array of ref Node = nil;
 		if(left.k != NK_IDENT){
@@ -1060,6 +1145,30 @@ prec(s: string): int
 	return 0;
 }
 
+isprivident(n: ref Node): int
+{
+	if(n == nil || n.k != NK_IDENT || len n.s < 1)
+		return 0;
+	return n.s[0] == '#';
+}
+
+hasprivident(n: ref Node): int
+{
+	if(n == nil)
+		return 0;
+	if(isprivident(n) != 0)
+		return 1;
+	if(hasprivident(n.a) != 0 || hasprivident(n.b) != 0)
+		return 1;
+	if(hasprivident(n.c) != 0 || hasprivident(n.d) != 0)
+		return 1;
+	if(n.kids != nil)
+		for(i := 0; i < len n.kids; i++)
+			if(hasprivident(n.kids[i]) != 0)
+				return 1;
+	return 0;
+}
+
 parseBinary(minp: int): ref Node
 {
 	left := parseUnary();
@@ -1067,6 +1176,7 @@ parseBinary(minp: int): ref Node
 	for(;;){
 		if(cur().k != TK_PUNC && cur().k != TK_ID) break;
 		op := cur().s;
+		if(op == "in" && noin != 0) break;
 		p := prec(op);
 		if(p < minp || p == 0) break;
 		tp++;
@@ -1075,6 +1185,15 @@ parseBinary(minp: int): ref Node
 			right = parseBinary(p);
 		else
 			right = parseBinary(p + 1);
+		if(op == "in"){
+			if(isprivident(left) == 0 &&
+			   hasprivident(left) != 0)
+				perr = "SyntaxError: invalid private name use";
+			if(hasprivident(right) != 0)
+				perr = "SyntaxError: invalid private name use";
+		}else if(hasprivident(left) != 0 ||
+			 hasprivident(right) != 0)
+			perr = "SyntaxError: invalid private name use";
 		n := mknode(NK_BIN);
 		n.s = op;
 		n.a = left;
@@ -1141,6 +1260,8 @@ parsePostfix(e: ref Node): ref Node
 		if(punc(".") || punc("?.")){
 			tp++;
 			if(punc("#")){
+				if(classdepth == 0)
+					perr = "SyntaxError: private name outside class";
 				tp++;
 				nm := expectid();
 				n := mknode(NK_PRIVMEMBER);
@@ -1160,7 +1281,10 @@ parsePostfix(e: ref Node): ref Node
 			tp++;
 			n := mknode(NK_INDEX);
 			n.a = e;
+			spi := noin;
+			noin = 0;
 			n.b = parseExpr();
+			noin = spi;
 			expectp("]");
 			e = n;
 			continue;
@@ -1171,6 +1295,8 @@ parsePostfix(e: ref Node): ref Node
 			n.a = e;
 			n.kids = nil;
 			n.n = 0;
+			spc := noin;
+			noin = 0;
 			while(perr == "" && tp < ntok && !punc(")")){
 				if(punc("...")){
 					tp++;
@@ -1181,6 +1307,7 @@ parsePostfix(e: ref Node): ref Node
 				if(!eatp(",")) break;
 			}
 			expectp(")");
+			noin = spc;
 			e = n;
 			continue;
 		}
@@ -1261,10 +1388,14 @@ parsePrimary(): ref Node
 		return mkid(t.s);
 	}
 	if(punc("#")){
+		if(classdepth == 0)
+			perr = "SyntaxError: private name outside class";
 		tp++;
 		nm := expectid();
 		id := mknode(NK_IDENT);
 		id.s = "#" + nm;
+		if(!ideq("in"))
+			perr = "SyntaxError: private name must be followed by in";
 		return id;
 	}
 	if(punc("(")){
@@ -1292,6 +1423,8 @@ parsePrimary(): ref Node
 		if(ok && tp < ntok && punc(")")){
 			tp++;
 			if(punc("=>")){
+				if(toks[tp].nl != 0)
+					perr = "SyntaxError: line terminator before =>";
 				tp++;
 				isexpr := 1;
 				body: ref Node;
@@ -1306,11 +1439,16 @@ parsePrimary(): ref Node
 		tp = save;
 		perr = savd;
 		tp++;
+		snp := noin;
+		noin = 0;
 		e := parseExpr();
+		noin = snp;
 		expectp(")");
 		return e;
 	}
 	if(punc("[")){
+		sna := noin;
+		noin = 0;
 		tp++;
 		n := mknode(NK_ARRAY);
 		n.kids = nil;
@@ -1328,9 +1466,12 @@ parsePrimary(): ref Node
 			if(!eatp(",")) break;
 		}
 		expectp("]");
+		noin = sna;
 		return n;
 	}
 	if(punc("{")){
+		sno := noin;
+		noin = 0;
 		tp++;
 		n := mknode(NK_OBJECT);
 		n.kids = nil;
@@ -1356,6 +1497,7 @@ parsePrimary(): ref Node
 			if(!eatp(",")) break;
 		}
 		expectp("}");
+		noin = sno;
 		return n;
 	}
 	perr = "expected expression";
@@ -2517,12 +2659,15 @@ genNew(c: ref CC, n: ref Node)
 
 genUnary(c: ref CC, n: ref Node)
 {
-	if(n.s == "typeof" && n.a != nil && n.a.k == NK_IDENT){
-		(k, idx) := resolve(c, n.a.s);
-		if(k == 4)
-			emitopatom(c, "get_var_undef", atomid(rc, n.a.s));
-		else
-			loadName(c, n.a.s);
+	if(n.s == "typeof"){
+		if(n.a != nil && n.a.k == NK_IDENT){
+			(k, idx) := resolve(c, n.a.s);
+			if(k == 4)
+				emitopatom(c, "get_var_undef", atomid(rc, n.a.s));
+			else
+				loadName(c, n.a.s);
+		}else
+			genExpr(c, n.a);
 		emitop(c, "typeof");
 		return;
 	}
@@ -2732,18 +2877,46 @@ genAssign(c: ref CC, n: ref Node)
 
 genForIn(c: ref CC, n: ref Node)
 {
-	if(n.s == "of"){
-		if(n.a != nil && n.a.k == NK_VAR){
-			d := n.a.kids[0];
-			genExpr(c, n.b);
-			emitop(c, "for_of_start");
-			# the VM's for-of loop protocol is more complex; unsupported here
-			c.err = "for-of in eval is not supported yet";
-			return;
-		}
+	genExpr(c, n.b);
+	isof := n.s == "of";
+	if(isof)
+		emitop(c, "for_of_start");
+	else
+		emitop(c, "for_in_start");
+	jnext := emitjump(c, "goto");
+	bodytop := c.ncode;
+	tgt := n.a;
+	if(tgt != nil && tgt.k == NK_VAR && tgt.n >= 1)
+		storeName(c, tgt.kids[0].s, 0);
+	else if(tgt != nil && tgt.k == NK_IDENT)
+		storeName(c, tgt.s, 0);
+	else if(tgt != nil && tgt.k == NK_MEMBER){
+		genExpr(c, tgt.a);
+		emitop(c, "swap");
+		emitopatom(c, "put_field", atomid(rc, tgt.s));
+	}else{
+		c.err = "unsupported for-in target";
+		return;
 	}
-	c.err = "for-in/of in eval is not supported yet";
+	ctrlpush(c, 1);
+	gen(c, n.d);
+	lnext := c.ncode;
+	if(c.nctrl > 0)
+		c.ctrls[c.nctrl - 1].ctarget = lnext;
+	ctrlpop(c);
+	if(isof){
+		emitop(c, "for_of_next");
+		emitb(c, 0);
+	}else
+		emitop(c, "for_in_next");
+	jback := emitjump(c, "if_false");
+	patchto(c, jback, bodytop);
+	emitop(c, "drop");
+	if(isof)
+		emitop(c, "iterator_close");
+	patchto(c, jnext, lnext);
 }
+
 
 genTry(c: ref CC, n: ref Node)
 {
@@ -3338,5 +3511,6 @@ compile(r: ref JsRead->R, src: string, mode: int,
 		return (nil, c.err);
 	getloc(c, retv);
 	emitop(c, "return");
-	return (buildfunc(c, "<eval>"), "");
+	f := buildfunc(c, "<eval>");
+	return (f, "");
 }
