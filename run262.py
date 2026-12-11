@@ -1,0 +1,434 @@
+#!/usr/bin/env python3
+"""
+run262 - run test262 through qjsbc + jsvm.
+
+    run262.py [test262-root] [--full] [--dirs a,b] [--limit N]
+              [--jobs N] [--timeout S] [--verbose] [--slow S] [--json PATH]
+
+Each test read its frontmatter, gets `harness/assert.js` plus the
+requested `harness/` includes, is compiled with qjsbc, and is run under
+jsvm in emu.
+
+Two kinds of test are kept apart in the summary:
+
+  exec   the test must compile and run without an abort
+  parse  phase: parse negative tests; the front end must reject them
+
+There is no skip category: module, async and raw tests are compiled and
+run like everything else, so a feature the VM does not have shows up as
+a failure instead of silently disappearing from the denominator.
+
+Failures are classified rather than flattened: compile errors, timeouts,
+emu pool exhaustion and VM aborts all get their own counter, and every
+failure is written to a JSON report (--json, default under /tmp).
+
+Nothing aborts the run. A missing harness file, a source that is not
+UTF-8, a compiler that hangs, an emulator that dies: each is turned into
+a result for that test and the run continues.
+"""
+import concurrent.futures as futures
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+from collections import Counter
+
+ROOT = "/home/scott/Repo/test262"
+EMU_ROOT = "/tmp/opencode/infernode-run"
+EMU = EMU_ROOT + "/emu"
+JS = "/home/scott/Repo/harvey-wasm/wasm/dom/js"
+QJSBC = os.environ.get("QJSBC", JS + "/qjsbc")
+WORK = "/tmp/opencode"
+
+CORE_DIRS = [
+    "test/language/literals",
+    "test/language/expressions/addition",
+    "test/language/expressions/subtraction",
+    "test/language/expressions/multiplication",
+    "test/language/expressions/division",
+    "test/language/expressions/remainder",
+    "test/language/expressions/unary",
+    "test/language/expressions/relational",
+    "test/language/expressions/equality",
+    "test/language/expressions/logical",
+    "test/language/expressions/conditional",
+    "test/language/expressions/comma",
+    "test/language/statements/if",
+    "test/language/statements/while",
+    "test/language/statements/do-while",
+    "test/language/statements/for",
+    "test/language/statements/block",
+    "test/language/statements/break",
+    "test/language/statements/continue",
+]
+
+FULL_DIRS = ["test/language", "test/built-ins", "test/intl402",
+             "test/annexB", "test/staging"]
+
+# generated stress suites whose inputs take far longer than a normal test
+HEAVY = re.compile(r"/(property-escapes|unicodeSets)/generated/")
+
+_tls = threading.local()
+
+
+def frontmatter(src):
+    m = re.search(r"/\*---(.*?)---\*/", src, re.S)
+    return m.group(1) if m else ""
+
+
+def fields(fm, key):
+    """List-valued frontmatter, either inline or as a YAML block list."""
+    m = re.search(r"^\s*" + key + r":\s*\[(.*?)\]", fm, re.M | re.S)
+    if m:
+        return [x.strip() for x in m.group(1).split(",") if x.strip()]
+    m = re.search(r"^\s*" + key + r":\s*\n((?:[ \t]+-[^\n]*\n?)+)", fm, re.M)
+    if m:
+        out = []
+        for line in m.group(1).splitlines():
+            line = line.strip()
+            if line.startswith("-"):
+                out.append(line[1:].strip())
+        return out
+    return []
+
+
+def has_key(fm, key):
+    return re.search(r"^\s*" + key + r":", fm, re.M) is not None
+
+
+def find_tests(paths):
+    out = []
+    for p in paths:
+        p = os.path.join(ROOT, p)
+        if os.path.isfile(p):
+            out.append(p)
+            continue
+        for dirpath, _, files in os.walk(p):
+            for f in sorted(files):
+                if f.endswith(".js") and not f.endswith("_FIXTURE.js"):
+                    out.append(os.path.join(dirpath, f))
+    return sorted(out)
+
+
+def worker_files():
+    """One source/blob pair per worker thread, so --jobs can write freely."""
+    if not hasattr(_tls, "js"):
+        tid = threading.get_ident()
+        _tls.js = f"{WORK}/t262-{tid}.js"
+        # the blob has to live under emu's /tmp, which is <root>/tmp
+        _tls.bc = f"{EMU_ROOT}/tmp/t262-{tid}.bc"
+        _tls.out = f"{WORK}/t262-{tid}.out"
+    return _tls.js, _tls.bc, _tls.out
+
+
+def dead_reason(out, rc):
+    if "cannot allocate" in out or "beyond the pool's maxsize" in out:
+        return "emu pool exhausted"
+    if rc < 0:
+        try:
+            return "killed by " + signal.Signals(-rc).name
+        except ValueError:
+            return "killed by signal %d" % -rc
+    for line in reversed(out.splitlines()):
+        if line.startswith("test: ") or "Broken:" in line or "panic:" in line:
+            return line.strip()
+    return "exit %d" % rc
+
+
+def run_one(path, opts):
+    """Return (category, reason, seconds). Never raises."""
+    t0 = time.time()
+    try:
+        rel = os.path.relpath(path, ROOT)
+    except Exception:
+        rel = path
+    try:
+        raw = open(path, "rb").read()
+    except Exception as e:
+        return ("error", "read: %s" % e, time.time() - t0, rel)
+    src = raw.decode("utf-8", "replace")
+    fm = frontmatter(src)
+    flags = fields(fm, "flags")
+    includes = fields(fm, "includes")
+
+    phase = etype = ""
+    if has_key(fm, "negative"):
+        m = re.search(
+            r"negative:\s*\n\s*phase:\s*(\w+)\s*\n\s*type:\s*(\w+)", fm)
+        if not m:
+            return ("error", "negative without a phase", time.time() - t0, rel)
+        phase, etype = m.group(1), m.group(2)
+
+    # async tests need the runner-provided $DONE and asyncTest helpers
+    async_test = "async" in flags
+    wanted = ["assert.js"]
+    if async_test:
+        wanted += ["doneprintHandle.js", "asyncHelpers.js"]
+    wanted += [x for x in includes if x not in wanted]
+
+    # harness/ first, then the test's own directory (for _FIXTURE.js)
+    pieces = []
+    seen = set()
+    for inc in wanted:
+        if inc in seen:
+            continue
+        seen.add(inc)
+        hp = os.path.join(ROOT, "harness", inc)
+        if not os.path.exists(hp):
+            hp = os.path.join(os.path.dirname(path), inc)
+        if not os.path.exists(hp):
+            return ("error", "missing include: " + inc, time.time() - t0, rel)
+        try:
+            pieces.append(open(hp, encoding="utf-8", errors="replace").read())
+        except Exception as e:
+            return ("error", "include %s: %s" % (inc, e), time.time() - t0, rel)
+    pieces.append(src)
+    text = "\n".join(pieces)
+    if "onlyStrict" in flags:
+        text = '"use strict";\n' + text
+
+    js, bc, outpath = worker_files()
+    try:
+        with open(js, "w", encoding="utf-8") as f:
+            f.write(text)
+    except Exception as e:
+        return ("error", "write: %s" % e, time.time() - t0, rel)
+
+    is_module = "module" in flags
+    if is_module:
+        mdir = os.path.join(WORK, "mod-%d" % threading.get_ident())
+        try:
+            os.makedirs(mdir, exist_ok=True)
+            for f in os.listdir(os.path.dirname(path)):
+                if f.endswith(".js"):
+                    dst = os.path.join(mdir, f)
+                    if not os.path.exists(dst):
+                        with open(os.path.join(os.path.dirname(path), f), "rb") as sf, \
+                             open(dst, "wb") as df:
+                            df.write(sf.read())
+            js = os.path.join(mdir, os.path.basename(path))
+            with open(js, "wb") as mf:
+                mf.write("".join(pieces).encode("utf-8", "replace"))
+        except Exception as e:
+            return ("error", "stage module: %s" % e, time.time() - t0, rel)
+
+    cmd = [QJSBC, js, bc]
+    if is_module:
+        cmd.append("-m")
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True,
+                           timeout=opts["compile_timeout"])
+    except subprocess.TimeoutExpired:
+        return ("error", "compiler timeout", time.time() - t0, rel)
+    except Exception as e:
+        return ("error", "compiler: %s" % e, time.time() - t0, rel)
+
+    if phase == "parse":
+        if r.returncode != 0 and (etype == "" or etype in (r.stderr or "")):
+            return ("parse-pass", "", time.time() - t0, rel)
+        why = "compiled cleanly" if r.returncode == 0 else \
+            (r.stderr or "").strip().splitlines()[-1:] or ["?"]
+        return ("parse-fail", "expected %s: %s" % (etype, why), 
+                time.time() - t0, rel)
+
+    if r.returncode != 0:
+        msg = (r.stderr or "").strip().splitlines()
+        # a valid test that the front end rejects is a compile failure, but
+        # some suites deliberately use syntax the compiler does not know
+        return ("compile-fail", msg[-1] if msg else "qjsbc exit %d" % r.returncode,
+                time.time() - t0, rel)
+
+    t1 = time.time()
+    tmo = opts["timeout"]
+    if opts["heavy"] > 0 and HEAVY.search(rel):
+        tmo = opts["heavy"]
+    # output goes to a file, not a pipe: a runaway print loop must not
+    # turn into a hundred megabytes in this process
+    try:
+        with open(outpath, "wb") as of:
+            r = subprocess.run(
+                [EMU, "-r", EMU_ROOT, "/dis/sh.dis", "-c",
+                 "/dis/jsvm.dis -q /tmp/%s" % os.path.basename(bc)],
+                stdout=of, stderr=subprocess.STDOUT,
+                timeout=tmo)
+    except subprocess.TimeoutExpired:
+        return ("timeout", "> %.1fs" % tmo, time.time() - t0, rel)
+    except Exception as e:
+        return ("error", "emu: %s" % e, time.time() - t0, rel)
+
+    if opts["slow"] > 0 and time.time() - t1 > opts["slow"]:
+        print("SLOW %.1fs %s" % (time.time() - t1, rel), flush=True)
+
+    try:
+        sz = os.path.getsize(outpath)
+        with open(outpath, "rb") as of:
+            if sz > 65536:
+                of.seek(sz - 65536)
+            out = of.read().decode("utf-8", "replace")
+    except Exception as e:
+        return ("error", "output: %s" % e, time.time() - t0, rel)
+
+    if phase == "runtime":
+        hits = [l for l in out.splitlines() if l.startswith("test: uncaught")]
+        if any(("test: uncaught " + etype) in l for l in hits):
+            return ("pass", "", time.time() - t0, rel)
+        return ("runtime-fail", "expected %s, got %s"
+                % (etype, hits[-1].strip() if hits else "no exception"),
+                time.time() - t0, rel)
+
+    if async_test:
+        for line in out.splitlines():
+            if line.startswith("Test262:AsyncTestFailure:"):
+                return ("runtime-fail", line.strip(), time.time() - t0, rel)
+    if r.returncode != 0 or "Broken" in out or "test:" in out:
+        return ("runtime-fail", dead_reason(out, r.returncode),
+                time.time() - t0, rel)
+    if async_test and "Test262:AsyncTestComplete" not in out:
+        return ("runtime-fail", "async test did not complete",
+                time.time() - t0, rel)
+
+    # a run that produced no VM abort can still be a pipeline failure:
+    # sh errors, a missing blob, a module that would not load. Only the
+    # namespace line is expected on stderr.
+    noise = []
+    for line in out.splitlines():
+        st = line.strip()
+        if st and not line.startswith("fs: fsqid:") and \
+           not st.startswith("Test262:AsyncTest"):
+            noise.append(st)
+    if noise:
+        return ("error", "pipeline: " + noise[-1], time.time() - t0, rel)
+    return ("pass", "", time.time() - t0, rel)
+
+
+def main():
+    args = sys.argv[1:]
+    global ROOT
+    opts = {"timeout": 10.0, "compile_timeout": 60.0, "slow": 0.0,
+            "heavy": 45.0}
+    dirs = CORE_DIRS
+    limit = None
+    jobs = min(8, os.cpu_count() or 4)
+    verbose = False
+    json_path = WORK + "/run262-last.json"
+
+    if args and not args[0].startswith("-"):
+        ROOT = args.pop(0)
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--full":
+            dirs = FULL_DIRS
+        elif a == "--limit":
+            i += 1
+            limit = int(args[i])
+        elif a == "--dirs":
+            i += 1
+            dirs = args[i].split(",")
+        elif a == "--jobs":
+            i += 1
+            jobs = max(1, int(args[i]))
+        elif a == "--timeout":
+            i += 1
+            opts["timeout"] = float(args[i])
+        elif a == "--verbose":
+            verbose = True
+        elif a == "--heavy-timeout":
+            i += 1
+            opts["heavy"] = float(args[i])
+        elif a == "--slow":
+            i += 1
+            opts["slow"] = float(args[i])
+        elif a == "--json":
+            i += 1
+            json_path = args[i]
+        i += 1
+
+    if not os.path.exists(QJSBC):
+        sys.exit("missing qjsbc; run ./build.sh")
+    if not os.path.exists(EMU_ROOT + "/dis/jsvm.dis"):
+        sys.exit("missing jsvm.dis; run ./build.sh")
+
+    tests = find_tests(dirs)
+    if limit:
+        tests = tests[:limit]
+    print("%d tests from %d directories, %d job(s)"
+          % (len(tests), len(dirs), jobs), flush=True)
+
+    rows = [None] * len(tests)
+    done = 0
+    t0 = time.time()
+    try:
+        with futures.ThreadPoolExecutor(max_workers=jobs) as ex:
+            futs = {ex.submit(run_one, p, opts): n
+                    for n, p in enumerate(tests)}
+            for fu in futures.as_completed(futs):
+                n = futs[fu]
+                try:
+                    rows[n] = fu.result()
+                except Exception as e:      # never let a worker kill the run
+                    rows[n] = ("error", "worker: %s" % e, 0.0,
+                               os.path.relpath(tests[n], ROOT))
+                done += 1
+                if done % 500 == 0:
+                    dt = time.time() - t0
+                    rate = done / dt if dt else 0
+                    print("  %d/%d  %.0f/s  eta %.0fs"
+                          % (done, len(tests), rate,
+                             (len(tests) - done) / rate if rate else 0),
+                          flush=True)
+    except KeyboardInterrupt:
+        print("\ninterrupted after %d tests" % done)
+
+    counts = Counter()
+    by_reason = Counter()
+    fails = []
+    for row in rows:
+        if row is None:
+            continue
+        cat, why, _secs, rel = row
+        counts[cat] += 1
+        if cat in ("pass", "parse-pass", "skip"):
+            continue
+        fails.append({"test": rel, "category": cat, "reason": why})
+        if cat in ("parse-fail", "compile-fail"):
+            by_reason["%s: %s" % (cat, why[:70])] += 1
+        elif cat in ("runtime-fail", "timeout", "error"):
+            by_reason["%s: %s" % (cat, why[:70])] += 1
+        if verbose:
+            print("%-13s %s :: %s" % (cat.upper(), rel, why), flush=True)
+
+    dt = time.time() - t0
+    print()
+    print("exec  pass %d  fail %d"
+          % (counts["pass"],
+             counts["runtime-fail"] + counts["timeout"]
+             + counts["error"] + counts["compile-fail"]))
+    print("parse pass %d  fail %d" % (counts["parse-pass"], counts["parse-fail"]))
+    print("skip  %d  (%s)" % (counts["skip"], ", ".join(
+        "%s %d" % (k, v) for k, v in sorted(
+            Counter(r[1] for r in rows if r and r[0] == "skip").items()))))
+    print("compile-fail %d  timeout %d  error %d"
+          % (counts["compile-fail"], counts["timeout"], counts["error"]))
+    print("            (%.1fs, %.0f tests/s)" % (dt, len(tests) / dt if dt else 0))
+
+    if by_reason:
+        print("\ntop reasons:")
+        for why, n in by_reason.most_common(15):
+            print("  %6d  %s" % (n, why))
+
+    try:
+        with open(json_path, "w") as f:
+            json.dump({"root": ROOT, "dirs": dirs, "counts": dict(counts),
+                       "failures": fails}, f, indent=1)
+        print("\nreport: %s" % json_path)
+    except Exception as e:
+        print("\nreport not written: %s" % e)
+
+
+if __name__ == "__main__":
+    main()

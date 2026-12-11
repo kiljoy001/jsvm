@@ -1,0 +1,11 @@
+print("Hello".toUpperCase());
+print("abcdef".slice(1, 3));
+print("a,b,c".split(",").length);
+print(Math.max(3, 7));
+print(Math.floor(3.9));
+var o = JSON.parse('{"x": 3, "y": [1, 2], "s": "q\\"z"}');
+print(o.x);
+print(o.y.length);
+print(o.y[1]);
+print(JSON.stringify(o));
+console.log("console works");

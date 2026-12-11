@@ -1,0 +1,15 @@
+var a = [3, 1, 2];
+a.sort();
+print(a.join(","));
+a.sort(function(x, y){ return y - x; });
+print(a.join(","));
+print(a.reverse().join(","));
+print(a.concat([9, 8]).join(","));
+print(a.includes(2));
+print("a-b-c".replace("-", "+"));
+print("hello".lastIndexOf("l"));
+print("A".charCodeAt(0));
+print("7".padStart(3, "0"));
+print("7".padEnd(3, "."));
+print(parseInt("42px"));
+print(parseFloat("3.5kg"));
