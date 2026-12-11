@@ -13224,6 +13224,11 @@ rxparse_seq(pat: string): int
 			i = ni;
 			continue;
 		}
+		if(c == '(' && i + 2 < len pat &&
+		   pat[i+1] == '?' && pat[i+2] == ':'){
+			i += 3;
+			continue;
+		}
 		if(c == '(' || c == ')' || c == '|'){
 			i++;
 			continue;
