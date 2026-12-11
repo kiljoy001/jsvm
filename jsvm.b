@@ -23660,10 +23660,21 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			typethrow("not an object");
 		sx := strval(toprim(g, rr, argat(argv, 0), "string"));
 		prev := getprop(recv, "lastIndex");
-		if(prev.tag == JsRead->VUNDEF)
-			prev = mkint(0);
-		if(!(prev.tag == JsRead->VINT && prev.b == 0))
+		if(!(prev.tag == JsRead->VINT && prev.b == 0)){
+			if(recv.tag == JsRead->VOBJ &&
+			   hasplain(recv.o, "lastIndex")){
+				pvl := getplain(recv.o, "lastIndex");
+				if(pvl.tag == JsRead->VOBJ &&
+				   pvl.o.nkind == OK_ACCESSOR &&
+				   !(pvl.o.sfn.tag == JsRead->VFUNC ||
+				     pvl.o.sfn.tag == VNATIVE))
+					typethrow("lastIndex is not writable");
+			}else if(recv.tag == JsRead->VOBJ &&
+			         (pfget(recv.o, "lastIndex") &
+			          P_NONWRITE) != 0)
+				typethrow("lastIndex is not writable");
 			setprop(recv, "lastIndex", mkint(0));
+		}
 		ex := getprop(recv, "exec");
 		res: JsRead->V;
 		res = mknull();
@@ -23685,8 +23696,18 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			res = native(N_REGEX_EXEC, g, rr, recv, one);
 		}
 		cur := getprop(recv, "lastIndex");
-		if(sameval(cur, prev) == 0)
+		if(sameval(cur, prev) == 0){
+			if(recv.tag == JsRead->VOBJ &&
+			   hasplain(recv.o, "lastIndex")){
+				pv2 := getplain(recv.o, "lastIndex");
+				if(pv2.tag == JsRead->VOBJ &&
+				   pv2.o.nkind == OK_ACCESSOR &&
+				   !(pv2.o.sfn.tag == JsRead->VFUNC ||
+				     pv2.o.sfn.tag == VNATIVE))
+					typethrow("lastIndex is not writable");
+			}
 			setprop(recv, "lastIndex", prev);
+		}
 		if(res.tag == JsRead->VNULL)
 			return mkint(-1);
 		return getprop(res, "index");
