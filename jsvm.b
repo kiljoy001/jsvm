@@ -16763,12 +16763,19 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(dopts.tag != JsRead->VSTR && dopts.tag != JsRead->VOBJ &&
 			   dopts.tag != JsRead->VFUNC && dopts.tag != VNATIVE)
 				typethrow("total requires a unit");
+			if(dopts.tag == JsRead->VOBJ &&
+			   dopts.o.nkind == OK_SYMBOL)
+				typethrow("options must be an object");
 			if(dopts.tag == JsRead->VSTR)
 				dunit = dopts.s;
 			else if(dopts.tag == JsRead->VOBJ){
 				duv := getprop(dopts, "unit");
-				if(duv.tag == JsRead->VSTR)
-					dunit = duv.s;
+				if(duv.tag == JsRead->VOBJ &&
+				   duv.o.nkind == OK_SYMBOL)
+					typethrow("unit cannot convert to a string");
+				if(duv.tag != JsRead->VUNDEF)
+					dunit = strval(toprim(curg, currr,
+						duv, "string"));
 			}
 			dunit = tdnormunit(dunit);
 			dur := tdunitrank(dunit);
