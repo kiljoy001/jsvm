@@ -15963,6 +15963,22 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					mo = tdint(mv);
 				}else
 					mo = tdmonthcode(x);
+				maxm := tdmaxmonth(caly);
+				maxn := 12;
+				if(tdcalreal(caly) == 1)
+					maxn = tdcalmonthsy(caly, y);
+				if(tdmonthcode(x) > 0 &&
+				   (tdmonthcode(x) > maxm ||
+				    (tdmonthcode_isL(x) != 0 &&
+				     tdleapcal(caly) == 0)))
+					errthrow(E_RANGE, "invalid monthCode");
+				if(mo < 1)
+					errthrow(E_RANGE, "invalid month");
+				if(mv.tag != JsRead->VUNDEF && mo > maxn){
+					if(tdreject != 0)
+						errthrow(E_RANGE, "invalid month");
+					mo = maxn;
+				}
 				refd := 1;
 				if(tdcalreal(caly) == 1){
 					if(mv.tag == JsRead->VUNDEF &&
@@ -15974,18 +15990,22 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 						islm := tdmonthcode_isL(x);
 						nmm := tchnumof(caly, y,
 							regm, islm);
-						if(nmm == 0){
-							if(tdreject != 0)
-								errthrow(
-								  E_RANGE,
-								  "leap month does not exist");
-							nmm = tdmissmonth(
-								caly, y,
-								regm);
-						}
+						if(nmm == 0)
+							errthrow(E_RANGE,
+							  "leap month does not exist");
 						mo = nmm;
 					}
 					(iy, im, id) := tdc2i(caly, y, mo, 1);
+					if(caly == "hebrew" &&
+					   tdmonthcode(x) > 0){
+						want := "M" + tdpad(tdmonthcode(x), 2);
+						if(tdmonthcode_isL(x) != 0)
+							want += "L";
+						(cy2, cm2, cd2) := tdi2c(caly, iy, im, id);
+						if(tdcmcode(caly, cy2, cm2) != want)
+							errthrow(E_RANGE,
+							  "invalid monthCode");
+					}
 					y = iy; mo = im; refd = id;
 				}
 				if(!tdvalidym(y, mo))
