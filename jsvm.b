@@ -15764,6 +15764,46 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			setplain(dd9, "groups", mkobj(gob));
 		}else
 			setplain(dd9, "groups", mkundef());
+		if((o.off & 64) != 0){
+			ia := newlist();
+			p0 := newlist();
+			listpush(p0, mkint(st));
+			listpush(p0, mkint(en));
+			listpush(ia, mkobj(p0));
+			for(gi = 1; gi < rxng && gi < 64; gi++){
+				pi := newlist();
+				if(rxsave[gi] >= 0 && rxend[gi] >= rxsave[gi]){
+					listpush(pi, mkint(rxsave[gi]));
+					listpush(pi, mkint(rxend[gi]));
+				}else{
+					listpush(pi, mkundef());
+					listpush(pi, mkundef());
+				}
+				listpush(ia, mkobj(pi));
+			}
+			if(hasn != 0){
+				gio := ref JsRead->Obj;
+				gio.nkind = OK_PLAIN;
+				for(gg = 1; gg < rxng && gg < 64; gg++){
+					nm8 := rxgnames[gg];
+					if(nm8 == "" || hasplain(gio, nm8))
+						continue;
+					gp8 := rxnamepick(nm8);
+					pi8 := newlist();
+					if(gp8 >= 0 && rxsave[gp8] >= 0 &&
+					   rxend[gp8] >= rxsave[gp8]){
+						listpush(pi8, mkint(rxsave[gp8]));
+						listpush(pi8, mkint(rxend[gp8]));
+					}else{
+						listpush(pi8, mkundef());
+						listpush(pi8, mkundef());
+					}
+					setplain(gio, nm8, mkobj(pi8));
+				}
+				setplain(ia, "groups", mkobj(gio));
+			}
+			setplain(dd9, "indices", mkobj(ia));
+		}
 		d := dd9;
 		setplain(d, "input", mkstr(text));
 		return mkobj(d);
