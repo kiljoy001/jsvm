@@ -23702,8 +23702,59 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			}
 			return native(N_REGEX_EXEC, g, rr, recv, one);
 		}
-		return native(N_STR_MATCH, g, rr, mkstr(sx),
-			array[1] of {* => recv});
+		# global: collect matches through RegExpExec
+		lv := getprop(recv, "lastIndex");
+		li := 0;
+		if(lv.tag == JsRead->VINT)
+			li = lv.b;
+		else if(lv.tag == JsRead->VREAL){
+			r9 := lv.r;
+			if(r9 > 0.0)
+				li = int r9;
+		}
+		if(li < 0)
+			li = 0;
+		setprop(recv, "lastIndex", mkint(0));
+		out9 := newlist();
+		n9 := 0;
+		for(;;){
+			ex9 := getprop(recv, "exec");
+			one9 := array[1] of JsRead->V;
+			one9[0] = mkstr(sx);
+			res9: JsRead->V;
+			if(ex9.tag == JsRead->VFUNC || ex9.tag == VNATIVE ||
+			   (ex9.tag == JsRead->VOBJ &&
+			    (ex9.o.nkind == OK_BOUND ||
+			     ex9.o.nkind == OK_PROXY))){
+				res9 = callv(g, rr, ex9, recv, one9);
+				if(res9.tag != JsRead->VOBJ &&
+				   res9.tag != JsRead->VNULL)
+					typethrow("exec result is not an object");
+				if(res9.tag == JsRead->VOBJ &&
+				   res9.o.nkind == OK_SYMBOL)
+					typethrow("exec result is not an object");
+			}else
+				res9 = native(N_REGEX_EXEC, g, rr, recv, one9);
+			if(res9.tag == JsRead->VNULL)
+				break;
+			msv := getprop(res9, "0");
+			ms := strval(msv);
+			listpush(out9, mkstr(ms));
+			n9++;
+			if(n9 > len sx + 1)
+				break;
+			if(ms == ""){
+				cur9 := getprop(recv, "lastIndex");
+				ci9 := 0;
+				if(cur9.tag == JsRead->VINT)
+					ci9 = cur9.b;
+				ci9++;
+				setprop(recv, "lastIndex", mkint(ci9));
+			}
+		}
+		if(n9 == 0)
+			return mknull();
+		return mkobj(out9);
 	}
 	if(id == N_REGEX_SYM_REPLACE)
 		return native(N_STR_REPLACE, g, rr, argat(argv, 0),
