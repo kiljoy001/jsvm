@@ -23643,8 +23643,11 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 	if(id == N_REGEX_SYM_MATCH || id == N_REGEX_SYM_REPLACE ||
 	   id == N_REGEX_SYM_SEARCH || id == N_REGEX_SYM_SPLIT ||
 	   id == N_REGEX_SYM_MATCHALL){
-		if(recv.tag != JsRead->VOBJ || recv.o.nkind != OK_REGEX)
-			typethrow("not a RegExp");
+		# these methods are generic: any object is accepted, RegExpExec
+		# decides whether the receiver can actually match
+		if(recv.tag != JsRead->VOBJ && recv.tag != JsRead->VFUNC &&
+		   recv.tag != VNATIVE)
+			typethrow("not an object");
 	}
 	if(id == N_REGEX_SYM_MATCH)
 		return native(N_STR_MATCH, g, rr, argat(argv, 0),
