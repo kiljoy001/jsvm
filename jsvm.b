@@ -23641,9 +23641,39 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 	if(id == N_REGEX_SYM_REPLACE)
 		return native(N_STR_REPLACE, g, rr, argat(argv, 0),
 			array[2] of {0 => recv, 1 => argat(argv, 1)});
-	if(id == N_REGEX_SYM_SEARCH)
-		return native(N_STR_SEARCH, g, rr, argat(argv, 0),
-			array[1] of {* => recv});
+	if(id == N_REGEX_SYM_SEARCH){
+		if(recv.tag == JsRead->VUNDEF || recv.tag == JsRead->VNULL)
+			typethrow("not an object");
+		sx := strval(toprim(g, rr, argat(argv, 0), "string"));
+		prev := getprop(recv, "lastIndex");
+		if(prev.tag == JsRead->VUNDEF)
+			prev = mkint(0);
+		if(!(prev.tag == JsRead->VINT && prev.b == 0))
+			setprop(recv, "lastIndex", mkint(0));
+		ex := getprop(recv, "exec");
+		res: JsRead->V;
+		res = mknull();
+		if(ex.tag == JsRead->VFUNC || ex.tag == VNATIVE ||
+		   (ex.tag == JsRead->VOBJ &&
+		    (ex.o.nkind == OK_BOUND || ex.o.nkind == OK_PROXY))){
+			one := array[1] of JsRead->V;
+			one[0] = mkstr(sx);
+			res = callv(g, rr, ex, recv, one);
+			if(res.tag != JsRead->VOBJ &&
+			   res.tag != JsRead->VNULL)
+				typethrow("exec result is not an object");
+		}else{
+			one := array[1] of JsRead->V;
+			one[0] = mkstr(sx);
+			res = native(N_REGEX_EXEC, g, rr, recv, one);
+		}
+		cur := getprop(recv, "lastIndex");
+		if(sameval(cur, prev) == 0)
+			setprop(recv, "lastIndex", prev);
+		if(res.tag == JsRead->VNULL)
+			return mkint(-1);
+		return getprop(res, "index");
+	}
 	if(id == N_REGEX_SYM_SPLIT)
 		return native(N_STR_SPLIT, g, rr, argat(argv, 0),
 			array[2] of {0 => recv, 1 => argat(argv, 1)});
@@ -31614,11 +31644,16 @@ if(root.tag != JsRead->VFUNC){
 	regexproto = ref JsRead->Obj;
 	regexproto.nkind = OK_PLAIN;
 	setplain(regexproto, "constructor", mkn(N_REGEX_CTOR, "constructor"));
-	setplain(regexproto, "@@match", mknative(N_REGEX_SYM_MATCH));
-	setplain(regexproto, "@@replace", mknative(N_REGEX_SYM_REPLACE));
-	setplain(regexproto, "@@search", mknative(N_REGEX_SYM_SEARCH));
-	setplain(regexproto, "@@split", mknative(N_REGEX_SYM_SPLIT));
-	setplain(regexproto, "@@matchAll", mknative(N_REGEX_SYM_MATCHALL));
+	setplain(regexproto, "@@match",
+		mkn(N_REGEX_SYM_MATCH, "[Symbol.match]"));
+	setplain(regexproto, "@@replace",
+		mkn(N_REGEX_SYM_REPLACE, "[Symbol.replace]"));
+	setplain(regexproto, "@@search",
+		mkn(N_REGEX_SYM_SEARCH, "[Symbol.search]"));
+	setplain(regexproto, "@@split",
+		mkn(N_REGEX_SYM_SPLIT, "[Symbol.split]"));
+	setplain(regexproto, "@@matchAll",
+		mkn(N_REGEX_SYM_MATCHALL, "[Symbol.matchAll]"));
 	setplain(regexproto, "exec", mkn(N_REGEX_EXEC, "exec"));
 	setplain(regexproto, "test", mkn(N_REGEX_TEST, "test"));
 	setplain(regexproto, "exec", mkn(N_REGEX_EXEC, "exec"));
