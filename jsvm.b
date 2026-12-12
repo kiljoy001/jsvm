@@ -13037,6 +13037,22 @@ rxaltfind(p: string): (int, string, string, string)
 		}
 		if(c == '('){
 			(inner, end) := rxgroup(p, i);
+			q := 0;
+			if(end < len p)
+				q = int p[end];
+			if(q == '*' || q == '+' || q == '?' || q == '{'){
+				i = end;
+				continue;
+			}
+			# expand plain and non-capturing groups that contain a
+			# top-level alternation, so their groups are parsed (and
+			# numbered) at compile time; named groups and lookarounds
+			# stay intact, and quantified groups are handled as units.
+			if(rxhasalt(inner) &&
+			   (len inner == 0 || inner[0:1] != "?" ||
+			    inner[0:2] == "?:")){
+				return (1, p[0:i], inner, p[end:]);
+			}
 			i = end;
 			continue;
 		}
@@ -13071,11 +13087,17 @@ rxvariants(pat: string): (array of string, int)
 				out[no++] = p;
 			continue;
 		}
+		body2 := inner;
+		pfx2 := "";
+		if(len inner >= 2 && inner[0:2] == "?:"){
+			pfx2 = "?:";
+			body2 = inner[2:];
+		}
 		iparts := array[128] of string;
-		ni := rxtopsplit(inner, iparts);
+		ni := rxtopsplit(body2, iparts);
 		for(k := ni - 1; k >= 0; k--)
 			if(nw < len work)
-				work[nw++] = pre + "(" + iparts[k] + ")" + post;
+				work[nw++] = pre + "(" + pfx2 + iparts[k] + ")" + post;
 	}
 	return (out, no);
 }
@@ -13136,6 +13158,103 @@ rxgroup(pat: string, i: int): (string, int)
 		j++;
 	}
 	return (pat[i+1:len pat], len pat);
+}
+
+rxcountgroups(body: string): int
+{
+	n := 0;
+	i := 0;
+	while(i < len body){
+		c := int body[i];
+		if(c == '\\'){
+			i += 2;
+			continue;
+		}
+		if(c == '['){
+			i++;
+			while(i < len body && int body[i] != ']'){
+				if(int body[i] == '\\')
+					i++;
+				i++;
+			}
+			i++;
+			continue;
+		}
+		if(c == '('){
+			isg := 1;
+			if(i + 2 < len body && body[i+1] == '?'){
+				if(body[i+2] == ':' || body[i+2] == '=' ||
+				   body[i+2] == '!')
+					isg = 0;
+				else if(body[i+2] == '<' &&
+				         i + 3 < len body &&
+				         (body[i+3] == '=' || body[i+3] == '!'))
+					isg = 0;
+			}
+			if(isg != 0)
+				n++;
+			i++;
+			continue;
+		}
+		i++;
+	}
+	return n;
+}
+
+# assign group ids and names for the capturing groups inside a group
+# body that will be parsed at match time; returns the base id
+rxprebody(body: string): int
+{
+	base := rxng;
+	i := 0;
+	while(i < len body){
+		c := int body[i];
+		if(c == '\\'){
+			i += 2;
+			continue;
+		}
+		if(c == '['){
+			i++;
+			while(i < len body && int body[i] != ']'){
+				if(int body[i] == '\\')
+					i++;
+				i++;
+			}
+			i++;
+			continue;
+		}
+		if(c == '('){
+			nm := "";
+			isg := 1;
+			if(i + 2 < len body && body[i+1] == '?'){
+				if(body[i+2] == ':' || body[i+2] == '=' ||
+				   body[i+2] == '!')
+					isg = 0;
+				else if(body[i+2] == '<'){
+					# (?<name>...) captures, (?<= / (?<! do not
+					if(i + 3 < len body && (body[i+3] == '=' ||
+					   body[i+3] == '!'))
+						isg = 0;
+					else{
+						j := i + 3;
+						while(j < len body && body[j] != '>'){
+							nm += body[j:j+1];
+							j++;
+						}
+					}
+				}
+			}
+			if(isg != 0){
+				if(rxng < 64)
+					rxgnames[rxng] = nm;
+				rxng++;
+			}
+			i++;
+			continue;
+		}
+		i++;
+	}
+	return base;
 }
 
 rxparse_seq(pat: string): int
@@ -13317,7 +13436,9 @@ rxparse_seq(pat: string): int
 					body = body[k2+1:];
 			}
 			if(q == '*' || q == '+' || q == '?' || q == '{'){
+				bs8 := rxprebody(body);
 				rxadd(8, 0, 0, body, 1, 1);
+				rxoff[rxn-1] = bs8;
 				(mn2, mx2, ni2, lz) := rxquant2(pat, end);
 				i = ni2;
 				rxmin[rxn-1] = mn2;
@@ -13326,7 +13447,9 @@ rxparse_seq(pat: string): int
 				continue;
 			}
 			if(rxhasalt(body)){
+				bs8b := rxprebody(body);
 				rxadd(8, 0, 0, body, 1, 1);
+				rxoff[rxn-1] = bs8b;
 				i = end;
 				continue;
 			}
@@ -13571,14 +13694,21 @@ rxmatchat(text: string, pos: int, ai: int): int
 	}
 	if(k == 8){
 		body8 := rxset[ai];
-		parts8 := array[64] of string;
-		np8 := rxtopsplit(body8, parts8);
-		if(np8 <= 0){
-			parts8[0] = body8;
-			np8 = 1;
-		}
 		saveN8 := rxn;
 		saveL8 := rxlimit;
+		saveN8g := rxng;
+		bs8m := rxoff[ai];
+		if(bs8m < 0)
+			bs8m = 0;
+		vs8: array of string;
+		nv8 := 0;
+		(vs8, nv8) = rxvariants(body8);
+		vbase := array[128] of int;
+		vgoff := 0;
+		for(vk := 0; vk < nv8; vk++){
+			vbase[vk] = bs8m + vgoff;
+			vgoff += rxcountgroups(vs8[vk]);
+		}
 		cap8 := len text - pos + 1;
 		if(cap8 < 0)
 			cap8 = 0;
@@ -13592,11 +13722,13 @@ rxmatchat(text: string, pos: int, ai: int): int
 		while(cnt8 < lim8){
 			adv8 := 0;
 			empty8 := 0;
-			for(ai8 := 0; ai8 < np8; ai8++){
+			for(ai8 := 0; ai8 < nv8; ai8++){
 				rxn = saveN8;
 				saveG8 := rxnogroup;
-				rxnogroup = 1;
-				rxparse_seq(parts8[ai8]);
+				rxnogroup = 0;
+				rxng = vbase[ai8];
+				rxparse_seq(vs8[ai8]);
+				rxng = saveN8g;
 				rxnogroup = saveG8;
 				aen8 := rxn;
 				rxlimit = aen8;
