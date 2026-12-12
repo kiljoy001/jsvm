@@ -13037,22 +13037,6 @@ rxaltfind(p: string): (int, string, string, string)
 		}
 		if(c == '('){
 			(inner, end) := rxgroup(p, i);
-			q := 0;
-			if(end < len p)
-				q = int p[end];
-			if(q == '*' || q == '+' || q == '?' || q == '{'){
-				i = end;
-				continue;
-			}
-			# expand plain and non-capturing groups that contain a
-			# top-level alternation, so their groups are parsed (and
-			# numbered) at compile time; named groups and lookarounds
-			# stay intact, and quantified groups are handled as units.
-			if(rxhasalt(inner) &&
-			   (len inner == 0 || inner[0:1] != "?" ||
-			    inner[0:2] == "?:")){
-				return (1, p[0:i], inner, p[end:]);
-			}
 			i = end;
 			continue;
 		}
@@ -13087,17 +13071,11 @@ rxvariants(pat: string): (array of string, int)
 				out[no++] = p;
 			continue;
 		}
-		body2 := inner;
-		pfx2 := "";
-		if(len inner >= 2 && inner[0:2] == "?:"){
-			pfx2 = "?:";
-			body2 = inner[2:];
-		}
 		iparts := array[128] of string;
-		ni := rxtopsplit(body2, iparts);
+		ni := rxtopsplit(inner, iparts);
 		for(k := ni - 1; k >= 0; k--)
 			if(nw < len work)
-				work[nw++] = pre + "(" + pfx2 + iparts[k] + ")" + post;
+				work[nw++] = pre + "(" + iparts[k] + ")" + post;
 	}
 	return (out, no);
 }
@@ -13700,14 +13678,25 @@ rxmatchat(text: string, pos: int, ai: int): int
 		bs8m := rxoff[ai];
 		if(bs8m < 0)
 			bs8m = 0;
-		vs8: array of string;
-		nv8 := 0;
-		(vs8, nv8) = rxvariants(body8);
-		vbase := array[128] of int;
-		vgoff := 0;
-		for(vk := 0; vk < nv8; vk++){
-			vbase[vk] = bs8m + vgoff;
-			vgoff += rxcountgroups(vs8[vk]);
+		alts8: array of string;
+		abase8 := array[128] of int;
+		nalt8 := 0;
+		nogrp8 := 1;
+		if(!rxhasalt(body8) && rxcountgroups(body8) == 0){
+			alts8 = array[1] of string;
+			alts8[0] = body8;
+			nalt8 = 1;
+			abase8[0] = bs8m;
+		}else{
+			(vs8x, nv8x) := rxvariants(body8);
+			alts8 = vs8x;
+			nalt8 = nv8x;
+			vgoff := 0;
+			for(vk := 0; vk < nalt8; vk++){
+				abase8[vk] = bs8m + vgoff;
+				vgoff += rxcountgroups(alts8[vk]);
+			}
+			nogrp8 = 0;
 		}
 		cap8 := len text - pos + 1;
 		if(cap8 < 0)
@@ -13722,12 +13711,12 @@ rxmatchat(text: string, pos: int, ai: int): int
 		while(cnt8 < lim8){
 			adv8 := 0;
 			empty8 := 0;
-			for(ai8 := 0; ai8 < nv8; ai8++){
+			for(ai8 := 0; ai8 < nalt8; ai8++){
 				rxn = saveN8;
 				saveG8 := rxnogroup;
-				rxnogroup = 0;
-				rxng = vbase[ai8];
-				rxparse_seq(vs8[ai8]);
+				rxnogroup = nogrp8;
+				rxng = abase8[ai8];
+				rxparse_seq(alts8[ai8]);
 				rxng = saveN8g;
 				rxnogroup = saveG8;
 				aen8 := rxn;
