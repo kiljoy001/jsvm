@@ -13818,6 +13818,10 @@ mkregex(src: string, flags: string): JsRead->V
 rxfind(text: string, from: int): (int, int)
 {
 	pat := "";
+	for(fg := 0; fg < 64; fg++){
+		rxsave[fg] = -1;
+		rxend[fg] = -1;
+	}
 	if(from < 0)
 		from = 0;
 	for(st := from; st <= len text; st++){
@@ -22495,6 +22499,27 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 							listpush(pi2, mkundef());
 						}
 						listpush(ia2, mkobj(pi2));
+					}
+					if(hq != 0){
+						gi2 := ref JsRead->Obj;
+						gi2.nkind = OK_PLAIN;
+						for(gq = 1; gq < rxng && gq < 64; gq++){
+							nmq2 := rxgnames[gq];
+							if(nmq2 == "" || hasplain(gi2, nmq2))
+								continue;
+							gpq2 := rxnamepick(nmq2);
+							pi3 := newlist();
+							if(gpq2 >= 0 && rxsave[gpq2] >= 0 &&
+							   rxend[gpq2] >= rxsave[gpq2]){
+								listpush(pi3, mkint(rxsave[gpq2]));
+								listpush(pi3, mkint(rxend[gpq2]));
+							}else{
+								listpush(pi3, mkundef());
+								listpush(pi3, mkundef());
+							}
+							setplain(gi2, nmq2, mkobj(pi3));
+						}
+						setplain(ia2, "groups", mkobj(gi2));
 					}
 					setplain(d, "indices", mkobj(ia2));
 				}
