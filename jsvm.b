@@ -13154,13 +13154,8 @@ rxparse_seq(pat: string): int
 					kj++;
 				}
 				if(kj < len pat){
-					gb := -1;
-					for(gg := 1; gg < rxng && gg < 64; gg++)
-						if(rxgnames[gg] == jnm)
-							gb = gg;
-					if(gb < 0)
-						errthrow(E_SYNTAX,
-							"invalid named capture reference");
+					# forward references are legal; names are validated
+					# after the whole pattern is parsed
 					rxadd(11, 0, 0, jnm, 1, 1);
 					rxoff[rxn-1] = -1;
 					i = kj + 1;
