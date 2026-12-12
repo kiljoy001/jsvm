@@ -890,6 +890,49 @@ fa_anext(g: ref G, rr: ref JsRead->R, S: ref JsRead->Obj)
 	fa_await_step(g, rr, S, getprop(res, "value"));
 }
 
+# OrdinarySet for one array element: an inherited accessor setter runs
+# instead of creating an own element; returns 1 when it did
+arrprotoprop(recv: JsRead->V, i: int, v: JsRead->V): int
+{
+	if(recv.tag != JsRead->VOBJ)
+		return 0;
+	o := recv.o;
+	nm := elemkey(i);
+	q := o.proto;
+	for(depth := 0; q != nil && depth < 31; depth++){
+		pv := getplain(q, nm);
+		if(pv.tag == JsRead->VOBJ && pv.o.nkind == OK_ACCESSOR){
+			sv := pv.o.sfn;
+			if(sv.tag == JsRead->VFUNC || sv.tag == VNATIVE)
+				callv(curg, currr, sv, recv,
+					array[1] of {* => v});
+			else
+				typethrow("property has no setter");
+			return 1;
+		}
+		if(pv.tag != JsRead->VUNDEF)
+			return 0;
+		q = q.proto;
+	}
+	return 0;
+}
+
+# mutators perform Set(..., true): fail on frozen objects and read-only length
+arrmutcheck(recv: JsRead->V)
+{
+	if(recv.tag != JsRead->VOBJ)
+		typethrow("cannot set property on a primitive value");
+	o := recv.o;
+	if(o.frozen != 0)
+		typethrow("object is not extensible");
+	if(o.nkind == OK_LIST){
+		if((pfget(o, "@@length") & P_NONWRITE) != 0)
+			typethrow("array length is not writable");
+	}else if(hasplain(o, "length") &&
+	        (pfget(o, "length") & P_NONWRITE) != 0)
+		typethrow("length is not writable");
+}
+
 # Array mutators on generic array-like objects (plain objects)
 ismut(id: int): int
 {
@@ -903,6 +946,7 @@ ismut(id: int): int
 
 array_mutator(id: int, recv: JsRead->V, argv: array of JsRead->V): JsRead->V
 {
+	arrmutcheck(recv);
 	n := alenv(recv);
 	one := array[1] of JsRead->V;
 	gv: JsRead->V;
@@ -925,6 +969,7 @@ array_mutator(id: int, recv: JsRead->V, argv: array of JsRead->V): JsRead->V
 			return mkundef();
 		}
 		gv = getindex(recv, mkint(n - 1));
+		arrmutcheck(recv);
 		delprop(recv, mkstr(sys->sprint("%d", n - 1)));
 		setprop(recv, "length", mkint(n - 1));
 		return gv;
@@ -935,6 +980,7 @@ array_mutator(id: int, recv: JsRead->V, argv: array of JsRead->V): JsRead->V
 			return mkundef();
 		}
 		gv = getindex(recv, mkint(0));
+		arrmutcheck(recv);
 		for(i = 1; i < n; i++){
 			ik := sys->sprint("%d", i);
 			if(hasprop(recv, ik, 0))
@@ -14603,6 +14649,11 @@ rxreplaceg(g: ref G, rr: ref JsRead->R, rx: JsRead->V, sx: string,
 					cv, "string")));
 		}
 		named := getprop(res, "groups");
+		if(functional == 0 && named.tag != JsRead->VUNDEF &&
+		   (named.tag == JsRead->VNULL ||
+		    (named.tag == JsRead->VOBJ &&
+		     named.o.nkind == OK_SYMBOL)))
+			typethrow("Cannot convert to object");
 		replv := "";
 		if(functional != 0){
 			na := ncap + 3;
@@ -22945,6 +22996,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 	if(id == N_ARR_SHIFT || id == N_ARR_UNSHIFT){
 		if(recv.tag == JsRead->VUNDEF || recv.tag == JsRead->VNULL)
 			typethrow("Array.prototype method called on null or undefined");
+		if(recv.tag == JsRead->VSTR)
+			typethrow("cannot set property on a string");
 		if(recv.tag == JsRead->VOBJ &&
 		   recv.o.nkind == OK_LIST &&
 		   recv.o.tstr == "@@args")
@@ -22958,10 +23011,14 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			recv = mkobj(materialize(recv));
 		}
 		o := recv.o;
+		arrmutcheck(recv);
 		if(id == N_ARR_SHIFT){
-			if(o.nelem == 0)
+			if(o.nelem == 0){
+				arrmutcheck(recv);
 				return mkundef();
-			v := o.elems[0];
+			}
+			v := getindex(recv, mkint(0));
+			arrmutcheck(recv);
 			for(i := 0; i + 1 < o.nelem; i++)
 				o.elems[i] = o.elems[i+1];
 			o.nelem--;
@@ -22973,10 +23030,16 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		nn := newlist();
 		for(i := 0; i < n; i++)
 			listpush(nn, argv[i]);
+		nn2 := newlist();
+		for(i = 0; i < n; i++){
+			if(arrprotoprop(recv, i, nn.elems[i]) == 0)
+				listpush(nn2, nn.elems[i]);
+		}
 		for(i = 0; i < o.nelem; i++)
-			listpush(nn, o.elems[i]);
-		o.elems = nn.elems;
-		o.nelem = nn.nelem;
+			listpush(nn2, o.elems[i]);
+		arrmutcheck(recv);
+		o.elems = nn2.elems;
+		o.nelem = nn2.nelem;
 		return mkint(o.nelem);
 	}
 	if(id >= N_DATE_SETYEAR && id <= N_DATE_SETMS){
@@ -25703,6 +25766,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 	if(id >= N_ARR_PUSH && id <= N_ARR_INCLUDES){
 		if(recv.tag == JsRead->VUNDEF || recv.tag == JsRead->VNULL)
 			typethrow("Array.prototype method called on null or undefined");
+		if((id == N_ARR_PUSH || id == N_ARR_POP ||
+		    id == N_ARR_SHIFT || id == N_ARR_UNSHIFT ||
+		    id == N_ARR_SPLICE) && recv.tag == JsRead->VSTR)
+			typethrow("cannot set property on a string");
 		tavalidate(recv);
 		if(id == N_ARR_SORT && argv != nil && len argv >= 1 &&
 		   argv[0].tag != JsRead->VUNDEF && !callable(argv[0]))
@@ -25862,6 +25929,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		i: int;
 		k: int;
 		n: int;
+		if((id == N_ARR_PUSH || id == N_ARR_POP ||
+		    id == N_ARR_SPLICE) &&
+		   recv.tag == JsRead->VOBJ && recv.o.nkind == OK_LIST)
+			arrmutcheck(recv);
 		case id {
 		N_ARR_PUSH =>
 			if(recv.tag != JsRead->VOBJ || recv.o.nkind != OK_LIST){
@@ -25872,9 +25943,12 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				return mkint(n + len argv);
 			}
 			for(k = 0; k < len argv; k++){
-				ensure_len(o, o.nelem + 1);
-				o.elems[o.nelem - 1] = argv[k];
+				if(arrprotoprop(recv, o.nelem, argv[k]) == 0){
+					ensure_len(o, o.nelem + 1);
+					o.elems[o.nelem - 1] = argv[k];
+				}
 			}
+			arrmutcheck(recv);
 			return mkint(o.nelem);
 		N_ARR_POP =>
 			if(recv.tag != JsRead->VOBJ || recv.o.nkind != OK_LIST){
@@ -25888,9 +25962,12 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				setprop(recv, "length", mkint(n - 1));
 				return pv;
 			}
-			if(o.nelem == 0)
+			if(o.nelem == 0){
+				arrmutcheck(recv);
 				return mkundef();
-			v := o.elems[o.nelem-1];
+			}
+			v := getindex(recv, mkint(o.nelem - 1));
+			arrmutcheck(recv);
 			ne := array[o.nelem - 1] of JsRead->V;
 			for(i = 0; i < o.nelem - 1; i++)
 				ne[i] = o.elems[i];
