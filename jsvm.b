@@ -3568,6 +3568,11 @@ getprop(v: JsRead->V, name: string): JsRead->V
 			}
 			return pv;
 		}
+		if(o.proto != nil && o.proto != regexproto){
+			pv9 := protochainget(o.proto, name, v);
+			if(pv9.tag != JsRead->VUNDEF)
+				return pv9;
+		}
 		if(name == "source")
 			return mkstr(o.boxed);
 		if(name == "flags")
@@ -14284,9 +14289,269 @@ rxsubst(rep: string, matched: string, pre: string, post: string): string
 	return out;
 }
 
-rxapply(repl: JsRead->V, matched: string, off: int): string
+protochainget(q0: ref JsRead->Obj, name: string, recv: JsRead->V): JsRead->V
 {
-	textcap = rxinput;
+	q := q0;
+	for(depth := 0; depth < 31 && q != nil; depth++){
+		if(q.nkind != OK_PLAIN){
+			pp2 := getprop(mkobj(q), name);
+			if(pp2.tag != JsRead->VUNDEF)
+				return pp2;
+			q = q.proto;
+			continue;
+		}
+		pp := getplain(q, name);
+		if(pp.tag == JsRead->VOBJ && pp.o.nkind == OK_ACCESSOR){
+			gv := pp.o.gfn;
+			if(gv.tag == JsRead->VFUNC || gv.tag == VNATIVE)
+				return callv(curg, currr, gv, recv, nil);
+			return mkundef();
+		}
+		if(pp.tag != JsRead->VUNDEF)
+			return pp;
+		q = q.proto;
+	}
+	return mkundef();
+}
+
+rxfastok(rx: JsRead->V): int
+{
+	if(rx.tag != JsRead->VOBJ || rx.o.nkind != OK_REGEX)
+		return 0;
+	if(rx.o.proto != regexproto)
+		return 0;
+	if(hasplain(rx.o, "exec"))
+		return 0;
+	return 1;
+}
+
+rxexec1(g: ref G, rr: ref JsRead->R, ex: JsRead->V, rx: JsRead->V,
+	s: string): JsRead->V
+{
+	one := array[1] of JsRead->V;
+	one[0] = mkstr(s);
+	if(ex.tag == JsRead->VFUNC || ex.tag == VNATIVE ||
+	   (ex.tag == JsRead->VOBJ &&
+	    (ex.o.nkind == OK_BOUND || ex.o.nkind == OK_PROXY)))
+		return callv(g, rr, ex, rx, one);
+	return native(N_REGEX_EXEC, g, rr, rx, one);
+}
+
+# GetSubstitution over an explicit capture list and groups object
+rxsubstv(rep: string, s: string, pos: int, matched: string,
+	caps: array of JsRead->V, named: JsRead->V): string
+{
+	out := "";
+	i := 0;
+	while(i < len rep){
+		c := rep[i];
+		if(c != '$' || i + 1 >= len rep){
+			out += rep[i:i+1];
+			i++;
+			continue;
+		}
+		d := rep[i+1];
+		if(d == '$'){
+			out += "$";
+			i += 2;
+			continue;
+		}
+		if(d == '&'){
+			out += matched;
+			i += 2;
+			continue;
+		}
+		if(d == '`'){
+			out += s[0:pos];
+			i += 2;
+			continue;
+		}
+		if(d == '\''){
+			out += s[pos+len matched:];
+			i += 2;
+			continue;
+		}
+		if(d >= '0' && d <= '9'){
+			dg := int d - '0';
+			j := i + 2;
+			if(j < len rep && rep[j] >= '0' && rep[j] <= '9'){
+				dg2 := dg * 10 + int rep[j] - '0';
+				if(dg2 >= 1 && dg2 <= len caps){
+					dg = dg2;
+					j++;
+				}
+			}
+			if(dg >= 1 && dg <= len caps){
+				cv5 := caps[dg-1];
+				if(cv5.tag != JsRead->VUNDEF)
+					out += strval(cv5);
+				i = j;
+				continue;
+			}
+			out += "$";
+			i++;
+			continue;
+		}
+		if(d == '<'){
+			if(named.tag == JsRead->VUNDEF){
+				out += "$<";
+				i += 2;
+				continue;
+			}
+			j := i + 2;
+			nm := "";
+			while(j < len rep && rep[j] != '>'){
+				nm += rep[j:j+1];
+				j++;
+			}
+			if(j < len rep){
+				cv6 := getprop(named, nm);
+				if(cv6.tag != JsRead->VUNDEF)
+					out += strval(toprim(curg, currr, cv6,
+						"string"));
+				i = j + 1;
+			}else{
+				out += "$<";
+				i += 2;
+			}
+			continue;
+		}
+		out += "$";
+		i++;
+	}
+	return out;
+}
+
+# RegExp.prototype[@@replace] over RegExpExec results
+rxreplaceg(g: ref G, rr: ref JsRead->R, rx: JsRead->V, sx: string,
+	repl: JsRead->V): string
+{
+	functional := 0;
+	if(repl.tag == JsRead->VFUNC || repl.tag == VNATIVE)
+		functional = 1;
+	if(repl.tag == JsRead->VOBJ &&
+	   (repl.o.nkind == OK_BOUND || repl.o.nkind == OK_PROXY))
+		functional = 1;
+	reps := "";
+	if(functional == 0)
+		reps = strval(toprim(g, rr, repl, "string"));
+	fl := strval(toprim(g, rr, getprop(rx, "flags"), "string"));
+	glob := 0;
+	funi := 0;
+	for(fi := 0; fi < len fl; fi++){
+		fc := int fl[fi];
+		if(fc == 'g')
+			glob = 1;
+		else if(fc == 'u' || fc == 'v')
+			funi = 1;
+	}
+	ex := getprop(rx, "exec");
+	results := newlist();
+	if(glob != 0)
+		setprop(rx, "lastIndex", mkint(0));
+	if(glob != 0){
+		for(;;){
+			res := rxexec1(g, rr, ex, rx, sx);
+			if(res.tag == JsRead->VNULL)
+				break;
+			if(res.tag != JsRead->VOBJ && res.tag != JsRead->VFUNC &&
+			   res.tag != VNATIVE)
+				typethrow("exec result is not an object");
+			listpush(results, res);
+			ms := strval(toprim(g, rr, getprop(res, "0"),
+				"string"));
+			if(ms == ""){
+				ipos := tointarg(getprop(res, "index"), 0);
+				if(ipos < 0)
+					ipos = 0;
+				npos := ipos + 1;
+				if(funi != 0 && ipos + 1 < len sx){
+					c0 := int sx[ipos];
+					if(c0 >= 55296 && c0 <= 56319)
+						npos = ipos + 2;
+				}
+				setprop(rx, "lastIndex", mkint(npos));
+			}
+		}
+	}else{
+		res1 := rxexec1(g, rr, ex, rx, sx);
+		if(res1.tag != JsRead->VNULL){
+			if(res1.tag != JsRead->VOBJ &&
+			   res1.tag != JsRead->VFUNC && res1.tag != VNATIVE)
+				typethrow("exec result is not an object");
+			listpush(results, res1);
+		}
+	}
+	out := "";
+	nextp := 0;
+	for(ri := 0; ri < results.nelem; ri++){
+		res := results.elems[ri];
+		rlen := tointarg(getprop(res, "length"), 0);
+		if(rlen == 0)
+			continue;
+		matched := strval(toprim(g, rr, getprop(res, "0"),
+			"string"));
+		pos := tointarg(getprop(res, "index"), 0);
+		if(pos < 0)
+			pos = 0;
+		if(pos > len sx)
+			pos = len sx;
+		if(matched == "" && pos >= nextp){
+			out += sx[nextp:pos];
+			nextp = pos;
+		}
+		named := getprop(res, "groups");
+		ncap := rlen - 1;
+		if(ncap < 0)
+			ncap = 0;
+		caps := array[ncap] of JsRead->V;
+		for(ni := 1; ni <= ncap; ni++){
+			cv := getprop(res, sys->sprint("%d", ni));
+			if(cv.tag == JsRead->VUNDEF)
+				caps[ni-1] = mkundef();
+			else
+				caps[ni-1] = mkstr(strval(toprim(g, rr,
+					cv, "string")));
+		}
+		replv := "";
+		if(functional != 0){
+			na := ncap + 3;
+			if(named.tag != JsRead->VUNDEF)
+				na++;
+			args := array[na] of JsRead->V;
+			k := 0;
+			args[k++] = mkstr(matched);
+			for(ni := 0; ni < ncap; ni++)
+				args[k++] = caps[ni];
+			args[k++] = mkint(pos);
+			args[k++] = mkstr(sx);
+			if(named.tag != JsRead->VUNDEF)
+				args[k++] = named;
+			replv = strval(toprim(g, rr,
+				callv(g, rr, repl, mkundef(), args), "string"));
+		}else
+			replv = rxsubstv(reps, sx, pos, matched, caps, named);
+		out += replv;
+		if(matched == ""){
+			if(pos + 1 > nextp)
+				nextp = pos + 1;
+		}else{
+			nx := pos + len matched;
+			if(nx > len sx)
+				nx = len sx;
+			nextp = nx;
+		}
+	}
+	if(nextp < 0)
+		nextp = 0;
+	if(nextp > len sx)
+		nextp = len sx;
+	out += sx[nextp:];
+	return out;
+}
+
+rxapply(repl: JsRead->V, matched: string, off: int): string
+{	textcap = rxinput;
 	if(repl.tag == JsRead->VFUNC || repl.tag == VNATIVE){
 		n := 3;
 		for(gn1 := 1; gn1 < rxng && gn1 < 64; gn1++)
@@ -22988,8 +23253,13 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		}
 		if(id == N_STR_REPLACEALL){
 			av := argat(argv, 0);
-			if(rxisrx(av))
-				return mkstr(rxreplace(sx, av, argat(argv, 1), 1));
+			if(rxisrx(av)){
+				if(rxfastok(av))
+					return mkstr(rxreplace(sx, av,
+						argat(argv, 1), 1));
+				return mkstr(rxreplaceg(g, rr, av, sx,
+					argat(argv, 1)));
+			}
 			a := strval(av);
 			b := strval(argat(argv, 1));
 			if(a == "")
@@ -24675,9 +24945,13 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return mknull();
 		return mkobj(out9);
 	}
-	if(id == N_REGEX_SYM_REPLACE)
-		return native(N_STR_REPLACE, g, rr, argat(argv, 0),
-			array[2] of {0 => recv, 1 => argat(argv, 1)});
+	if(id == N_REGEX_SYM_REPLACE){
+		sx5 := strval(toprim(g, rr, argat(argv, 0), "string"));
+		repl5 := argat(argv, 1);
+		if(rxfastok(recv))
+			return mkstr(rxreplace(sx5, recv, repl5, 0));
+		return mkstr(rxreplaceg(g, rr, recv, sx5, repl5));
+	}
 	if(id == N_REGEX_SYM_SEARCH){
 		if(recv.tag == JsRead->VUNDEF || recv.tag == JsRead->VNULL)
 			typethrow("not an object");
@@ -25674,8 +25948,13 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		N_STR_TOSTRING => return mkstr(s);
 		N_STR_REPLACE =>
 			av := argat(argv, 0);
-			if(rxisrx(av))
-				return mkstr(rxreplace(s, av, argat(argv, 1), 0));
+			if(rxisrx(av)){
+				if(rxfastok(av))
+					return mkstr(rxreplace(s, av,
+						argat(argv, 1), 0));
+				return mkstr(rxreplaceg(g, rr, av, s,
+					argat(argv, 1)));
+			}
 			a := strval(av);
 			b := symstr(argat(argv, 1));
 			at := indexof(s, a);
