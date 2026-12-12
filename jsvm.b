@@ -3576,7 +3576,7 @@ getprop(v: JsRead->V, name: string): JsRead->V
 		if(name == "source")
 			return mkstr(o.boxed);
 		if(name == "flags")
-			return mkstr(rxflagsstr(o.off));
+			return mkstr(regflagsstr(v));
 		if(name == "toString")
 			return nat(name, N_REGEX_TOSTRING);
 		if(name == "global")
@@ -12619,6 +12619,29 @@ rxlimit: int;
 rxn: int;
 rxflags: int;
 
+# get RegExp.prototype.flags by reading the individual flag properties
+regflagsstr(rv: JsRead->V): string
+{
+	out := "";
+	if(truthy(getprop(rv, "hasIndices")))
+		out += "d";
+	if(truthy(getprop(rv, "global")))
+		out += "g";
+	if(truthy(getprop(rv, "ignoreCase")))
+		out += "i";
+	if(truthy(getprop(rv, "multiline")))
+		out += "m";
+	if(truthy(getprop(rv, "dotAll")))
+		out += "s";
+	if(truthy(getprop(rv, "unicode")))
+		out += "u";
+	if(truthy(getprop(rv, "unicodeSets")))
+		out += "v";
+	if(truthy(getprop(rv, "sticky")))
+		out += "y";
+	return out;
+}
+
 rxflagsstr(bits: int): string
 {
 	out := "";
@@ -14427,6 +14450,8 @@ rxsubstv(rep: string, s: string, pos: int, matched: string,
 				j++;
 			}
 			if(j < len rep){
+				if(named.tag == JsRead->VNULL)
+					typethrow("Cannot convert null to object");
 				cv6 := getprop(named, nm);
 				if(cv6.tag != JsRead->VUNDEF)
 					out += strval(toprim(curg, currr, cv6,
@@ -14518,7 +14543,9 @@ rxreplaceg(g: ref G, rr: ref JsRead->R, rx: JsRead->V, sx: string,
 			pos = 0;
 		if(pos > len sx)
 			pos = len sx;
-		if(matched == "" && pos >= nextp){
+		if(pos < nextp)
+			continue;
+		if(pos > nextp){
 			out += sx[nextp:pos];
 			nextp = pos;
 		}
@@ -14554,14 +14581,12 @@ rxreplaceg(g: ref G, rr: ref JsRead->R, rx: JsRead->V, sx: string,
 		}else
 			replv = rxsubstv(reps, sx, pos, matched, caps, named);
 		out += replv;
-		if(matched == ""){
-			if(pos + 1 > nextp)
-				nextp = pos + 1;
-		}else{
+		if(matched != ""){
 			nx := pos + len matched;
 			if(nx > len sx)
 				nx = len sx;
-			nextp = nx;
+			if(nx > nextp)
+				nextp = nx;
 		}
 	}
 	if(nextp < 0)
@@ -16570,7 +16595,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					return mkstr("(?:)");
 				return mkstr(o.boxed);
 			N_REG_GETFLAGS =>
-				return mkstr(rxflagsstr(o.off));
+				return mkstr(regflagsstr(recv));
 			}
 		}
 		if(o == regexproto && id == N_REG_GETSOURCE)
@@ -23500,13 +23525,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		}
 		if(id == N_STR_REPLACEALL){
 			av := argat(argv, 0);
-			if(rxisrx(av)){
-				if(rxfastok(av))
-					return mkstr(rxreplace(sx, av,
-						argat(argv, 1), 1));
+			if(rxisrx(av))
 				return mkstr(rxreplaceg(g, rr, av, sx,
 					argat(argv, 1)));
-			}
 			a := strval(av);
 			b := strval(argat(argv, 1));
 			if(a == "")
@@ -25195,8 +25216,6 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 	if(id == N_REGEX_SYM_REPLACE){
 		sx5 := strval(toprim(g, rr, argat(argv, 0), "string"));
 		repl5 := argat(argv, 1);
-		if(rxfastok(recv))
-			return mkstr(rxreplace(sx5, recv, repl5, 0));
 		return mkstr(rxreplaceg(g, rr, recv, sx5, repl5));
 	}
 	if(id == N_REGEX_SYM_SEARCH){
@@ -26223,13 +26242,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		N_STR_TOSTRING => return mkstr(s);
 		N_STR_REPLACE =>
 			av := argat(argv, 0);
-			if(rxisrx(av)){
-				if(rxfastok(av))
-					return mkstr(rxreplace(s, av,
-						argat(argv, 1), 0));
+			if(rxisrx(av))
 				return mkstr(rxreplaceg(g, rr, av, s,
 					argat(argv, 1)));
-			}
 			a := strval(av);
 			b := symstr(argat(argv, 1));
 			at := indexof(s, a);
