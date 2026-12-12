@@ -14322,6 +14322,16 @@ rxfastok(rx: JsRead->V): int
 		return 0;
 	if(hasplain(rx.o, "exec"))
 		return 0;
+	cv := getprop(rx, "constructor");
+	if(cv.tag != JsRead->VUNDEF){
+		if(cv.tag != VNATIVE || cv.b != N_REGEX_CTOR)
+			return 0;
+		sp := getprop(cv, "@@species");
+		if(sp.tag != JsRead->VUNDEF && sp.tag != JsRead->VNULL){
+			if(sp.tag != VNATIVE || sp.b != N_REGEX_CTOR)
+				return 0;
+		}
+	}
 	return 1;
 }
 
@@ -14685,6 +14695,107 @@ rxsplit(text: string, rv: JsRead->V): ref JsRead->Obj
 		}
 	}
 	listpush(no, mkstr(text[cur:]));
+	return no;
+}
+
+# RegExp.prototype[@@split] over RegExpExec results
+rxsplitg(g: ref G, rr: ref JsRead->R, rx: JsRead->V, sx: string,
+	lim: int): ref JsRead->Obj
+{
+	no := newlist();
+	if(lim < 0)
+		lim = 2147483647;
+	if(lim == 0)
+		return no;
+	fl := "";
+	fv := getprop(rx, "flags");
+	if(fv.tag != JsRead->VUNDEF)
+		fl = strval(toprim(g, rr, fv, "string"));
+	uni := 0;
+	hasy := 0;
+	for(fi := 0; fi < len fl; fi++){
+		fc := int fl[fi];
+		if(fc == 'u' || fc == 'v')
+			uni = 1;
+		if(fc == 'y')
+			hasy = 1;
+	}
+	nfl := fl;
+	if(hasy == 0)
+		nfl = fl + "y";
+	ctor := getprop(rx, "constructor");
+	if(ctor.tag == JsRead->VUNDEF)
+		ctor = mknative(N_REGEX_CTOR);
+	else if(ctor.tag != JsRead->VOBJ && ctor.tag != JsRead->VFUNC &&
+	        ctor.tag != VNATIVE)
+		typethrow("constructor is not an object");
+	sp := getprop(ctor, "@@species");
+	if(sp.tag == JsRead->VUNDEF || sp.tag == JsRead->VNULL)
+		sp = mknative(N_REGEX_CTOR);
+	cargs := array[2] of JsRead->V;
+	cargs[0] = rx;
+	cargs[1] = mkstr(nfl);
+	splitter := constructv(g, rr, sp, mkundef(), cargs);
+	if(splitter.tag != JsRead->VOBJ && splitter.tag != JsRead->VFUNC &&
+	   splitter.tag != VNATIVE)
+		typethrow("splitter is not an object");
+	if(len sx == 0){
+		z0 := rxexec1(g, rr, getprop(splitter, "exec"), splitter,
+			sx);
+		if(z0.tag != JsRead->VNULL)
+			return no;
+		listpush(no, mkstr(""));
+		return no;
+	}
+	p := 0;
+	q := 0;
+	while(q < len sx){
+		setprop(splitter, "lastIndex", mkint(q));
+		ex := getprop(splitter, "exec");
+		z := rxexec1(g, rr, ex, splitter, sx);
+		if(z.tag == JsRead->VNULL){
+			if(uni != 0 && q + 1 < len sx){
+				c0 := int sx[q];
+				if(c0 >= 55296 && c0 <= 56319)
+					q += 2;
+				else
+					q++;
+			}else
+				q++;
+			continue;
+		}
+		if(z.tag != JsRead->VOBJ && z.tag != JsRead->VFUNC &&
+		   z.tag != VNATIVE)
+			typethrow("exec result is not an object");
+		e := tointarg(getprop(splitter, "lastIndex"), 0);
+		if(e > len sx)
+			e = len sx;
+		if(e == p){
+			if(uni != 0 && q + 1 < len sx){
+				c0 := int sx[q];
+				if(c0 >= 55296 && c0 <= 56319)
+					q += 2;
+				else
+					q++;
+			}else
+				q++;
+			continue;
+		}
+		listpush(no, mkstr(sx[p:q]));
+		if(no.nelem >= lim)
+			return no;
+		p = e;
+		ncap := tointarg(getprop(z, "length"), 0) - 1;
+		if(ncap < 0)
+			ncap = 0;
+		for(ci := 1; ci <= ncap; ci++){
+			listpush(no, getprop(z, sys->sprint("%d", ci)));
+			if(no.nelem >= lim)
+				return no;
+		}
+		q = p;
+	}
+	listpush(no, mkstr(sx[p:]));
 	return no;
 }
 
@@ -16381,10 +16492,25 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 	if(id == N_REGEX_CTOR){
 		src := "";
 		fl := "";
-		if(argv != nil && len argv >= 1 && argv[0].tag != JsRead->VUNDEF)
-			src = symstr(argv[0]);
-		if(argv != nil && len argv >= 2 && argv[1].tag != JsRead->VUNDEF)
-			fl = symstr(argv[1]);
+		if(argv != nil && len argv >= 1 &&
+		   argv[0].tag == JsRead->VOBJ &&
+		   argv[0].o.nkind == OK_REGEX){
+			# a RegExp pattern contributes its source; its flags
+			# only when no flags argument was given
+			src = argv[0].o.boxed;
+			if(argv != nil && len argv >= 2 &&
+			   argv[1].tag != JsRead->VUNDEF)
+				fl = symstr(argv[1]);
+			else
+				fl = rxflagsstr(argv[0].o.off);
+		}else{
+			if(argv != nil && len argv >= 1 &&
+			   argv[0].tag != JsRead->VUNDEF)
+				src = symstr(argv[0]);
+			if(argv != nil && len argv >= 2 &&
+			   argv[1].tag != JsRead->VUNDEF)
+				fl = symstr(argv[1]);
+		}
 		rv := mkregex(src, fl);
 		spr := subproto();
 		if(spr != nil && rv.tag == JsRead->VOBJ)
@@ -25012,9 +25138,23 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return mkint(-1);
 		return getprop(res, "index");
 	}
-	if(id == N_REGEX_SYM_SPLIT)
-		return native(N_STR_SPLIT, g, rr, argat(argv, 0),
-			array[2] of {0 => recv, 1 => argat(argv, 1)});
+	if(id == N_REGEX_SYM_SPLIT){
+		sx := strval(toprim(g, rr, argat(argv, 0), "string"));
+		lim := 2147483647;
+		lv := argat(argv, 1);
+		if(lv.tag != JsRead->VUNDEF){
+			lim = tointarg(lv, 2147483647);
+			if(lim < 0)
+				lim = 2147483647;
+		}
+		if(rxfastok(recv)){
+			res9 := rxsplit(sx, recv);
+			if(res9.nelem > lim)
+				res9.nelem = lim;
+			return mkobj(res9);
+		}
+		return mkobj(rxsplitg(g, rr, recv, sx, lim));
+	}
 	if(id == N_REGEX_SYM_MATCHALL)
 		return native(N_STR_MATCHALL, g, rr, argat(argv, 0),
 			array[1] of {* => recv});
@@ -25903,8 +26043,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			   argv[1].tag != JsRead->VUNDEF)
 				lim = tointarg(argv[1], 2147483647);
 			if(lim < 0)
-				lim = 0;
+				lim = 2147483647;
 			if(rxisrx(sepv)){
+				if(!rxfastok(sepv))
+					return mkobj(rxsplitg(g, rr, sepv, s, lim));
 				res9 := rxsplit(s, sepv);
 				if(res9.nelem > lim)
 					res9.nelem = lim;
