@@ -12582,6 +12582,7 @@ rxgstack: array of int;
 rxgsn: int;
 rxnogroup: int;
 rxgnames: array of string;
+rxraw: array of string;		# raw text of a \k<name> escape
 rxnnames: int;
 rxoff: array of int;		# range list offset per class node
 rxcnt: array of int;		# range count per class node
@@ -13090,6 +13091,7 @@ rxparse(pat: string, flags: int): int
 	for(gi0 := 0; gi0 < 64; gi0++){
 		rxsave[gi0] = -1;
 		rxend[gi0] = -1;
+		rxgnames[gi0] = "";
 	}
 	rxflags = flags;
 	rxnparts = 0;
@@ -13100,6 +13102,40 @@ rxparse(pat: string, flags: int): int
 		start := rxn;
 		rxparse_seq(vs[vi]);
 		rxaddpart(start, rxn);
+	}
+	# a decimal escape beyond the group count is a legacy octal escape
+	for(ai3a := 0; ai3a < rxn; ai3a++){
+		if(rxkind[ai3a] == 11 && rxoff[ai3a] > 0 &&
+		   rxoff[ai3a] >= rxng){
+			rxkind[ai3a] = 0;
+			rxch[ai3a] = rxoff[ai3a];
+			rxoff[ai3a] = 0;
+		}
+	}
+	nname3 := 0;
+	for(gg3a := 1; gg3a < rxng && gg3a < 64; gg3a++)
+		if(rxgnames[gg3a] != "")
+			nname3 = 1;
+	if(nname3 == 0){
+		for(ai3b := 0; ai3b < rxn; ai3b++)
+			if(rxkind[ai3b] == 11 && rxoff[ai3b] < 0){
+				rxkind[ai3b] = 15;
+				rxset[ai3b] = rxraw[ai3b];
+			}
+		return 1;
+	}
+	# named backreferences may only use names the pattern defines
+	for(ai3 := 0; ai3 < rxn; ai3++){
+		if(rxkind[ai3] != 11 || rxoff[ai3] >= 0)
+			continue;
+		nmm := rxset[ai3];
+		fnd := 0;
+		for(gg3 := 1; gg3 < rxng && gg3 < 64; gg3++)
+			if(rxgnames[gg3] == nmm)
+				fnd = 1;
+		if(fnd == 0)
+			errthrow(E_SYNTAX,
+				"invalid named capture reference");
 	}
 	return 1;
 }
@@ -13136,6 +13172,158 @@ rxgroup(pat: string, i: int): (string, int)
 		j++;
 	}
 	return (pat[i+1:len pat], len pat);
+}
+
+rxhexv(c: int): int
+{
+	if(c >= '0' && c <= '9')
+		return c - '0';
+	if(c >= 'a' && c <= 'f')
+		return c - 'a' + 10;
+	if(c >= 'A' && c <= 'F')
+		return c - 'A' + 10;
+	return -1;
+}
+
+rxutf8(cp: int): string
+{
+	return sys->sprint("%c", cp);
+}
+
+# decode \uXXXX and \u{...} escapes inside a group name
+rxnmdec(s: string): string
+{
+
+	out := "";
+	i := 0;
+	while(i < len s){
+		c := int s[i];
+		if(c != '\\' || i + 1 >= len s){
+			out += s[i:i+1];
+			i++;
+			continue;
+		}
+		if(int s[i+1] != 'u'){
+			out += s[i:i+1];
+			i++;
+			continue;
+		}
+		cp := -1;
+		j := i + 2;
+		if(j < len s && s[j] == '{'){
+			j++;
+			cp = 0;
+			while(j < len s && s[j] != '}'){
+				h := rxhexv(int s[j]);
+				if(h < 0){
+					cp = -1;
+					break;
+				}
+				cp = cp * 16 + h;
+				j++;
+			}
+			if(j < len s && s[j] == '}')
+				j++;
+			else
+				cp = -1;
+		}else if(j + 4 <= len s){
+			cp = 0;
+			for(k := 0; k < 4; k++){
+				h := rxhexv(int s[j+k]);
+				if(h < 0){
+					cp = -1;
+					break;
+				}
+				cp = cp * 16 + h;
+			}
+			j += 4;
+		}
+		if(cp >= 55296 && cp <= 56319 && j + 6 <= len s &&
+		   s[j] == '\\' && s[j+1] == 'u'){
+			lo := 0;
+			ok := 1;
+			for(k := 0; k < 4; k++){
+				h := rxhexv(int s[j+2+k]);
+				if(h < 0)
+					ok = 0;
+				else
+					lo = lo * 16 + h;
+			}
+			if(ok != 0 && lo >= 56320 && lo <= 57343){
+				cp = 65536 + ((cp - 55296) << 10) + (lo - 56320);
+				j += 6;
+			}
+		}
+		if(cp < 0 || cp > 1114111){
+			out += s[i:i+1];
+			i++;
+			continue;
+		}
+		out += rxutf8(cp);
+		i = j;
+	}
+	return out;
+}
+
+rxinbounds(off: int, cnt: int, cp: int): int
+{
+	lo := 0;
+	hi := cnt - 1;
+	while(lo <= hi){
+		mid := (lo + hi) / 2;
+		if(cp < rxbounds[off+mid*2])
+			hi = mid - 1;
+		else if(cp > rxbounds[off+mid*2+1])
+			lo = mid + 1;
+		else
+			return 1;
+	}
+	return 0;
+}
+
+# one element of a string is one code point in this VM
+rxunib(s: string, pos: int): (int, int)
+{
+	return (int s[pos], pos + 1);
+}
+
+# RegExpIdentifierName: ID_Start (or $ _) then ID_Continue / ZWNJ / ZWJ
+rxnmok(s: string): int
+{
+	if(len s == 0)
+		return 0;
+	save := rxbn;
+	(so, sn) := rxplookup("ID_Start");
+	(co, cn) := rxplookup("ID_Continue");
+	ok := 1;
+	if(sn == 0 || cn == 0)
+		ok = 1;
+	else{
+		i := 0;
+		first := 1;
+		while(i < len s){
+			(cp, nx) := rxunib(s, i);
+			if(cp < 0){
+				ok = 0;
+				break;
+			}
+			if(first != 0){
+				if(cp != '$' && cp != '_' &&
+				   rxinbounds(so, sn, cp) == 0){
+					ok = 0;
+					break;
+				}
+			}else if(cp != '$' && cp != '_' && cp != 8204 &&
+			         cp != 8205 && rxinbounds(co, cn, cp) == 0){
+				ok = 0;
+				break;
+			}
+			first = 0;
+			i = nx;
+		}
+	}
+	rxbn = save;
+	return ok;
 }
 
 rxcountgroups(body: string): int
@@ -13223,8 +13411,12 @@ rxprebody(body: string): int
 				}
 			}
 			if(isg != 0){
+				dm := rxnmdec(nm);
+				if(nm != "" && !rxnmok(dm))
+					errthrow(E_SYNTAX,
+						"invalid capture group name");
 				if(rxng < 64)
-					rxgnames[rxng] = nm;
+					rxgnames[rxng] = dm;
 				rxng++;
 			}
 			i++;
@@ -13253,8 +13445,9 @@ rxparse_seq(pat: string): int
 				if(kj < len pat){
 					# forward references are legal; names are validated
 					# after the whole pattern is parsed
-					rxadd(11, 0, 0, jnm, 1, 1);
+					rxadd(11, 0, 0, rxnmdec(jnm), 1, 1);
 					rxoff[rxn-1] = -1;
+					rxraw[rxn-1] = "k<" + jnm + ">";
 					i = kj + 1;
 					(mnk, mxk, nik, lzk) := rxquant2(pat, i);
 					i = nik;
@@ -13332,7 +13525,7 @@ rxparse_seq(pat: string): int
 				continue;
 			}
 			if(e == 'b' || e == 'B'){
-				rxadd(0, -1, 0, "", 1, 1);
+				rxadd(14, 0, (e == 'B'), "", 1, 1);
 				i++;
 				continue;
 			}
@@ -13393,8 +13586,26 @@ rxparse_seq(pat: string): int
 			if(pat[i+2] == '!')
 				kind = 6;
 			(inner, ni) := rxgroup(pat, i + 2);
+			bs5 := rxprebody(inner);
 			rxadd(kind, 0, 0, inner, 1, 1);
+			rxoff[rxn-1] = bs5;
 			i = ni;
+			continue;
+		}
+		if(c == '(' && i + 3 < len pat &&
+		   pat[i+1] == '?' && pat[i+2] == '<' &&
+		   (pat[i+3] == '=' || pat[i+3] == '!')){
+			kind := 12;
+			if(pat[i+3] == '!')
+				kind = 13;
+			(innerlr, nilr) := rxgroup(pat, i);
+			bodylr := "";
+			if(len innerlr >= 3)
+				bodylr = innerlr[3:];
+			bslr := rxprebody(bodylr);
+			rxadd(kind, 0, 0, bodylr, 1, 1);
+			rxoff[rxn-1] = bslr;
+			i = nilr;
 			continue;
 		}
 		if(c == '('){
@@ -13413,6 +13624,12 @@ rxparse_seq(pat: string): int
 				if(k2 < len body)
 					body = body[k2+1:];
 			}
+			named := 0;
+			if(len inner >= 3 && inner[0:2] == "?<" &&
+			   inner[2:3] != "=" && inner[2:3] != "!")
+				named = 1;
+			if(named != 0)
+				body = "(" + inner + ")";
 			if(q == '*' || q == '+' || q == '?' || q == '{'){
 				bs8 := rxprebody(body);
 				rxadd(8, 0, 0, body, 1, 1);
@@ -13425,6 +13642,34 @@ rxparse_seq(pat: string): int
 				continue;
 			}
 			if(rxhasalt(body)){
+				if(named != 0){
+					kna := 2;
+					nma := "";
+					while(kna < len inner && inner[kna] != '>'){
+						nma += inner[kna:kna+1];
+						kna++;
+					}
+					dma := rxnmdec(nma);
+					if(!rxnmok(dma))
+						errthrow(E_SYNTAX,
+							"invalid capture group name");
+					gida := rxng;
+					rxng++;
+					if(gida < 64)
+						rxgnames[gida] = dma;
+					alta := "";
+					if(kna < len inner)
+						alta = inner[kna+1:];
+					bsa := rxprebody(alta);
+					rxadd(9, 0, 0, "", 1, 1);
+					rxoff[rxn-1] = gida;
+					rxadd(8, 0, 0, alta, 1, 1);
+					rxoff[rxn-1] = bsa;
+					rxadd(10, 0, 0, "", 1, 1);
+					rxoff[rxn-1] = gida;
+					i = end;
+					continue;
+				}
 				bs8b := rxprebody(body);
 				rxadd(8, 0, 0, body, 1, 1);
 				rxoff[rxn-1] = bs8b;
@@ -13453,8 +13698,12 @@ rxparse_seq(pat: string): int
 				while(k3 < len inner && inner[k3] != '>')
 					k3++;
 				if(k3 < len inner){
+					dm9 := rxnmdec(inner[2:k3]);
+					if(!rxnmok(dm9))
+						errthrow(E_SYNTAX,
+							"invalid capture group name");
 					if(gid9 < 64)
-						rxgnames[gid9] = inner[2:k3];
+						rxgnames[gid9] = dm9;
 					i += 1 + k3 + 1;
 					continue;
 				}
@@ -13546,14 +13795,50 @@ rxquant2(pat: string, i: int): (int, int, int, int)
 	return (1, 1, i, 0);
 }
 
-rxatom(text: string, pos: int, ai: int): int
+rxwordc(c: int): int
 {
-	rxadv = 1;
+	if(c >= 'a' && c <= 'z')
+		return 1;
+	if(c >= 'A' && c <= 'Z')
+		return 1;
+	if(c >= '0' && c <= '9')
+		return 1;
+	if(c == '_')
+		return 1;
+	return 0;
+}
+
+rxatom(text: string, pos: int, ai: int): int
+{	rxadv = 1;
 	k := rxkind[ai];
 	if(k == 3)
 		return pos == 0 || ((rxflags & 4) != 0 && pos > 0 && text[pos-1] == '\n');
 	if(k == 4)
 		return pos == len text || ((rxflags & 4) != 0 && pos < len text && text[pos] == '\n');
+	if(k == 15){
+		raw15 := rxset[ai];
+		l15 := len raw15;
+		if(pos + l15 > len text)
+			return -1;
+		if(text[pos:pos+l15] != raw15)
+			return -1;
+		return rxmatchat(text, pos + l15, ai + 1);
+	}
+	if(k == 14){
+		rxadv = 0;
+		bw := 0;
+		aw := 0;
+		if(pos > 0 && rxwordc(int text[pos-1]))
+			bw = 1;
+		if(pos < len text && rxwordc(int text[pos]))
+			aw = 1;
+		hit := 0;
+		if(bw != aw)
+			hit = 1;
+		if(rxneg[ai] != 0)
+			hit = !hit;
+		return hit;
+	}
 	if(pos >= len text)
 		return 0;
 	c := int text[pos];
@@ -13649,14 +13934,71 @@ rxmatchat(text: string, pos: int, ai: int): int
 			return -1;
 		return rxmatchat(text, pos, ai + 1);
 	}
+	if(k == 12 || k == 13){
+		innerb := rxset[ai];
+		saveNb := rxn;
+		saveLb := rxlimit;
+		saveGb := rxnogroup;
+		saveGbng := rxng;
+		bbs := rxoff[ai];
+		if(bbs < 0)
+			bbs = 0;
+		okb := 0;
+		stb := 0;
+		enb := 0;
+		sb := array[64] of int;
+		eb := array[64] of int;
+		rxnogroup = 0;
+		rxng = bbs;
+		stb = rxn;
+		rxparse_seq(innerb);
+		rxng = saveGbng;
+		rxnogroup = saveGb;
+		enb = rxn;
+		rxlimit = enb;
+		subb := text[0:pos];
+		for(slb := 0; slb <= pos; slb++){
+			for(zb := 0; zb < 64; zb++){
+				sb[zb] = rxsave[zb];
+				eb[zb] = rxend[zb];
+			}
+			rbl := rxmatchat(subb, slb, stb);
+			if(rbl == pos){
+				okb = 1;
+				break;
+			}
+			for(zb = 0; zb < 64; zb++){
+				rxsave[zb] = sb[zb];
+				rxend[zb] = eb[zb];
+			}
+		}
+		if(okb == 0)
+			for(zb := 0; zb < 64; zb++){
+				rxsave[zb] = sb[zb];
+				rxend[zb] = eb[zb];
+			}
+		rxlimit = saveLb;
+		rxn = saveNb;
+		if(k == 13)
+			okb = !okb;
+		if(okb == 0)
+			return -1;
+		return rxmatchat(text, pos, ai + 1);
+	}
 	if(k == 5 || k == 6){
 		inner7 := rxset[ai];
 		saveN7 := rxn;
 		saveL7 := rxlimit;
 		saveG7 := rxnogroup;
-		rxnogroup = 1;
+		saveG7ng := rxng;
+		b7 := rxoff[ai];
+		if(b7 < 0)
+			b7 = 0;
+		rxnogroup = 0;
+		rxng = b7;
 		st7 := rxn;
 		rxparse_seq(inner7);
+		rxng = saveG7ng;
 		rxnogroup = saveG7;
 		en7 := rxn;
 		rxlimit = en7;
@@ -13806,6 +14148,8 @@ mkregex(src: string, flags: string): JsRead->V
 		else if(c == 'd') bits = bits | 64;
 		else if(c == 'v') bits = bits | 128;
 	}
+	# the constructor validates the pattern eagerly
+	rxparse(src, bits);
 	o := ref JsRead->Obj;
 	o.nkind = OK_REGEX;
 	o.boxed = src;
@@ -13903,32 +14247,35 @@ rxsubst(rep: string, matched: string, pre: string, post: string): string
 				out += textcap[rxsave[g]:rxend[g]];
 			i = j;
 		}else if(d == '<'){
-			j := i + 2;
-			nm := "";
-			while(j < len rep && rep[j] != '>'){
-				nm += rep[j:j+1];
-				j++;
-			}
-			if(j < len rep){
-				gb := rxnamepick(nm);
-				hasn2 := 0;
-				for(gg := 1; gg < rxng && gg < 64; gg++)
-					if(rxgnames[gg] != "")
-						hasn2 = 1;
-				if(gb >= 0 && rxsave[gb] >= 0 &&
-				   rxend[gb] >= rxsave[gb])
-					out += textcap[rxsave[gb]:rxend[gb]];
-				else if(hasn2 == 0){
-					out += "$<";
-					out += nm;
-					out += ">";
-				}
-				j++;
+			hasn2 := 0;
+			for(gg := 1; gg < rxng && gg < 64; gg++)
+				if(rxgnames[gg] != "")
+					hasn2 = 1;
+			if(hasn2 == 0){
+				# no groups object: "$<" is literal and scanning resumes
+				# at the character after '<'
+				out += "$<";
+				i += 2;
 			}else{
-				out += "$";
-				j = i + 1;
+				j := i + 2;
+				nm := "";
+				while(j < len rep && rep[j] != '>'){
+					nm += rep[j:j+1];
+					j++;
+				}
+				if(j < len rep){
+					gb := rxnamepick(nm);
+					if(gb < 0)
+						gb = rxnamepick(rxnmdec(nm));
+					if(gb >= 0 && rxsave[gb] >= 0 &&
+					   rxend[gb] >= rxsave[gb])
+						out += textcap[rxsave[gb]:rxend[gb]];
+					i = j + 1;
+				}else{
+					out += "$<";
+					i += 2;
+				}
 			}
-			i = j;
 		}else{
 			out += "$";
 			i++;
@@ -13964,9 +14311,11 @@ rxapply(repl: JsRead->V, matched: string, off: int): string
 		k++;
 		args[k] = mkstr(textcap);
 		k++;
+		gob := ref JsRead->Obj;
+		gob.nkind = OK_PLAIN;
+		gob.nullproto = 1;
 		if(hasn != 0){
-			gob := ref JsRead->Obj;
-			gob.nkind = OK_PLAIN;
+
 			for(gn4 := 1; gn4 < rxng && gn4 < 64; gn4++){
 				if(rxgnames[gn4] == "")
 					continue;
@@ -13988,14 +14337,46 @@ rxreplace(text: string, rv: JsRead->V, repl: JsRead->V, forceglobal: int): strin
 {
 	o := rv.o;
 	rxinput = text;
-	rxparse(o.boxed, o.off);
+	src := o.boxed;
+	fl := o.off;
+	rxparse(src, fl);
 	global := forceglobal != 0 || (o.off & 1) != 0;
-	out := "";
+	# collect every match before running the replacer: a replacer that
+	# recompiles this RegExp must not affect the matches already found
+	nst := array[len text + 2] of int;
+	nen := array[len text + 2] of int;
+	nm := 0;
 	cur := 0;
 	for(;;){
 		(st, en) := rxfind(text, cur);
 		if(st < 0)
 			break;
+		if(nm < len nst){
+			nst[nm] = st;
+			nen[nm] = en;
+			nm++;
+		}
+		if(en > st)
+			cur = en;
+		else{
+			if(st < len text)
+				cur = st + 1;
+			else
+				break;
+		}
+		if(!global)
+			break;
+		if(cur > len text)
+			break;
+	}
+	out := "";
+	cur = 0;
+	for(mi := 0; mi < nm; mi++){
+		st := nst[mi];
+		en := nen[mi];
+		rxinput = text;
+		rxparse(src, fl);
+		(cs, ce) := rxfind(text, st);
 		out += text[cur:st];
 		out += rxapply(repl, text[st:en], st);
 		if(en > st)
@@ -14005,10 +14386,6 @@ rxreplace(text: string, rv: JsRead->V, repl: JsRead->V, forceglobal: int): strin
 				out += text[st:st+1];
 			cur = st + 1;
 		}
-		if(!global)
-			break;
-		if(cur > len text)
-			break;
 	}
 	if(cur <= len text)
 		out += text[cur:];
@@ -15862,13 +16239,15 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		dd9.elems = no.elems;
 		dd9.nelem = no.nelem;
 		setplain(dd9, "index", mkint(st));
+		gob := ref JsRead->Obj;
+		gob.nkind = OK_PLAIN;
+		gob.nullproto = 1;
 		hasn := 0;
 		for(gg := 1; gg < rxng && gg < 64; gg++)
 			if(rxgnames[gg] != "")
 				hasn = 1;
 		if(hasn != 0){
-			gob := ref JsRead->Obj;
-			gob.nkind = OK_PLAIN;
+
 			for(gg = 1; gg < rxng && gg < 64; gg++){
 				nm9 := rxgnames[gg];
 				if(nm9 == "" || hasplain(gob, nm9))
@@ -15904,6 +16283,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(hasn != 0){
 				gio := ref JsRead->Obj;
 				gio.nkind = OK_PLAIN;
+				gio.nullproto = 1;
 				for(gg = 1; gg < rxng && gg < 64; gg++){
 					nm8 := rxgnames[gg];
 					if(nm8 == "" || hasplain(gio, nm8))
@@ -22468,6 +22848,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				if(hq != 0){
 					gbq := ref JsRead->Obj;
 					gbq.nkind = OK_PLAIN;
+					gbq.nullproto = 1;
 					for(gq = 1; gq < rxng && gq < 64; gq++){
 						nmq := rxgnames[gq];
 						if(nmq == "" || hasplain(gbq, nmq))
@@ -22503,6 +22884,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					if(hq != 0){
 						gi2 := ref JsRead->Obj;
 						gi2.nkind = OK_PLAIN;
+						gi2.nullproto = 1;
 						for(gq = 1; gq < rxng && gq < 64; gq++){
 							nmq2 := rxgnames[gq];
 							if(nmq2 == "" || hasplain(gi2, nmq2))
@@ -22559,13 +22941,15 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				}
 				setplain(m, "index", mkint(st));
 				setplain(m, "input", mkstr(sx));
+				gb2 := ref JsRead->Obj;
+				gb2.nkind = OK_PLAIN;
+				gb2.nullproto = 1;
 				hm := 0;
 				for(gm = 1; gm < rxng && gm < 64; gm++)
 					if(rxgnames[gm] != "")
 						hm = 1;
 				if(hm != 0){
-					gb2 := ref JsRead->Obj;
-					gb2.nkind = OK_PLAIN;
+
 					for(gm = 1; gm < rxng && gm < 64; gm++){
 						nm7 := rxgnames[gm];
 						if(nm7 == "" || hasplain(gb2, nm7))
@@ -31694,6 +32078,7 @@ init(nil: ref Draw->Context, argv: list of string)
 	rxend = array[64] of int;
 	rxgstack = array[64] of int;
 	rxgnames = array[64] of string;
+	rxraw = array[RX_MAX] of string;
 	rxmax = array[RX_MAX] of int;
 	natdel = array[4096] of int;
 	natname = array[4096] of string;
