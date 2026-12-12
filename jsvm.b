@@ -22363,8 +22363,36 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				m := ref JsRead->Obj;
 				m.nkind = OK_LIST;
 				listpush(m, mkstr(sx[st:en]));
+				for(gm := 1; gm < rxng && gm < 64; gm++){
+					if(rxsave[gm] >= 0 && rxend[gm] >= rxsave[gm])
+						listpush(m, mkstr(sx[rxsave[gm]:rxend[gm]]));
+					else
+						listpush(m, mkundef());
+				}
 				setplain(m, "index", mkint(st));
 				setplain(m, "input", mkstr(sx));
+				hm := 0;
+				for(gm = 1; gm < rxng && gm < 64; gm++)
+					if(rxgnames[gm] != "")
+						hm = 1;
+				if(hm != 0){
+					gb2 := ref JsRead->Obj;
+					gb2.nkind = OK_PLAIN;
+					for(gm = 1; gm < rxng && gm < 64; gm++){
+						nm7 := rxgnames[gm];
+						if(nm7 == "" || hasplain(gb2, nm7))
+							continue;
+						gp7 := rxnamepick(nm7);
+						if(gp7 >= 0 && rxsave[gp7] >= 0 &&
+						   rxend[gp7] >= rxsave[gp7])
+							setplain(gb2, nm7,
+							  mkstr(sx[rxsave[gp7]:rxend[gp7]]));
+						else
+							setplain(gb2, nm7, mkundef());
+					}
+					setplain(m, "groups", mkobj(gb2));
+				}else
+					setplain(m, "groups", mkundef());
 				listpush(tmp, mkobj(m));
 				rxinput = sx;
 				rxlast = sx[st:en];
