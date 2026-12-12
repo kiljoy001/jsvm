@@ -13656,7 +13656,10 @@ rxparse_seq(pat: string): int
 			if(len inner >= 3 && inner[0:2] == "?<" &&
 			   inner[2:3] != "=" && inner[2:3] != "!")
 				named = 1;
-			if(named != 0)
+			# an ordinary capturing group keeps its parentheses in the
+			# body so quantified/alternating bodies still take a slot
+			if(len inner == 0 || inner[0:1] != "?" ||
+			   named != 0)
 				body = "(" + inner + ")";
 			if(q == '*' || q == '+' || q == '?' || q == '{'){
 				bs8 := rxprebody(body);
@@ -13670,24 +13673,29 @@ rxparse_seq(pat: string): int
 				continue;
 			}
 			if(rxhasalt(body)){
-				if(named != 0){
+				if(named != 0 ||
+				   len inner == 0 || inner[0:1] != "?"){
 					kna := 2;
 					nma := "";
-					while(kna < len inner && inner[kna] != '>'){
-						nma += inner[kna:kna+1];
-						kna++;
+					alta := inner;
+					if(named != 0){
+						while(kna < len inner &&
+						      inner[kna] != '>'){
+							nma += inner[kna:kna+1];
+							kna++;
+						}
+						alta = "";
+						if(kna < len inner)
+							alta = inner[kna+1:];
 					}
 					dma := rxnmdec(nma);
-					if(!rxnmok(dma))
+					if(named != 0 && !rxnmok(dma))
 						errthrow(E_SYNTAX,
 							"invalid capture group name");
 					gida := rxng;
 					rxng++;
-					if(gida < 64)
+					if(gida < 64 && named != 0)
 						rxgnames[gida] = dma;
-					alta := "";
-					if(kna < len inner)
-						alta = inner[kna+1:];
 					bsa := rxprebody(alta);
 					rxadd(9, 0, 0, "", 1, 1);
 					rxoff[rxn-1] = gida;
@@ -14075,8 +14083,18 @@ rxmatchat(text: string, pos: int, ai: int): int
 		if(lim8 > cap8)
 			lim8 = cap8;
 		ps8 := array[cap8 + 2] of int;
+		ngs8 := saveN8g - bs8m;
+		if(ngs8 < 0)
+			ngs8 = 0;
+		if(ngs8 > 64)
+			ngs8 = 64;
+		snap8 := array[2 * (cap8 + 2) * (ngs8 + 1)] of int;
 		cnt8 := 0;
 		ps8[0] = pos;
+		for(sz := 0; sz < ngs8; sz++){
+			snap8[sz] = rxsave[bs8m+sz];
+			snap8[(cap8 + 2) * (ngs8 + 1) + sz] = rxend[bs8m+sz];
+		}
 		cur8 := pos;
 		while(cnt8 < lim8){
 			adv8 := 0;
@@ -14105,6 +14123,13 @@ rxmatchat(text: string, pos: int, ai: int): int
 				break;
 			cnt8++;
 			ps8[cnt8] = cur8;
+			for(sz = 0; sz < ngs8; sz++){
+				snap8[cnt8 * (ngs8 + 1) + sz] =
+					rxsave[bs8m+sz];
+				snap8[(cap8 + 2) * (ngs8 + 1) +
+				      cnt8 * (ngs8 + 1) + sz] =
+					rxend[bs8m+sz];
+			}
 			if(empty8 != 0){
 				while(cnt8 < mn){
 					cnt8++;
@@ -14117,6 +14142,13 @@ rxmatchat(text: string, pos: int, ai: int): int
 		rxn = saveN8;
 		if(rxlazy[ai] != 0){
 			for(k8 := mn; k8 <= cnt8; k8++){
+				for(sz := 0; sz < ngs8; sz++){
+					rxsave[bs8m+sz] =
+						snap8[k8 * (ngs8 + 1) + sz];
+					rxend[bs8m+sz] = snap8[
+						(cap8 + 2) * (ngs8 + 1) +
+						k8 * (ngs8 + 1) + sz];
+				}
 				r8 := rxmatchat(text, ps8[k8], ai + 1);
 				if(r8 >= 0)
 					return r8;
@@ -14125,6 +14157,13 @@ rxmatchat(text: string, pos: int, ai: int): int
 		}
 		r8 := -1;
 		for(k8 := cnt8; k8 >= mn; k8--){
+			for(sz := 0; sz < ngs8; sz++){
+				rxsave[bs8m+sz] =
+					snap8[k8 * (ngs8 + 1) + sz];
+				rxend[bs8m+sz] = snap8[
+					(cap8 + 2) * (ngs8 + 1) +
+					k8 * (ngs8 + 1) + sz];
+			}
 			r8 = rxmatchat(text, ps8[k8], ai + 1);
 			if(r8 >= 0)
 				break;
@@ -14450,8 +14489,10 @@ rxsubstv(rep: string, s: string, pos: int, matched: string,
 				j++;
 			}
 			if(j < len rep){
-				if(named.tag == JsRead->VNULL)
-					typethrow("Cannot convert null to object");
+				if(named.tag == JsRead->VNULL ||
+				   (named.tag == JsRead->VOBJ &&
+				    named.o.nkind == OK_SYMBOL))
+					typethrow("Cannot convert to object");
 				cv6 := getprop(named, nm);
 				if(cv6.tag != JsRead->VUNDEF)
 					out += strval(toprim(curg, currr, cv6,
@@ -14492,10 +14533,10 @@ rxreplaceg(g: ref G, rr: ref JsRead->R, rx: JsRead->V, sx: string,
 		else if(fc == 'u' || fc == 'v')
 			funi = 1;
 	}
-	ex := getprop(rx, "exec");
 	results := newlist();
 	if(glob != 0)
 		setprop(rx, "lastIndex", mkint(0));
+	ex := getprop(rx, "exec");
 	if(glob != 0){
 		for(;;){
 			res := rxexec1(g, rr, ex, rx, sx);
@@ -14508,9 +14549,11 @@ rxreplaceg(g: ref G, rr: ref JsRead->R, rx: JsRead->V, sx: string,
 			ms := strval(toprim(g, rr, getprop(res, "0"),
 				"string"));
 			if(ms == ""){
-				ipos := tointarg(getprop(res, "index"), 0);
+				ipos := tointarg(getprop(rx, "lastIndex"), 0);
 				if(ipos < 0)
 					ipos = 0;
+				if(ipos > len sx)
+					ipos = len sx;
 				npos := ipos + 1;
 				if(funi != 0 && ipos + 1 < len sx){
 					c0 := int sx[ipos];
@@ -14534,8 +14577,6 @@ rxreplaceg(g: ref G, rr: ref JsRead->R, rx: JsRead->V, sx: string,
 	for(ri := 0; ri < results.nelem; ri++){
 		res := results.elems[ri];
 		rlen := tointarg(getprop(res, "length"), 0);
-		if(rlen == 0)
-			continue;
 		matched := strval(toprim(g, rr, getprop(res, "0"),
 			"string"));
 		pos := tointarg(getprop(res, "index"), 0);
@@ -14549,7 +14590,6 @@ rxreplaceg(g: ref G, rr: ref JsRead->R, rx: JsRead->V, sx: string,
 			out += sx[nextp:pos];
 			nextp = pos;
 		}
-		named := getprop(res, "groups");
 		ncap := rlen - 1;
 		if(ncap < 0)
 			ncap = 0;
@@ -14562,6 +14602,7 @@ rxreplaceg(g: ref G, rr: ref JsRead->R, rx: JsRead->V, sx: string,
 				caps[ni-1] = mkstr(strval(toprim(g, rr,
 					cv, "string")));
 		}
+		named := getprop(res, "groups");
 		replv := "";
 		if(functional != 0){
 			na := ncap + 3;
@@ -16781,15 +16822,13 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			listpush(p0, mkint(en));
 			listpush(ia, mkobj(p0));
 			for(gi = 1; gi < rxng && gi < 64; gi++){
-				pi := newlist();
 				if(rxsave[gi] >= 0 && rxend[gi] >= rxsave[gi]){
+					pi := newlist();
 					listpush(pi, mkint(rxsave[gi]));
 					listpush(pi, mkint(rxend[gi]));
-				}else{
-					listpush(pi, mkundef());
-					listpush(pi, mkundef());
-				}
-				listpush(ia, mkobj(pi));
+					listpush(ia, mkobj(pi));
+				}else
+					listpush(ia, mkundef());
 			}
 			if(hasn != 0){
 				gio := ref JsRead->Obj;
@@ -16800,16 +16839,14 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					if(nm8 == "" || hasplain(gio, nm8))
 						continue;
 					gp8 := rxnamepick(nm8);
-					pi8 := newlist();
 					if(gp8 >= 0 && rxsave[gp8] >= 0 &&
 					   rxend[gp8] >= rxsave[gp8]){
+						pi8 := newlist();
 						listpush(pi8, mkint(rxsave[gp8]));
 						listpush(pi8, mkint(rxend[gp8]));
-					}else{
-						listpush(pi8, mkundef());
-						listpush(pi8, mkundef());
-					}
-					setplain(gio, nm8, mkobj(pi8));
+						setplain(gio, nm8, mkobj(pi8));
+					}else
+						setplain(gio, nm8, mkundef());
 				}
 				setplain(ia, "groups", mkobj(gio));
 			}
@@ -23382,15 +23419,16 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					listpush(p02, mkint(en));
 					listpush(ia2, mkobj(p02));
 					for(gq = 1; gq < rxng && gq < 64; gq++){
-						pi2 := newlist();
-						if(rxsave[gq] >= 0 && rxend[gq] >= rxsave[gq]){
-							listpush(pi2, mkint(rxsave[gq]));
-							listpush(pi2, mkint(rxend[gq]));
-						}else{
-							listpush(pi2, mkundef());
-							listpush(pi2, mkundef());
-						}
-						listpush(ia2, mkobj(pi2));
+						if(rxsave[gq] >= 0 &&
+						   rxend[gq] >= rxsave[gq]){
+							pi2 := newlist();
+							listpush(pi2,
+								mkint(rxsave[gq]));
+							listpush(pi2,
+								mkint(rxend[gq]));
+							listpush(ia2, mkobj(pi2));
+						}else
+							listpush(ia2, mkundef());
 					}
 					if(hq != 0){
 						gi2 := ref JsRead->Obj;
@@ -23401,16 +23439,20 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 							if(nmq2 == "" || hasplain(gi2, nmq2))
 								continue;
 							gpq2 := rxnamepick(nmq2);
-							pi3 := newlist();
-							if(gpq2 >= 0 && rxsave[gpq2] >= 0 &&
-							   rxend[gpq2] >= rxsave[gpq2]){
-								listpush(pi3, mkint(rxsave[gpq2]));
-								listpush(pi3, mkint(rxend[gpq2]));
-							}else{
-								listpush(pi3, mkundef());
-								listpush(pi3, mkundef());
-							}
-							setplain(gi2, nmq2, mkobj(pi3));
+							if(gpq2 >= 0 &&
+							   rxsave[gpq2] >= 0 &&
+							   rxend[gpq2] >=
+							   rxsave[gpq2]){
+								pi3 := newlist();
+								listpush(pi3,
+								 mkint(rxsave[gpq2]));
+								listpush(pi3,
+								 mkint(rxend[gpq2]));
+								setplain(gi2, nmq2,
+								 mkobj(pi3));
+							}else
+								setplain(gi2, nmq2,
+								 mkundef());
 						}
 						setplain(ia2, "groups", mkobj(gi2));
 					}
