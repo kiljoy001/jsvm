@@ -22358,6 +22358,25 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					setplain(d, "groups", mkobj(gbq));
 				}else
 					setplain(d, "groups", mkundef());
+				if((o.off & 64) != 0){
+					ia2 := newlist();
+					p02 := newlist();
+					listpush(p02, mkint(st));
+					listpush(p02, mkint(en));
+					listpush(ia2, mkobj(p02));
+					for(gq = 1; gq < rxng && gq < 64; gq++){
+						pi2 := newlist();
+						if(rxsave[gq] >= 0 && rxend[gq] >= rxsave[gq]){
+							listpush(pi2, mkint(rxsave[gq]));
+							listpush(pi2, mkint(rxend[gq]));
+						}else{
+							listpush(pi2, mkundef());
+							listpush(pi2, mkundef());
+						}
+						listpush(ia2, mkobj(pi2));
+					}
+					setplain(d, "indices", mkobj(ia2));
+				}
 				setplain(d, "input", mkstr(sx));
 				return mkobj(d);
 			}
