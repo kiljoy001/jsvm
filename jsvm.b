@@ -4153,8 +4153,22 @@ setprop(v: JsRead->V, name: string, val: JsRead->V)
 				errthrow(E_RANGE, "Invalid array length");
 			n := truncr(x);
 			if(n < o.nelem){
-				o.nelem = n;
-				drop_elemprops(o, n);
+				stop := n;
+				for(dj := n; dj < o.nelem; dj++){
+					ek9 := elemkey(dj);
+					if(hasplain(o, ek9) &&
+					   (pfget(o, ek9) & P_NONCONF) != 0)
+						stop = dj + 1;
+				}
+				if(stop < o.nelem){
+					o.nelem = stop;
+					drop_elemprops(o, stop);
+				}
+				if(stop > n && curstrict != 0){
+					setplain(o, "@@length",
+						mkint(o.nelem));
+					typethrow("cannot delete a non-configurable element");
+				}
 			}else{
 				for(j9b := o.nelem; j9b < n; j9b++)
 					setplain(o, holekey(j9b), mkbool(1));
@@ -26230,7 +26244,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				three[1] = mkint(i);
 				three[2] = orig;
 				if(truthy(callv(g, rr, argat(argv, 0), argat(argv, 1), three))){
-					cset(no, k, o.elems[i]);
+					cset(no, k, three[0]);
 					k++;
 				}
 			}
