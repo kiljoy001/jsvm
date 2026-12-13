@@ -25757,6 +25757,14 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			tavalidate_force(recv);
 			if(at < 0)
 				errthrow(E_RANGE, "invalid typed array offset");
+			# a typed-array source detached while converting the offset
+			# has no elements to copy
+			if(src.tag == JsRead->VOBJ &&
+			   src.o.nkind == OK_LIST && src.o.takind != 0 &&
+			   src.o.pval.tag == JsRead->VOBJ &&
+			   src.o.pval.o.nkind == OK_ABUF &&
+			   src.o.pval.o.tstr == "detached")
+				typethrow("ArrayBuffer is detached");
 			# targetLength is taken before the source length is read
 			tlen0 := o.nelem;
 			if(src.tag == JsRead->VOBJ &&
@@ -26690,8 +26698,15 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(recv.tag == JsRead->VUNDEF || recv.tag == JsRead->VNULL)
 			typethrow("Array.prototype method called on null or undefined");
 		if(id == N_ARR_TOREVERSED || id == N_ARR_TOSORTED ||
-		   id == N_ARR_TOSPLICED || id == N_ARR_WITH)
-			arrspeciescheck(recv);
+		   id == N_ARR_TOSPLICED || id == N_ARR_WITH){
+			# these methods create a plain Array and never consult
+			# the species constructor
+			lv0 := getprop(recv, "length");
+			if(lv0.tag == JsRead->VREAL &&
+			   !isnanx(lv0.r) && lv0.r > 4294967295.0)
+				errthrow(E_RANGE, "invalid array length");
+
+		}
 		if(!(recv.tag == JsRead->VOBJ && recv.o.nkind == OK_LIST)){
 			if(recv.tag == JsRead->VBOOL ||
 			   recv.tag == JsRead->VINT ||
@@ -29905,9 +29920,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return v;
 		N_ARR_JOIN =>
 			sep := ",";
-			if(argv != nil && len argv >= 1)
-				sep = strval(toprim(g, rr, argv[0],
-					"string"));
+			if(argv != nil && len argv >= 1 &&
+			   argv[0].tag != JsRead->VUNDEF)
+				sep = symstr(argv[0]);
 			return mkstr(joinarray(o, sep));
 		N_ARR_INDEXOF =>
 			target := argat(argv, 0);
@@ -34250,8 +34265,13 @@ joinarray(o: ref JsRead->Obj, sep: string): string
 		ev := o.elems[i];
 		if(o.takind != 0)
 			ev = taelem(o, i);
-		if(hasplain(o, holekey(i)) || ev.tag == JsRead->VUNDEF)
+		if(hasplain(o, holekey(i)) || ev.tag == JsRead->VUNDEF ||
+		   ev.tag == JsRead->VNULL)
 			continue;
+		if(ev.tag == JsRead->VOBJ && ev.o.nkind == OK_SYMBOL)
+			typethrow("cannot convert a Symbol to a string");
+		if(ev.tag == JsRead->VOBJ || ev.tag == JsRead->VFUNC)
+			ev = toprim(curg, currr, ev, "string");
 		out += strval(ev);
 	}
 	return out;
