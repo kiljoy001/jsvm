@@ -8801,7 +8801,6 @@ tdchkdur(r: ref Dur)
 		r.us % big 1000000 * big 1000 +
 		r.ns % big 1000000000;
 	secs += rem / big 1000000000;
-	rem = rem % big 1000000000;
 	if(secs >= big 9007199254740992 ||
 	   secs <= -big 9007199254740992)
 		errthrow(E_RANGE, "duration out of range");
@@ -8837,7 +8836,7 @@ tdintbig(v: JsRead->V): big
 	z := numval(toprim(curg, currr, v, "number"));
 	if(isnanx(z) || isinfx(z))
 		errthrow(E_RANGE, "invalid duration field");
-	if(z >= 9007199254740992.0 || z <= -9007199254740992.0)
+	if(z >= 9.0e18 || z <= -9.0e18)
 		errthrow(E_RANGE, "duration field out of range");
 	if(mt != nil && z != mt->floor(z) && z != mt->ceil(z))
 		errthrow(E_RANGE, "non-integer duration field");
