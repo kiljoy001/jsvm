@@ -17528,12 +17528,131 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(id == N_TD_PDT_WITH){
 			if(recv.tag != JsRead->VOBJ || recv.o.cls != TD_DATETIME)
 				typethrow("not a PlainDateTime");
-			tdsetoverflow(argat(argv, 1));
 			x := argat(argv, 0);
 			if(x.tag != JsRead->VOBJ || x.o.nkind == OK_SYMBOL)
 				typethrow("with requires an object");
 			o := recv.o;
 			calp := tdcalv(o);
+			if(x.o.cls >= TD_PDATE && x.o.cls <= TD_ZDT)
+				typethrow("temporal object is not a property bag");
+			cvf3 := getprop(x, "calendar");
+			if(cvf3.tag != JsRead->VUNDEF)
+				typethrow("calendar is not allowed in with");
+			tzf3 := getprop(x, "timeZone");
+			if(tzf3.tag != JsRead->VUNDEF)
+				typethrow("timeZone is not allowed in with");
+			if(calp == "iso8601"){
+				(dvy, hdy) := tdbagpi(x, "day");
+				(hrv, hhr) := tdbagpi(x, "hour");
+				(usv, hus2) := tdbagpi(x, "microsecond");
+				(msv, hms2) := tdbagpi(x, "millisecond");
+				(miv, hmi2) := tdbagpi(x, "minute");
+				(mov, hmo) := tdbagpi(x, "month");
+				(mcx, hmc, mlp) := tdbagmc(x);
+				(nsv, hns2) := tdbagpi(x, "nanosecond");
+				(secv, hsec2) := tdbagpi(x, "second");
+				(yv2, hy2) := tdbagpi(x, "year");
+				if(hdy == 0 && hhr == 0 && hus2 == 0 &&
+				   hms2 == 0 && hmi2 == 0 && hmo == 0 &&
+				   hmc == 0 && hns2 == 0 && hsec2 == 0 &&
+				   hy2 == 0)
+					typethrow("no fields provided");
+				if(hdy != 0 && dvy < 1)
+					errthrow(E_RANGE, "invalid day");
+				if(hmo != 0 && mov < 1)
+					errthrow(E_RANGE, "invalid month");
+				tdobjopts(argat(argv, 1));
+				ovf3 := tdoptstr(argat(argv, 1),
+					"overflow", "constrain");
+				tdreject = 0;
+				if(ovf3 == "reject")
+					tdreject = 1;
+				ty := o.ty; tmo := o.tm; tdd := o.td;
+				th := o.th; tmi := o.tmi; tse := o.ts;
+				tms := o.tms; tus := o.tus; tns := o.tns;
+				if(hy2 != 0)
+					ty = yv2;
+				if(hmo != 0)
+					tmo = mov;
+				if(hmc != 0){
+					if(hmo != 0 && mcx != mov)
+						errthrow(E_RANGE,
+						  "month and monthCode conflict");
+					if(mcx < 1 || mcx > 12 ||
+					   (mlp != 0 && mcx != 2))
+						errthrow(E_RANGE,
+						  "invalid monthCode");
+					tmo = mcx;
+				}
+				if(hdy != 0)
+					tdd = dvy;
+				if(hhr != 0)
+					th = hrv;
+				if(hmi2 != 0)
+					tmi = miv;
+				if(hsec2 != 0)
+					tse = secv;
+				if(hms2 != 0)
+					tms = msv;
+				if(hus2 != 0)
+					tus = usv;
+				if(hns2 != 0)
+					tns = nsv;
+				if(hmo != 0 && tmo < 1)
+					errthrow(E_RANGE, "invalid month");
+				if(tdd < 1)
+					errthrow(E_RANGE, "invalid day");
+				if(tse == 60){
+					if(tdreject != 0)
+						errthrow(E_RANGE,
+						  "invalid second");
+					tse = 59;
+				}
+				if(tdreject != 0 && (tmo > 12 ||
+				   th > 23 || th < 0 || tmi > 59 || tmi < 0 ||
+				   tse > 59 || tse < 0 || tms > 999 ||
+				   tms < 0 || tus > 999 || tus < 0 ||
+				   tns > 999 || tns < 0 ||
+				   !tdvalid(ty, tmo, tdd)))
+					errthrow(E_RANGE, "invalid datetime");
+				(cy3, cm3, cd3) := tdclampdate(ty, tmo, tdd);
+				if(th < 0) th = 0;
+				if(th > 24) th = 24;
+				if(tmi < 0) tmi = 0;
+				if(tmi > 59) tmi = 59;
+				if(tse < 0) tse = 0;
+				if(tse > 59) tse = 59;
+				if(tms < 0) tms = 0;
+				if(tms > 999) tms = 999;
+				if(tus < 0) tus = 0;
+				if(tus > 999) tus = 999;
+				if(tns < 0) tns = 0;
+				if(tns > 999) tns = 999;
+				dinc2 := 0;
+				if(th == 24){
+					if(tmi != 0 || tse != 0 || tms != 0 ||
+					   tus != 0 || tns != 0)
+						errthrow(E_RANGE,
+						  "invalid time");
+					th = 0;
+					dinc2 = 1;
+				}
+				if(dinc2 != 0){
+					zq := daysfrom(cy3, cm3, cd3) + 1;
+					(zyq, zmq, zdq) := civilfrom(zq);
+					cy3 = zyq; cm3 = zmq; cd3 = zdq;
+				}
+				if(!tdvalidpdt(cy3, cm3, cd3, th, tmi,
+				   tse, tms, tus, tns))
+					errthrow(E_RANGE,
+					 "datetime is outside the representable range");
+				rr3 := tdnew(TD_DATETIME);
+				rr3.ty = cy3; rr3.tm = cm3; rr3.td = cd3;
+				rr3.th = th; rr3.tmi = tmi; rr3.ts = tse;
+				rr3.tms = tms; rr3.tus = tus; rr3.tns = tns;
+				return mkobj(rr3);
+			}
+			tdsetoverflow(argat(argv, 1));
 			y := o.ty; mo := o.tm; d := o.td;
 			if(tdcalreal(calp) == 1)
 				(y, mo, d) = tdi2c(calp, y, mo, d);
@@ -19287,12 +19406,70 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(id == N_TD_PDATE_WITH){
 			if(recv.tag != JsRead->VOBJ || recv.o.cls != TD_PDATE)
 				typethrow("not a PlainDate");
-			tdsetoverflow(argat(argv, 1));
 			x := argat(argv, 0);
 			if(x.tag != JsRead->VOBJ || x.o.nkind == OK_SYMBOL)
 				typethrow("with requires an object");
 			o := recv.o;
 			calw := tdcalv(o);
+			if(x.o.cls >= TD_PDATE && x.o.cls <= TD_ZDT)
+				typethrow("temporal object is not a property bag");
+			cvf := getprop(x, "calendar");
+			if(cvf.tag != JsRead->VUNDEF)
+				typethrow("calendar is not allowed in with");
+			tzf := getprop(x, "timeZone");
+			if(tzf.tag != JsRead->VUNDEF)
+				typethrow("timeZone is not allowed in with");
+			if(calw == "iso8601"){
+				(dvy, hdy) := tdbagpi(x, "day");
+				(mov, hmo) := tdbagpi(x, "month");
+				(mcx, hmc, mlp) := tdbagmc(x);
+				(yv2, hy2) := tdbagpi(x, "year");
+				if(hdy == 0 && hmo == 0 && hmc == 0 && hy2 == 0)
+					typethrow("no fields provided");
+				if(hdy != 0 && dvy < 1)
+					errthrow(E_RANGE, "invalid day");
+				if(hmo != 0 && mov < 1)
+					errthrow(E_RANGE, "invalid month");
+				tdobjopts(argat(argv, 1));
+				ovf2 := tdoptstr(argat(argv, 1),
+					"overflow", "constrain");
+				tdreject = 0;
+				if(ovf2 == "reject")
+					tdreject = 1;
+				fy := o.ty; fmo := o.tm; fd := o.td;
+				if(hy2 != 0)
+					fy = yv2;
+				if(hmo != 0)
+					fmo = mov;
+				if(hmc != 0){
+					if(hmo != 0 && mcx != mov)
+						errthrow(E_RANGE,
+						  "month and monthCode conflict");
+					if(mcx < 1 || mcx > 12 ||
+					   (mlp != 0 && mcx != 2))
+						errthrow(E_RANGE,
+						  "invalid monthCode");
+					fmo = mcx;
+				}
+				if(hdy != 0)
+					fd = dvy;
+				if(hmo != 0 && fmo < 1)
+					errthrow(E_RANGE, "invalid month");
+				if(fd < 1)
+					errthrow(E_RANGE, "invalid day");
+				if(tdreject != 0 && (fmo > 12 ||
+				   !tdvalid(fy, fmo, fd)))
+					errthrow(E_RANGE, "invalid date");
+				(cy2, cm2, cd2) := tdclampdate(fy, fmo, fd);
+				if(!tdvalidpdt(cy2, cm2, cd2, 1, 0, 0,
+				   0, 0, 0))
+					errthrow(E_RANGE,
+					 "date is outside the representable range");
+				rr := tdnew(TD_PDATE);
+				rr.ty = cy2; rr.tm = cm2; rr.td = cd2;
+				return mkobj(rr);
+			}
+			tdsetoverflow(argat(argv, 1));
 			y := o.ty; mo := o.tm; d := o.td;
 			if(tdcalreal(calw) == 1)
 				(y, mo, d) = tdi2c(calw, y, mo, d);
