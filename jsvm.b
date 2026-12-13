@@ -14118,18 +14118,30 @@ rxqlen(pat: string, i: int): int
 		return 0;
 	j := i + 1;
 	nd := 0;
+	minv := big 0;
 	while(j < len pat && pat[j] >= '0' && pat[j] <= '9'){
+		minv = minv * big 10 + big int (pat[j] - '0');
 		j++;
 		nd++;
 	}
 	if(nd == 0)
 		return 0;
-	if(j < len pat && pat[j] == ',')
+	hasmax := 0;
+	maxv: big = big 0;
+	if(j < len pat && pat[j] == ','){
 		j++;
-	while(j < len pat && pat[j] >= '0' && pat[j] <= '9')
-		j++;
-	if(j < len pat && pat[j] == '}')
+		while(j < len pat && pat[j] >= '0' && pat[j] <= '9'){
+			maxv = maxv * big 10 + big int (pat[j] - '0');
+			j++;
+			hasmax = 1;
+		}
+	}
+	if(j < len pat && pat[j] == '}'){
+		if(hasmax != 0 && maxv < minv)
+			errthrow(E_SYNTAX,
+				"numbers out of order in {} quantifier");
 		return j + 1 - i;
+	}
 	return 0;
 }
 
@@ -14144,6 +14156,19 @@ rxchecksyntax(pat: string, flags: int)
 		if(c == '\\'){
 			if(i + 1 >= len pat)
 				errthrow(E_SYNTAX, "trailing backslash");
+			e := int pat[i+1];
+			if((e == 'p' || e == 'P' || e == 'u' ||
+			    e == 'q') &&
+			   i + 2 < len pat && pat[i+2] == '{'){
+				j := i + 3;
+				while(j < len pat && pat[j] != '}')
+					j++;
+				if(j < len pat)
+					j++;
+				i = j;
+				prev = 1;
+				continue;
+			}
 			i += 2;
 			prev = 1;
 			continue;
@@ -14161,16 +14186,43 @@ rxchecksyntax(pat: string, flags: int)
 				continue;
 			}
 			closed := 0;
+			prevch := -1;
+			cdepth := 0;
 			while(j < len pat){
 				if(pat[j] == '\\'){
+					prevch = -1;
 					j += 2;
 					continue;
 				}
+				if(pat[j] == '[' && (flags & 128) != 0){
+					cdepth++;
+					prevch = -1;
+					j++;
+					continue;
+				}
 				if(pat[j] == ']'){
+					if(cdepth > 0){
+						cdepth--;
+						prevch = -1;
+						j++;
+						continue;
+					}
 					closed = 1;
 					j++;
 					break;
 				}
+				if(pat[j] == '-' && prevch >= 0 &&
+				   (flags & 128) == 0 &&
+				   j + 1 < len pat && pat[j+1] != ']' &&
+				   pat[j+1] != '\\'){
+					if(int pat[j+1] < prevch)
+						errthrow(E_SYNTAX,
+						  "range out of order in character class");
+					prevch = -1;
+					j += 2;
+					continue;
+				}
+				prevch = int pat[j];
 				j++;
 			}
 			if(closed == 0)
@@ -14234,12 +14286,18 @@ rxchecksyntax(pat: string, flags: int)
 		if(c == '{'){
 			q := rxqlen(pat, i);
 			if(q == 0){
+				if((flags & (16 | 128)) != 0)
+					errthrow(E_SYNTAX,
+					  "incomplete quantifier");
 				i++;
 				prev = 1;
 				continue;
 			}
 			if(prev == 0){
 				# a leading {...} is a literal in non-unicode mode
+				if((flags & (16 | 128)) != 0)
+					errthrow(E_SYNTAX,
+					  "incomplete quantifier");
 				i++;
 				prev = 1;
 				continue;
@@ -15355,17 +15413,29 @@ rxmatchat(text: string, pos: int, ai: int): int
 mkregex(src: string, flags: string): JsRead->V
 {
 	bits := 0;
+	seen := 0;
 	for(i := 0; i < len flags; i++){
 		c := flags[i];
-		if(c == 'g') bits = bits | 1;
-		else if(c == 'i') bits = bits | 2;
-		else if(c == 'm') bits = bits | 4;
-		else if(c == 's') bits = bits | 8;
-		else if(c == 'u') bits = bits | 16;
-		else if(c == 'y') bits = bits | 32;
-		else if(c == 'd') bits = bits | 64;
-		else if(c == 'v') bits = bits | 128;
+		bit := 0;
+		if(c == 'g') bit = 1;
+		else if(c == 'i') bit = 2;
+		else if(c == 'm') bit = 4;
+		else if(c == 's') bit = 8;
+		else if(c == 'u') bit = 16;
+		else if(c == 'y') bit = 32;
+		else if(c == 'd') bit = 64;
+		else if(c == 'v') bit = 128;
+		else
+			errthrow(E_SYNTAX, "invalid regular expression flags");
+		if((seen & bit) != 0)
+			errthrow(E_SYNTAX,
+				"duplicate regular expression flag");
+		seen = seen | bit;
+		bits = bits | bit;
 	}
+	if((bits & 16) != 0 && (bits & 128) != 0)
+		errthrow(E_SYNTAX,
+			"cannot use unicode and unicodeSets flags together");
 	# the constructor validates the pattern eagerly
 	rxparse(src, bits);
 	o := ref JsRead->Obj;
@@ -17771,33 +17841,47 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		}
 		return mkstr("[object " + tag + "]");
 	}
-	if(id >= N_REG_GETG && id <= N_REG_GETFLAGS){
+	if(id == N_REG_GETFLAGS){
+		# RegExp.prototype.flags is generic: it reads the individual
+		# flag properties of any object
 		if(recv.tag == JsRead->VUNDEF || recv.tag == JsRead->VNULL)
 			typethrow("cannot convert to object");
-		if(recv.tag != JsRead->VOBJ)
-			return mkundef();
-		o := recv.o;
-		if(o.nkind == OK_REGEX){
-			case id {
-			N_REG_GETG => return mkbool((o.off & 1) != 0);
-			N_REG_GETI => return mkbool((o.off & 2) != 0);
-			N_REG_GETM => return mkbool((o.off & 4) != 0);
-			N_REG_GETS => return mkbool((o.off & 8) != 0);
-			N_REG_GETU => return mkbool((o.off & 16) != 0);
-			N_REG_GETV => return mkbool((o.off & 128) != 0);
-			N_REG_GETY => return mkbool((o.off & 32) != 0);
-			N_REG_GETD => return mkbool((o.off & 64) != 0);
-			N_REG_GETSOURCE =>
-				if(o.boxed == "")
+		if(recv.tag != JsRead->VOBJ && recv.tag != JsRead->VFUNC &&
+		   recv.tag != VNATIVE)
+			typethrow("not an object");
+		return mkstr(regflagsstr(recv));
+	}
+	if(id >= N_REG_GETG && id < N_REG_GETFLAGS){
+		if(recv.tag == JsRead->VUNDEF || recv.tag == JsRead->VNULL)
+			typethrow("cannot convert to object");
+		if(recv.tag != JsRead->VOBJ && recv.tag != JsRead->VFUNC &&
+		   recv.tag != VNATIVE)
+			typethrow("not an object");
+		if(recv.tag == JsRead->VOBJ){
+			o := recv.o;
+			if(o.nkind == OK_REGEX){
+				case id {
+				N_REG_GETG => return mkbool((o.off & 1) != 0);
+				N_REG_GETI => return mkbool((o.off & 2) != 0);
+				N_REG_GETM => return mkbool((o.off & 4) != 0);
+				N_REG_GETS => return mkbool((o.off & 8) != 0);
+				N_REG_GETU => return mkbool((o.off & 16) != 0);
+				N_REG_GETV => return mkbool((o.off & 128) != 0);
+				N_REG_GETY => return mkbool((o.off & 32) != 0);
+				N_REG_GETD => return mkbool((o.off & 64) != 0);
+				N_REG_GETSOURCE =>
+					if(o.boxed == "")
+						return mkstr("(?:)");
+					return mkstr(o.boxed);
+				}
+			}
+			if(o == regexproto){
+				if(id == N_REG_GETSOURCE)
 					return mkstr("(?:)");
-				return mkstr(o.boxed);
-			N_REG_GETFLAGS =>
-				return mkstr(regflagsstr(recv));
+				return mkundef();
 			}
 		}
-		if(o == regexproto && id == N_REG_GETSOURCE)
-			return mkstr("(?:)");
-		return mkundef();
+		typethrow("RegExp getter called on incompatible receiver");
 	}
 	if(id == N_REGEX_CTOR){
 		src := "";
@@ -32694,10 +32778,18 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 		K_REGEXP =>
 			fl := popv(fr);
 			pt := popv(fr);
-			bits := 0;
+			rawl := 0;
 			if(fl.tag == JsRead->VSTR && len fl.s >= 2)
-				bits = (int fl.s[0]) | ((int fl.s[1]) << 8);
-			bits = bits & 16rFF;
+				rawl = (int fl.s[0]) | ((int fl.s[1]) << 8);
+			bits := 0;
+			if((rawl & 1) != 0) bits = bits | 1;
+			if((rawl & 2) != 0) bits = bits | 2;
+			if((rawl & 4) != 0) bits = bits | 4;
+			if((rawl & 8) != 0) bits = bits | 8;
+			if((rawl & 16) != 0) bits = bits | 16;
+			if((rawl & 32) != 0) bits = bits | 32;
+			if((rawl & 64) != 0) bits = bits | 64;
+			if((rawl & 256) != 0) bits = bits | 128;
 			o := ref JsRead->Obj;
 			o.nkind = OK_REGEX;
 			o.boxed = strval(pt);
