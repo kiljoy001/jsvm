@@ -3565,6 +3565,12 @@ getprop(v: JsRead->V, name: string): JsRead->V
 			return nat(name, N_DV_SETBU64);
 	OK_BOUND =>
 		ob := getplain(o, name);
+		if(ob.tag == JsRead->VOBJ && ob.o.nkind == OK_ACCESSOR){
+			gvb := ob.o.gfn;
+			if(gvb.tag == JsRead->VFUNC || gvb.tag == VNATIVE)
+				return callv(curg, currr, gvb, v, nil);
+			return mkundef();
+		}
 		if(ob.tag != JsRead->VUNDEF)
 			return ob;
 		if((name == "name" || name == "length") &&
@@ -21523,7 +21529,20 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					nm := nativeName(ntv.b);
 					if((len nm) > 0 && nm[0] >= 'A' && nm[0] <= 'Z')
 						okc = 1;
-				}
+				}else if(ntv.tag == JsRead->VOBJ &&
+				         ntv.o.nkind == OK_BOUND &&
+				         ntv.o.tstr == ""){
+					tgb0 := ntv.o.pval;
+					if(tgb0.tag == JsRead->VFUNC ||
+					   (tgb0.tag == VNATIVE &&
+					    isnatctor(tgb0.b)) ||
+					   (tgb0.tag == JsRead->VOBJ &&
+					    tgb0.o.nkind == OK_BOUND))
+						okc = 1;
+				}else if(ntv.tag == JsRead->VOBJ &&
+				         ntv.o.nkind == OK_PROXY &&
+				         ntv.o.tstr != "revoke")
+					okc = 1;
 				if(okc == 0)
 					typethrow("not a constructor");
 			}
@@ -22261,6 +22280,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		return mkobj(o);
 	}
 	if(id >= N_TA_INT8 && id <= N_TA_BIGUINT64){
+		if(newtargetv.tag == JsRead->VUNDEF)
+			typethrow("constructor invoked without new");
 		k := TA_INT8 + (id - N_TA_INT8);
 		x := argat(argv, 0);
 		n := 0;
@@ -22268,23 +22289,46 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		buf = mkundef();
 		if(x.tag == JsRead->VOBJ && x.o.nkind == OK_ABUF){
 			boff := 0;
-			blen := -1;
-			if(argv != nil && len argv >= 2)
+			blen := 0;
+			haslen := 0;
+			if(argv != nil && len argv >= 2 &&
+			   argv[1].tag != JsRead->VUNDEF)
 				boff = tointarg(argv[1], 0);
 			if(argv != nil && len argv >= 3 &&
-			   argv[2].tag != JsRead->VUNDEF)
+			   argv[2].tag != JsRead->VUNDEF){
 				blen = tointarg(argv[2], 0);
+				haslen = 1;
+			}
+			if(x.o.tstr == "detached")
+				typethrow("buffer is detached");
+			nb0 := tabytes(k);
 			if(boff < 0)
-				boff = 0;
-			if(blen < 0)
-				n = (x.o.off - boff) / tabytes(k);
-			else
+				errthrow(E_RANGE, "invalid byteOffset");
+			if(boff % nb0 != 0)
+				errthrow(E_RANGE,
+					"byteOffset is not a multiple of the element size");
+			if(haslen == 0){
+				if(boff > x.o.off)
+					errthrow(E_RANGE,
+						"byteOffset is out of range");
+				if(x.o.refkind == 0 &&
+				   (x.o.off - boff) % nb0 != 0)
+					errthrow(E_RANGE,
+						"buffer length is not a multiple of the element size");
+				n = (x.o.off - boff) / nb0;
+			}else{
+				if(blen < 0 || boff + blen * nb0 > x.o.off)
+					errthrow(E_RANGE,
+						"invalid typed array length");
 				n = blen;
+			}
 			buf = x;
 		}else if(x.tag == JsRead->VOBJ && x.o.nkind == OK_LIST){
 			n = x.o.nelem;
 			buf = mkundef();
 		}else if(x.tag == JsRead->VOBJ){
+			if(x.o.nkind == OK_SYMBOL)
+				typethrow("Cannot convert a Symbol to a number");
 			iv := getprop(x, "@@iterator");
 			if(iv.tag == JsRead->VFUNC || iv.tag == VNATIVE){
 				tmp := newlist();
@@ -22323,7 +22367,21 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				errthrow(E_RANGE, "invalid typed array length");
 			n = truncr(xr);
 		}else if(x.tag != JsRead->VUNDEF){
-			n = 0;
+			if(x.tag == JsRead->VOBJ &&
+			   x.o.nkind == OK_SYMBOL)
+				typethrow("Cannot convert a Symbol to a number");
+			if(x.tag == JsRead->VBIG)
+				typethrow("Cannot convert a BigInt to a number");
+			if(x.tag == JsRead->VSTR){
+				xr := numval(toprim(g, rr, x, "number"));
+				if(isnanx(xr) || xr < 0.0)
+					errthrow(E_RANGE,
+						"invalid typed array length");
+				n = truncr(xr);
+			}else if(x.tag == JsRead->VBOOL)
+				n = x.b;
+			else
+				n = 0;
 		}
 		if(n > 16777216)
 			errthrow(E_RANGE, "invalid typed array length");
@@ -30509,6 +30567,23 @@ constructv(g: ref G, rr: ref JsRead->R, fv: JsRead->V, recv: JsRead->V,
 	if(fv.tag == JsRead->VOBJ && fv.o.nkind == OK_BOUND &&
 	   fv.o.tstr == "revoke")
 		typethrow("not a constructor");
+	if(fv.tag == JsRead->VOBJ && fv.o.nkind == OK_BOUND){
+		tgb := fv.o.pval;
+		if(tgb.tag != JsRead->VFUNC && tgb.tag != VNATIVE &&
+		   !(tgb.tag == JsRead->VOBJ &&
+		     (tgb.o.nkind == OK_BOUND ||
+		      tgb.o.nkind == OK_PROXY)))
+			typethrow("not a constructor");
+		bnb := fv.o.nelem;
+		bargs := array[bnb + len argv] of JsRead->V;
+		for(i := 0; i < bnb; i++)
+			bargs[i] = fv.o.elems[i];
+		for(i = 0; i < len argv; i++)
+			bargs[bnb + i] = argv[i];
+		if(newtargetv.tag == JsRead->VUNDEF)
+			newtargetv = fv;
+		return constructv(g, rr, tgb, mkundef(), bargs);
+	}
 	oldnt := newtargetv;
 	if(fv.tag == JsRead->VOBJ && fv.o.nkind == OK_PROXY){
 		tg := fv.o.pval;
@@ -30571,8 +30646,9 @@ constructv(g: ref G, rr: ref JsRead->R, fv: JsRead->V, recv: JsRead->V,
 	nt0 := newtargetv;
 	if(nt0.tag == JsRead->VUNDEF)
 		nt0 = fv;
-	if(nt0.tag == JsRead->VFUNC ||
-	   nt0.tag == VNATIVE || nt0.tag == JsRead->VOBJ){
+	if(fv.tag == JsRead->VFUNC &&
+	   (nt0.tag == JsRead->VFUNC || nt0.tag == VNATIVE ||
+	    nt0.tag == JsRead->VOBJ)){
 		pv := getprop(nt0, "prototype");
 		if(pv.tag == JsRead->VOBJ)
 			th.proto = pv.o;
