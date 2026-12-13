@@ -8391,11 +8391,11 @@ tddurstr(o: ref JsRead->Obj): string
 		negw := 0;
 		if(len o.tstr > 3 && o.tstr[3] == '-')
 			negw = 1;
-		w := wbmk(negw, o.tarr[10], o.tarr[11]);
+		w := wbmk(0, o.tarr[10], o.tarr[11]);
 		(q, rem) := wbdiv9(w);
 		out := "P";
-		if(q.neg != 0)
-			out += "-";
+		if(negw != 0)
+			out = "-P";
 		out += "T" + wbstr(q);
 		if(rem != big 0){
 			fs2 := tdpadbig9(rem);
