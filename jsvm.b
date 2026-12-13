@@ -4718,13 +4718,8 @@ getindex(v: JsRead->V, key: JsRead->V): JsRead->V
 			i = arrayname(kd.s);
 		if(i >= 0 && v.o.nprop == 0){
 			if(i < v.o.nelem){
-				if(v.o.takind != 0){
-					bb := tahasbuf(v.o);
-					if(bb != nil)
-						return tadec1(bb, v.o.off +
-							i * tabytes(v.o.takind),
-							v.o.takind);
-				}
+				if(v.o.takind != 0)
+					return taelem(v.o, i);
 				return v.o.elems[i];
 			}
 			if(v.o.proto != nil && v.o.frozen == 0)
@@ -4818,7 +4813,7 @@ setindex(v: JsRead->V, key: JsRead->V, val: JsRead->V)
 		if(i >= 0 && i < 1000000 && o.nprop == 0 &&
 		   o.frozen == 0){
 			if(o.takind != 0){
-				if(i >= o.nelem)
+				if(i >= o.nelem || tasetok(o, i) == 0)
 					return;
 				val = tacoerce(o.takind, val);
 				o.elems[i] = val;
@@ -4907,12 +4902,8 @@ fastget(ov: JsRead->V, key: JsRead->V): (int, JsRead->V)
 		i = arrayname(key.s);
 	if(i < 0 || i >= o.nelem)
 		return (-1, mkundef());
-	if(o.takind != 0){
-		bb := tahasbuf(o);
-		if(bb != nil)
-			return (0, tadec1(bb,
-				o.off + i * tabytes(o.takind), o.takind));
-	}
+	if(o.takind != 0)
+		return (0, taelem(o, i));
 	return (0, o.elems[i]);
 }
 
@@ -4938,7 +4929,7 @@ faststore(ov: JsRead->V, key: JsRead->V, val: JsRead->V): int
 		return -1;
 	nv := val;
 	if(o.takind != 0){
-		if(i >= o.nelem)
+		if(i >= o.nelem || tasetok(o, i) == 0)
 			return 0;
 		nv = tacoerce(o.takind, val);
 		o.elems[i] = nv;
@@ -20910,6 +20901,11 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				if(start >= n)
 					start = n - 1;
 			}
+			if(recv.tag == JsRead->VOBJ && recv.o.takind != 0 &&
+			   recv.o.pval.tag == JsRead->VOBJ &&
+			   recv.o.pval.o.nkind == OK_ABUF &&
+			   recv.o.pval.o.tstr == "detached")
+				return mkint(-1);
 			for(i = start; i >= 0; i--){
 				if(!hasprop(recv, sys->sprint("%d", i), 0))
 					continue;
@@ -26061,6 +26057,11 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				st += n;
 			if(st < 0)
 				st = 0;
+			if(recv.tag == JsRead->VOBJ && recv.o.takind != 0 &&
+			   recv.o.pval.tag == JsRead->VOBJ &&
+			   recv.o.pval.o.nkind == OK_ABUF &&
+			   recv.o.pval.o.tstr == "detached")
+				return mkint(-1);
 			for(i = st; i < n; i++){
 				if(!hasprop(recv, sys->sprint("%d", i), 0))
 					continue;
@@ -29933,15 +29934,55 @@ mkmodeiter(src: JsRead->V, keys: ref JsRead->Obj, mode: int): JsRead->V
 	return mkobj(io);
 }
 
+# Get(O, k) for a typed array: undefined when detached or past the buffer
+taelem(o: ref JsRead->Obj, i: int): JsRead->V
+{
+	if(o.takind == 0)
+		return o.elems[i];
+	if(o.pval.tag == JsRead->VOBJ && o.pval.o.nkind == OK_ABUF &&
+	   o.pval.o.tstr == "detached")
+		return mkundef();
+	if(o.pval.tag == JsRead->VOBJ && o.pval.o.nkind == OK_ABUF &&
+	   len o.pval.o.elems > 0){
+		bd := o.pval.o;
+		nb := tabytes(o.takind);
+		if(o.off + (i + 1) * nb > bd.off ||
+		   o.off + i * nb >= len bd.elems)
+			return mkundef();
+		return tadec1(bd, o.off + i * nb, o.takind);
+	}
+	return o.elems[i];
+}
+
+# Set(O, k, v) is ignored when detached or past the buffer
+tasetok(o: ref JsRead->Obj, i: int): int
+{
+	if(o.takind == 0)
+		return 1;
+	if(o.pval.tag == JsRead->VOBJ && o.pval.o.nkind == OK_ABUF &&
+	   o.pval.o.tstr == "detached")
+		return 0;
+	if(o.pval.tag == JsRead->VOBJ && o.pval.o.nkind == OK_ABUF &&
+	   len o.pval.o.elems > 0){
+		bd := o.pval.o;
+		if(o.off + (i + 1) * tabytes(o.takind) > bd.off)
+			return 0;
+	}
+	return 1;
+}
+
 joinarray(o: ref JsRead->Obj, sep: string): string
 {
 	out := "";
 	for(i := 0; i < o.nelem; i++){
 		if(i > 0)
 			out += sep;
-		if(hasplain(o, holekey(i)) || o.elems[i].tag == JsRead->VUNDEF)
+		ev := o.elems[i];
+		if(o.takind != 0)
+			ev = taelem(o, i);
+		if(hasplain(o, holekey(i)) || ev.tag == JsRead->VUNDEF)
 			continue;
-		out += strval(o.elems[i]);
+		out += strval(ev);
 	}
 	return out;
 }
