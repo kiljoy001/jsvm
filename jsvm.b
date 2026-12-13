@@ -3367,6 +3367,7 @@ getprop(v: JsRead->V, name: string): JsRead->V
 			if(name == "BYTES_PER_ELEMENT")
 				return mkint(tabytes(o.takind));
 			if(name == "byteLength"){
+				tasync(o);
 				if(o.pval.tag == JsRead->VOBJ &&
 				   o.pval.o.nkind == OK_ABUF &&
 				   o.pval.o.tstr == "detached")
@@ -3401,6 +3402,8 @@ getprop(v: JsRead->V, name: string): JsRead->V
 			return getindex(v, mkint(ni));
 		if(name == "length" &&
 		   !(o.tstr == "@@args" && hasplain(o, "@@gone_length"))){
+			if(o.takind != 0)
+				tasync(o);
 			if(o.takind != 0 && o.pval.tag == JsRead->VOBJ &&
 			   o.pval.o.nkind == OK_ABUF &&
 			   o.pval.o.tstr == "detached")
@@ -4657,6 +4660,37 @@ truthy(v: JsRead->V): int
 	return 1;
 }
 
+# auto-length typed array: refresh length/elements from the buffer size
+tasync(o: ref JsRead->Obj)
+{
+	if(o.takind == 0 || o.etype != 1)
+		return;
+	if(o.pval.tag != JsRead->VOBJ || o.pval.o.nkind != OK_ABUF)
+		return;
+	bd := o.pval.o;
+	if(bd.tstr == "detached")
+		return;
+	nb := tabytes(o.takind);
+	n := (bd.off - o.off) / nb;
+	if(n < 0)
+		n = 0;
+	if(n == o.nelem)
+		return;
+	ne := array[n] of JsRead->V;
+	for(i := 0; i < n; i++){
+		if(o.off + i * nb < bd.off &&
+		   o.off + i * nb < len bd.elems)
+			ne[i] = tadec1(bd, o.off + i * nb, o.takind);
+		else if(o.takind == TA_BIGINT64 ||
+		        o.takind == TA_BIGUINT64)
+			ne[i] = mkbig(big 0);
+		else
+			ne[i] = mkint(0);
+	}
+	o.elems = ne;
+	o.nelem = n;
+}
+
 getindex(v: JsRead->V, key: JsRead->V): JsRead->V
 {
 	if(v.tag == JsRead->VUNDEF)
@@ -4673,6 +4707,8 @@ getindex(v: JsRead->V, key: JsRead->V): JsRead->V
 		kd = v;
 	}
 	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_LIST){
+		if(v.o.takind != 0)
+			tasync(v.o);
 		i := -1;
 		if(kd.tag == JsRead->VINT)
 			i = kd.b;
@@ -4770,6 +4806,8 @@ setindex(v: JsRead->V, key: JsRead->V, val: JsRead->V)
 	key = kk;
 	o := v.o;
 	if(o.nkind == OK_LIST){
+		if(o.takind != 0)
+			tasync(o);
 		i := -1;
 		if(key.tag == JsRead->VINT)
 			i = key.b;
@@ -4858,6 +4896,8 @@ fastget(ov: JsRead->V, key: JsRead->V): (int, JsRead->V)
 	o := ov.o;
 	if(o.nkind != OK_LIST || o.nprop != 0)
 		return (-1, mkundef());
+	if(o.takind != 0)
+		tasync(o);
 	i := -1;
 	if(key.tag == JsRead->VINT)
 		i = key.b;
@@ -4883,6 +4923,8 @@ faststore(ov: JsRead->V, key: JsRead->V, val: JsRead->V): int
 	o := ov.o;
 	if(o.nkind != OK_LIST || o.nprop != 0)
 		return -1;
+	if(o.takind != 0)
+		tasync(o);
 	i := -1;
 	if(key.tag == JsRead->VINT)
 		i = key.b;
@@ -22096,6 +22138,14 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					n = 0;
 				if(n > bo.nelem)
 					errthrow(E_RANGE, "invalid ArrayBuffer length");
+				if(n > len bo.elems){
+					ne4 := array[n] of JsRead->V;
+					for(i4 := 0; i4 < len bo.elems; i4++)
+						ne4[i4] = bo.elems[i4];
+					for(i4 = len bo.elems; i4 < n; i4++)
+						ne4[i4] = mkint(0);
+					bo.elems = ne4;
+				}
 				bo.off = n;
 				return mkundef();
 			}
@@ -22225,7 +22275,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			blen := -1;
 			if(argv != nil && len argv >= 2)
 				boff = tointarg(argv[1], 0);
-			if(argv != nil && len argv >= 3)
+			if(argv != nil && len argv >= 3 &&
+			   argv[2].tag != JsRead->VUNDEF)
 				blen = tointarg(argv[2], 0);
 			if(boff < 0)
 				boff = 0;
@@ -22294,6 +22345,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				bo2 = tointarg(argv[1], 0);
 			o.pval = buf;
 			o.off = bo2;
+			if(argv == nil || len argv < 3 ||
+			   argv[2].tag == JsRead->VUNDEF)
+				o.etype = 1;
 			bd := buf.o;
 			tabytesof(bd);
 			nb2 := tabytes(k);
@@ -22323,6 +22377,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		   recv.o.takind == 0)
 			typethrow("not a typed array");
 		tvo := recv.o;
+		tasync(tvo);
 		det := tvo.pval.tag == JsRead->VOBJ &&
 			tvo.pval.o.nkind == OK_ABUF &&
 			tvo.pval.o.tstr == "detached";
@@ -29360,6 +29415,7 @@ tavalidate(v: JsRead->V)
 	   v.o.takind == 0)
 		return;
 	o := v.o;
+	tasync(o);
 	if(o.pval.tag == JsRead->VOBJ && o.pval.o.nkind == OK_ABUF){
 		if(o.pval.o.tstr == "detached")
 			typethrow("ArrayBuffer is detached");
