@@ -3504,8 +3504,6 @@ getprop(v: JsRead->V, name: string): JsRead->V
 			return nat(name, N_ARR_ITER);
 		}
 		if(o.takind != 0){
-			if(name == "constructor")
-				return mknative(N_TA_INT8 + (o.takind - TA_INT8));
 			if(name == "@@toStringTag")
 				return mkstr(taname(o.takind));
 			if(name == "BYTES_PER_ELEMENT")
@@ -6018,9 +6016,9 @@ callv(g: ref G, rr: ref JsRead->R, fv: JsRead->V, recv: JsRead->V, argv: array o
 			if(recv.tag != JsRead->VOBJ ||
 			   recv.o.nkind != OK_LIST || recv.o.takind == 0)
 				typethrow("this is not a typed array");
-			tavalidate(recv);
 			oldtam := tamethod;
 			tamethod = 1;
+			tavalidate(recv);
 			{
 				trv := native(fv.o.off, g, rr, recv, argv);
 				tamethod = oldtam;
@@ -14114,7 +14112,6 @@ rxesc(s: string, i: int): (int, int)
 	if(e == 'r') return ('\r', nx);
 	if(e == 'f') return ('\f', nx);
 	if(e == 'v') return (11, nx);
-	if(e == '0') return (0, nx);
 	if(e == 'b') return (8, nx);
 	if(e >= '0' && e <= '7'){
 		v := e - '0';
@@ -14252,6 +14249,44 @@ rxclass(s: string, i: int): (string, int)
 			i++;
 			hi := int s[i];
 			if(hi == '\\' && i + 1 < len s){
+				hc := int s[i+1];
+				if(hc == 'd' || hc == 'D' || hc == 'w' ||
+				   hc == 'W' || hc == 's' || hc == 'S'){
+					# Annex B: the endpoint is not a single
+					# character, so union the atoms and '-'
+					if(prev < 128)
+						set[prev] = '1';
+					set['-'] = '1';
+					if(hc == 'd' || hc == 'D'){
+						for(k = '0'; k <= '9'; k++)
+							set[k] = '1';
+						if(hc == 'D')
+							neg = !neg;
+					}else if(hc == 'w' || hc == 'W'){
+						for(k = 'a'; k <= 'z'; k++)
+							set[k] = '1';
+						for(k = 'A'; k <= 'Z'; k++)
+							set[k] = '1';
+						for(k = '0'; k <= '9'; k++)
+							set[k] = '1';
+						set['_'] = '1';
+						if(hc == 'W')
+							neg = !neg;
+					}else{
+						set[' '] = '1';
+						set['\t'] = '1';
+						set['\n'] = '1';
+						set['\r'] = '1';
+						set['\f'] = '1';
+						set['\v'] = '1';
+						if(hc == 'S')
+							neg = !neg;
+					}
+					i++;
+					prev = -1;
+					i++;
+					continue;
+				}
 				i++;
 				(hi, hi2) := rxesc(s, i);
 				i = hi2 - 1;
@@ -23670,8 +23705,12 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				cone[0] = mkint(tmp.nelem);
 				cres := constructv(g, rr, recv,
 					mkundef(), cone);
-				if(cres.tag != JsRead->VOBJ)
-					typethrow("constructor did not return an object");
+				if(cres.tag != JsRead->VOBJ ||
+				   cres.o.nkind != OK_LIST ||
+				   cres.o.takind == 0)
+					typethrow("constructor did not return a typed array");
+				if(talen(cres.o) < tmp.nelem)
+					typethrow("typed array is too small");
 				for(i = 0; i < tmp.nelem; i++)
 					setprop(cres, sys->sprint("%d", i),
 						tmp.elems[i]);
@@ -23714,8 +23753,12 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			cone2[0] = mkint(tmp.nelem);
 			cres2 := constructv(g, rr, recv,
 				mkundef(), cone2);
-			if(cres2.tag != JsRead->VOBJ)
-				typethrow("constructor did not return an object");
+			if(cres2.tag != JsRead->VOBJ ||
+			   cres2.o.nkind != OK_LIST ||
+			   cres2.o.takind == 0)
+				typethrow("constructor did not return a typed array");
+			if(talen(cres2.o) < tmp.nelem)
+				typethrow("typed array is too small");
 			for(i = 0; i < tmp.nelem; i++)
 				setprop(cres2, sys->sprint("%d", i),
 					tmp.elems[i]);
@@ -24471,7 +24514,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(recv.tag != JsRead->VOBJ || recv.o.nkind != OK_LIST ||
 		   recv.o.takind == 0)
 			typethrow("not a typed array");
-		tavalidate(recv);
+		tavalidate_force(recv);
 		o := recv.o;
 		if(id == N_TA_SET){
 			src := argat(argv, 0);
@@ -24511,7 +24554,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				tasynco(o);
 			}else
 				typethrow("set source is not an array");
-			tavalidate(recv);
+			tavalidate_force(recv);
 			return mkundef();
 		}
 		lo := tointarg(argat(argv, 0), 0);
@@ -24544,7 +24587,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				if(res.tag != JsRead->VOBJ ||
 				   res.o.nkind != OK_LIST)
 					typethrow("species constructor returned a non-typed array");
-				tavalidate(recv);
+				tavalidate_force(recv);
 				for(i = 0; i < hi - lo && i < res.o.nelem; i++)
 					res.o.elems[i] = tacoerce(
 						res.o.takind, o.elems[lo+i]);
@@ -24552,7 +24595,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				return res;
 			}
 		}
-		tavalidate(recv);
+		tavalidate_force(recv);
 		no := newtyped(o.takind, hi - lo);
 		bb := tahasbuf(o);
 		nb := tabytes(o.takind);
@@ -31793,12 +31836,33 @@ tavalidate(v: JsRead->V)
 	   v.o.takind == 0)
 		return;
 	o := v.o;
+	# Array.prototype methods treat out-of-bounds views as length 0,
+	# but still observe the current length of a tracking view
+	if(tamethod == 0){
+		tasync(o);
+		return;
+	}
 	tasync(o);
 	if(o.pval.tag == JsRead->VOBJ && o.pval.o.nkind == OK_ABUF){
 		if(o.pval.o.tstr == "detached")
 			typethrow("ArrayBuffer is detached");
 		if(o.off + o.nelem * tabytes(o.takind) > o.pval.o.off)
 			typethrow("typed array is out of bounds");
+	}
+}
+
+# Validate from a native that is itself a %TypedArray% method
+tavalidate_force(v: JsRead->V)
+{
+	oldtm := tamethod;
+	tamethod = 1;
+	{
+		tavalidate(v);
+		tamethod = oldtm;
+	} exception e {
+	* =>
+		tamethod = oldtm;
+		raise e;
 	}
 }
 
