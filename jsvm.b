@@ -4280,6 +4280,26 @@ setprop(v: JsRead->V, name: string, val: JsRead->V)
 			setplain(o, name, val);
 	OK_LIST =>
 		if(name == "length" && o.takind == 0){
+			if(o.tstr == "@@args"){
+				# arguments.length is writable and lives in off
+				xn := numval(toprim(curg, currr, val,
+					"number"));
+				if(isnanx(xn) || xn < 0.0 ||
+				   xn > 4294967295.0)
+					errthrow(E_RANGE, "Invalid array length");
+				nln := trealint(xn);
+				if(nln < o.off){
+					o.off = nln;
+					if(o.nelem > nln)
+						o.nelem = nln;
+				}else{
+					if(nln > o.nelem)
+						ensure_len(o, nln);
+					o.off = nln;
+				}
+				setplain(o, "@@length", mkint(o.off));
+				return;
+			}
 			if((pfget(o, "@@length") & P_NONWRITE) != 0){
 				if(curstrict != 0)
 					typethrow("attempt to set a readonly property");
@@ -7570,14 +7590,21 @@ tdcalcanon(sx: string): string
 # calendar argument of a constructor: a calendar ID, not a date string
 tdcalarg(x: JsRead->V): string
 {
+	if(x.tag == JsRead->VUNDEF)
+		return "";
 	if(x.tag == JsRead->VSTR){
 		cs := tdcalalias(tdlower(x.s));
 		if(!tdknowncal(cs))
 			errthrow(E_RANGE, "invalid calendar");
 		return cs;
 	}
-	tdcheckcal(x);
-	return tdcalinput(x);
+	if(x.tag == JsRead->VOBJ &&
+	   (x.o.cls == TD_PDATE || x.o.cls == TD_DATETIME ||
+	    x.o.cls == TD_PYM || x.o.cls == TD_PMD ||
+	    x.o.cls == TD_ZDT))
+		return tdcalv(x.o);
+	typethrow("invalid calendar");
+	return "";
 }
 
 tdcalinput(x: JsRead->V): string
@@ -7661,6 +7688,10 @@ tdcheckannots(s: string)
 				tzs++;
 				if(tzs > 1)
 					errthrow(E_RANGE, "multiple time zone annotations");
+				if(len ann > 0 && (ann[0] == '+' || ann[0] == '-') &&
+				   tdvalidtzoff(ann) == 0)
+					errthrow(E_RANGE,
+					  "invalid time zone annotation");
 			}
 		}
 		i = j + 1;
@@ -7890,6 +7921,64 @@ tdparse_offset(o: string): (int, int)
 	return (sg * (h * 3600 + mi * 60 + se), 1);
 }
 
+# offset with a fractional second part: seconds and signed nanoseconds
+tdparse_offsetns(o: string): (int, int, int)
+{
+	n := len o;
+	if(n < 3 || (o[0] != '+' && o[0] != '-'))
+		return (0, 0, 0);
+	sg := 1;
+	if(o[0] == '-')
+		sg = -1;
+	(h, k1) := tdnum(o, 1, 2);
+	if(k1 != 2 || h > 23)
+		return (0, 0, 0);
+	i := 3;
+	mi := 0;
+	se := 0;
+	ext := 0;
+	if(i < n){
+		if(o[i] == ':'){
+			ext = 1;
+			i++;
+		}else if(!(o[i] >= '0' && o[i] <= '9'))
+			return (0, 0, 0);
+		(m, k2) := tdnum(o, i, 2);
+		if(k2 != 2 || m > 59)
+			return (0, 0, 0);
+		mi = m;
+		i += 2;
+	}
+	if(i < n){
+		if(ext != 0){
+			if(o[i] != ':')
+				return (0, 0, 0);
+			i++;
+		}else if(o[i] == ':')
+			return (0, 0, 0);
+		(x, k3) := tdnum(o, i, 2);
+		if(k3 != 2 || x > 59)
+			return (0, 0, 0);
+		se = x;
+		i += 2;
+	}
+	fns := 0;
+	if(i < n && (o[i] == '.' || o[i] == ',')){
+		i++;
+		fr := "";
+		for(; i < n && o[i] >= '0' && o[i] <= '9'; i++)
+			fr += o[i:i+1];
+		if(len fr == 0 || len fr > 9)
+			return (0, 0, 0);
+		while(len fr < 9)
+			fr += "0";
+		fns = int fr[0:9];
+	}
+	if(i != n)
+		return (0, 0, 0);
+	return (sg * (h * 3600 + mi * 60 + se), sg * fns, 1);
+}
+
 tdvalidtzoff(o: string): int
 {
 	n := len o;
@@ -8001,14 +8090,14 @@ tdvalidoff(o: string): int
 	if(n < 3 || (o[0] != '+' && o[0] != '-'))
 		return 0;
 	(h, k1) := tdnum(o, 1, 2);
-	if(k1 != 2)
+	if(k1 != 2 || h > 23)
 		return 0;
 	i := 3;
 	if(i == n)
 		return 1;
 	if(o[i] == ':'){
 		(m, k2) := tdnum(o, i + 1, 2);
-		if(k2 != 2)
+		if(k2 != 2 || m > 59)
 			return 0;
 		i = i + 3;
 		if(i == n)
@@ -8021,7 +8110,7 @@ tdvalidoff(o: string): int
 		i = i + 3;
 	}else{
 		(m2, k4) := tdnum(o, i, 2);
-		if(k4 != 2)
+		if(k4 != 2 || m2 > 59)
 			return 0;
 		i = i + 2;
 		if(i < n && o[i] != '.' && o[i] != ','){
@@ -9301,6 +9390,7 @@ tdmonthcode_isL(v: JsRead->V): int
 }
 
 tdreject: int;
+tdleapdefer: int;	# PlainTime.from applies leap-second overflow itself
 chn_year: array of int;
 chn_leap: array of int;
 chn_len: array of int;
@@ -12053,11 +12143,13 @@ tdparse_instant(s0: string, reqoff: int): (big, int, int)
 			cut = i;
 			break;
 		}
+	offns := 0;
 	if(cut >= 0){
-		(ov, ook) := tdparse_offset(rest[cut:]);
+		(ov, ofns, ook) := tdparse_offsetns(rest[cut:]);
 		if(ook == 0)
 			return (big 0, 0, 0);
 		off = ov;
+		offns = ofns;
 		hadzone = 1;
 		rest = rest[0:cut];
 	}
@@ -12072,7 +12164,21 @@ tdparse_instant(s0: string, reqoff: int): (big, int, int)
 	if(se == 60)
 		se = 59;
 	(sec, nsec) := tdmkep(days, h, mi, se, ms, us, ns, off);
+	if(offns != 0){
+		nsec = nsec - offns;
+		q := big 0;
+		if(nsec < 0){
+			q = big ((nsec - 999999999) / 1000000000);
+			nsec = nsec - int (q * big 1000000000);
+		}else if(nsec >= 1000000000){
+			q = big (nsec / 1000000000);
+			nsec = nsec - int (q * big 1000000000);
+		}
+		sec = sec + q;
+	}
 	tdvalidsec(sec);
+	if(sec == big 8640000000000 && nsec != 0)
+		errthrow(E_RANGE, "instant out of range");
 	return (sec, nsec, 1);
 }
 
@@ -13694,6 +13800,7 @@ tdastime(v: JsRead->V): ref JsRead->Obj
 			errthrow(E_RANGE, "invalid time string");
 		if(h < 0 || h > 23 || mi > 59 || se > 60)
 			errthrow(E_RANGE, "invalid time");
+		# a leap second in an ISO string is always constrained
 		if(se == 60)
 			se = 59;
 		o := tdnew(TD_PTIME);
@@ -13719,7 +13826,13 @@ tdastime(v: JsRead->V): ref JsRead->Obj
 			typethrow("no time fields");
 		if(h < 0) h = 0; if(h > 23) h = 23;
 		if(mi < 0) mi = 0; if(mi > 59) mi = 59;
-		if(se < 0) se = 0; if(se > 59) se = 59;
+		if(se < 0) se = 0;
+		if(se > 59 && se != 60) se = 59;
+		if(se == 60 && tdleapdefer == 0){
+			if(tdreject != 0)
+				errthrow(E_RANGE, "leap second");
+			se = 59;
+		}
 		if(ms < 0) ms = 0; if(ms > 999) ms = 999;
 		if(us < 0) us = 0; if(us > 999) us = 999;
 		if(ns < 0) ns = 0; if(ns > 999) ns = 999;
@@ -17913,6 +18026,12 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		}else if(o.pval.tag == JsRead->VOBJ && o.pval.o.nkind == OK_LIST){
 			po := o.pval.o;
 			lim9 := po.nelem;
+			# an arguments object's length lives in off
+			if(po.tstr == "@@args")
+				lim9 = po.off;
+			# once reported done, later growth does not resume
+			if(o.etype == 99)
+				lim9 = 0;
 			if(po.takind != 0 && po.pval.tag == JsRead->VOBJ &&
 			   po.pval.o.nkind == OK_ABUF){
 				av9 := po.pval.o.off - po.off;
@@ -17923,7 +18042,12 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					lim9 = av9;
 			}
 			if(o.off < lim9){
-				e := po.elems[o.off];
+				e: JsRead->V;
+				if(po.tstr == "@@args")
+					e = getprop(o.pval,
+						sys->sprint("%d", o.off));
+				else
+					e = po.elems[o.off];
 				if(o.etype == 1)
 					val = mkint(o.off);
 				else if(o.etype == 2){
@@ -17935,7 +18059,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					val = e;
 				o.off++;
 				done = 0;
-			}
+			}else
+				o.etype = 99;
 		}else if(o.pval.tag == JsRead->VSTR){
 			if(o.off < len o.pval.s){
 				val = mkstr(o.pval.s[o.off:o.off+1]);
@@ -18773,12 +18898,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			zv2 := tdzdt_new(csec, cnsec, z);
 			cv2 := argat(argv, 2);
 			if(cv2.tag != JsRead->VUNDEF){
-				if(cv2.tag == JsRead->VOBJ)
-					cv2 = toprim(curg, currr, cv2, "string");
-				if(cv2.tag != JsRead->VSTR)
-					typethrow("calendar must be a string");
-				cc2 := tdcalcanon(cv2.s);
-				if(cc2 != "iso8601")
+				cc2 := tdcalarg(cv2);
+				if(cc2 != "")
 					zv2.o.boxed = cc2;
 			}
 			return zv2;
@@ -19152,8 +19273,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			o.ty = y; o.tm = mo; o.td = 1;
 			if(argv != nil && len argv >= 3 &&
 			   argv[2].tag != JsRead->VUNDEF){
-				tdcheckcal(argv[2]);
-				cc := tdcalinput(argv[2]);
+				cc := tdcalarg(argv[2]);
 				if(cc != "")
 					o.boxed = cc;
 			}
@@ -19281,6 +19401,13 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				typethrow("not a PlainYearMonth");
 			r := tdreaddur(argat(argv, 0));
 			tdsetoverflow(argat(argv, 1));
+			# only years and months are meaningful for a year-month
+			if(r.w != big 0 || r.d != big 0 || r.h != big 0 ||
+			   r.mi != big 0 || r.s != big 0 || r.ms != big 0 ||
+			   r.us != big 0 || r.ns != big 0)
+				errthrow(E_RANGE, "invalid duration for PlainYearMonth");
+			if(!tdvalidiso(recv.o.ty, recv.o.tm, 1))
+				errthrow(E_RANGE, "date out of range");
 			sg := 1;
 			if(id == N_TD_PYM_SUB)
 				sg = -1;
@@ -19314,9 +19441,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				typethrow("not a PlainYearMonth");
 			tdsetoverflow(argat(argv, 1));
 			x := argat(argv, 0);
-			if(x.tag != JsRead->VOBJ || x.o.nkind == OK_SYMBOL ||
-			   x.o.nkind == OK_LIST)
-				typethrow("with requires an object");
+			tdpartialobj(x);
+			if(getprop(x, "calendar").tag != JsRead->VUNDEF ||
+			   getprop(x, "timeZone").tag != JsRead->VUNDEF)
+				typethrow("invalid field for PlainYearMonth");
 			o := recv.o;
 			calp := tdcalv(o);
 			y := o.ty; mo := o.tm;
@@ -19333,11 +19461,15 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(calp == "hebrew" || calp == "chinese" ||
 			   calp == "dangi")
 				(oregp, oislp) = tchregof(calp, y, mo);
+			foundp := 0;
 			if(x.tag == JsRead->VOBJ){
 				v := getprop(x, "year");
-				if(v.tag != JsRead->VUNDEF) y = tdint(v);
+				if(v.tag != JsRead->VUNDEF){ y = tdint(v); foundp = 1; }
 				epv := getprop(x, "era");
 				epy := getprop(x, "eraYear");
+				if(epv.tag != JsRead->VUNDEF ||
+				   epy.tag != JsRead->VUNDEF)
+					foundp = 1;
 				if((epv.tag != JsRead->VUNDEF) !=
 				   (epy.tag != JsRead->VUNDEF))
 					typethrow("era and eraYear must be provided together");
@@ -19348,7 +19480,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				if(epv.tag == JsRead->VSTR && epy.tag != JsRead->VUNDEF)
 					y = tderatocal(epv.s, tdint(epy), calp);
 				v = getprop(x, "month");
-				if(v.tag != JsRead->VUNDEF) mo = tdint(v);
+				if(v.tag != JsRead->VUNDEF){ mo = tdint(v); foundp = 1; }
 				else if(tdmonthcode(x) > 0) mo = tdcodeof(calp, y, x);
 				if(v.tag != JsRead->VUNDEF && tdmonthcode(x) > 0 &&
 				   tdcodeof(calp, y, x) != mo)
@@ -19369,6 +19501,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					mo = nmp;
 				}
 			}
+			if(foundp == 0 && tdmonthcode(x) <= 0)
+				typethrow("no recognised field for PlainYearMonth");
 			if(tdcalreal(calp) == 1){
 				(iy, im, id) := tdc2i(calp, y, mo, refd);
 				y = iy; mo = im; refd = id;
@@ -19485,10 +19619,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			ry := 1972;
 			cal := "";
 			if(argv != nil && len argv >= 3 &&
-			   argv[2].tag != JsRead->VUNDEF){
-				tdcheckcal(argv[2]);
-				cal = tdcalinput(argv[2]);
-			}
+			   argv[2].tag != JsRead->VUNDEF)
+				cal = tdcalarg(argv[2]);
 			if(argv != nil && len argv >= 4 &&
 			   argv[3].tag != JsRead->VUNDEF)
 				ry = tdint(argv[3]);
@@ -19638,6 +19770,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			tdsetoverflow(argat(argv, 1));
 			x := argat(argv, 0);
 			tdpartialobj(x);
+			if(getprop(x, "calendar").tag != JsRead->VUNDEF ||
+			   getprop(x, "timeZone").tag != JsRead->VUNDEF)
+				typethrow("invalid field for PlainMonthDay");
 			calpw := tdcalv(recv.o);
 			if(calpw != "iso8601" && calpw != "gregory" &&
 			   calpw != "japanese" && calpw != "buddhist" &&
@@ -19827,10 +19962,17 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return mkobj(r);
 		}
 		if(id == N_TD_PTIME_FROM){
-			tdsetoverflow(argat(argv, 1));
 			x := argat(argv, 0);
+			tdleapdefer = 1;
 			o := tdastime(x);
-			return tdmktime(o.th, o.tmi, o.ts, o.tms, o.tus, o.tns);
+			tdleapdefer = 0;
+			tdsetoverflow(argat(argv, 1));
+			se0 := o.ts;
+			if(se0 == 60 && tdreject != 0)
+				errthrow(E_RANGE, "leap second");
+			if(se0 == 60)
+				se0 = 59;
+			return tdmktime(o.th, o.tmi, se0, o.tms, o.tus, o.tns);
 		}
 		if(id == N_TD_DURATION_FROM){
 			x := argat(argv, 0);
@@ -20337,7 +20479,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			ptz := "UTC";
 			ptm: ref JsRead->Obj = nil;
 			if(p1.tag == JsRead->VSTR)
-				ptz = p1.s;
+				ptz = tdtzid(p1);
 			else if(p1.tag == JsRead->VOBJ){
 				tzv := getprop(p1, "timeZone");
 				if(tdis(tzv, TD_ZDT))
@@ -22534,7 +22676,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			orig2 = mkboxprim(recv);
 		if(recv.tag == JsRead->VOBJ &&
 		   recv.o.nkind == OK_LIST &&
-		   recv.o.tstr == "@@args")
+		   recv.o.tstr == "@@args" &&
+		   !(id == N_ARR_ENTRIES || id == N_ARR_KEYS ||
+		     id == N_ARR_VALUES))
 			recv = mkobj(materialize(recv));
 		if(!(recv.tag == JsRead->VOBJ && recv.o.nkind == OK_LIST)){
 			if(recv.tag == JsRead->VBOOL ||
@@ -35355,6 +35499,8 @@ if(root.tag != JsRead->VFUNC){
 	setplain(tdpro[TD_ZDT], "valueOf", mkn(N_TD_VALUEOF, "valueOf"));
 	setplain(tdpro[TD_ZDT], "add", mkn(N_TD_ZDT_ADD, "add"));
 	setplain(tdpro[TD_ZDT], "subtract", mkn(N_TD_ZDT_SUB, "subtract"));
+	setplain(tdpro[TD_ZDT], "until", mkn(N_TD_ZDT_UNTIL, "until"));
+	setplain(tdpro[TD_ZDT], "since", mkn(N_TD_ZDT_SINCE, "since"));
 	setplain(tdpro[TD_ZDT], "with", mkn(N_TD_ZDT_WITH, "with"));
 	setplain(tdpro[TD_ZDT], "toInstant", mkn(N_TD_ZDT_TOINST, "toInstant"));
 	setplain(tdpro[TD_ZDT], "toPlainDate", mkn(N_TD_ZDT_TODATE, "toPlainDate"));
@@ -35429,6 +35575,8 @@ if(root.tag != JsRead->VFUNC){
 	setplain(tdpro[TD_INSTANT], "until", mkn(N_TD_INST_UNTIL, "until"));
 	setplain(tdpro[TD_INSTANT], "since", mkn(N_TD_INST_SINCE, "since"));
 	setplain(tdpro[TD_INSTANT], "round", mkn(N_TD_INST_ROUND, "round"));
+	setplain(tdpro[TD_INSTANT], "toZonedDateTimeISO",
+		mkn(N_TD_INST_TOZDTISO, "toZonedDateTimeISO"));
 	tns := ref JsRead->Obj;
 	tns.nkind = OK_PLAIN;
 	setplain(tns, "PlainDate", mkn(N_TD_PDATE_CTOR, "PlainDate"));
