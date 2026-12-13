@@ -8386,6 +8386,25 @@ tddurstr3(o: ref JsRead->Obj, fdigits: int, hasf: int,
 
 tddurstr(o: ref JsRead->Obj): string
 {
+	if(o.tstr != "" && o.tstr[0] == 'o' && o.tarr != nil &&
+	   len o.tarr >= 12){
+		negw := 0;
+		if(len o.tstr > 3 && o.tstr[3] == '-')
+			negw = 1;
+		w := wbmk(negw, o.tarr[10], o.tarr[11]);
+		(q, rem) := wbdiv9(w);
+		out := "P";
+		if(q.neg != 0)
+			out += "-";
+		out += "T" + wbstr(q);
+		if(rem != big 0){
+			fs2 := tdpadbig9(rem);
+			while(len fs2 > 1 && fs2[len fs2-1] == '0')
+				fs2 = fs2[0:len fs2-1];
+			out += "." + fs2;
+		}
+		return out + "S";
+	}
 	fy: big; fmo: big; fw: big; fd: big;
 	fh: big; fmi: big; fs: big;
 	fms: big; fus: big; fns: big;
@@ -8538,6 +8557,9 @@ tdinstant_str(sec: big, nsec: int): string
 
 Dur: adt {
 	y, mo, w, d, h, mi, s, ms, us, ns: big;
+	ovf: int;		# 1 when wn is authoritative for the time part
+	rank: int;		# largest balanced unit present (0 day .. 6 ns)
+	wn: ref JsRead->Big;
 };
 
 tdbrand(v: JsRead->V, what: string): ref JsRead->Obj
@@ -8553,6 +8575,22 @@ tdreaddur(v: JsRead->V): ref Dur
 	r := ref Dur;
 	if(tdis(v, TD_DURATION)){
 		o := v.o;
+		if(o.tstr != "" && (o.tstr[0] == 'o')){
+			r.ovf = 1;
+			negw := 0;
+			if(len o.tstr > 3 && o.tstr[3] == '-')
+				negw = 1;
+			lo0: big = big 0;
+			hi0: big = big 0;
+			if(o.tarr != nil && len o.tarr >= 12){
+				lo0 = o.tarr[10];
+				hi0 = o.tarr[11];
+			}
+			r.wn = wbmk(negw, lo0, hi0);
+			if(len o.tstr > 4)
+				r.rank = int o.tstr[4] - '0';
+			return r;
+		}
 		if(o.tarr != nil){
 			r.y=o.tarr[0]; r.mo=o.tarr[1]; r.w=o.tarr[2];
 			r.d=o.tarr[3]; r.h=o.tarr[4]; r.mi=o.tarr[5];
@@ -8587,17 +8625,93 @@ tdreaddur(v: JsRead->V): ref Dur
 	   !hasplain(v.o, "seconds") && !hasplain(v.o, "milliseconds") &&
 	   !hasplain(v.o, "microseconds") && !hasplain(v.o, "nanoseconds"))
 		typethrow("invalid duration-like");
-	# fields are read in alphabetical order
-	r.d = tdobjbig2(v, "days");
-	r.h = tdobjbig2(v, "hours");
-	r.us = tdobjbig2(v, "microseconds");
-	r.ms = tdobjbig2(v, "milliseconds");
-	r.mi = tdobjbig2(v, "minutes");
-	r.mo = tdobjbig(v, "months");
-	r.ns = tdobjbig2(v, "nanoseconds");
-	r.s = tdobjbig2(v, "seconds");
-	r.w = tdobjbig(v, "weeks");
-	r.y = tdobjbig(v, "years");
+	# fields are read in alphabetical order, once each
+	rd := tdfieldreal(v, "days");
+	rh := tdfieldreal(v, "hours");
+	rus := tdfieldreal(v, "microseconds");
+	rms := tdfieldreal(v, "milliseconds");
+	rmi := tdfieldreal(v, "minutes");
+	rmo := tdfieldreal(v, "months");
+	rns := tdfieldreal(v, "nanoseconds");
+	rs := tdfieldreal(v, "seconds");
+	rw := tdfieldreal(v, "weeks");
+	ry := tdfieldreal(v, "years");
+	# mixed signs are invalid
+	sgnd := 0;
+	rf := array[10] of real;
+	rf[0]=ry; rf[1]=rmo; rf[2]=rw; rf[3]=rd;
+	rf[4]=rh; rf[5]=rmi; rf[6]=rs; rf[7]=rms;
+	rf[8]=rus; rf[9]=rns;
+	for(ri := 0; ri < 10; ri++){
+		if(rf[ri] == 0.0)
+			continue;
+		vsg := 1;
+		if(rf[ri] < 0.0)
+			vsg = -1;
+		if(sgnd == 0)
+			sgnd = vsg;
+		else if(sgnd != vsg)
+			errthrow(E_RANGE, "mixed-sign duration");
+	}
+	# calendar fields stay within 2^32 and never overflow
+	if(rmo >= 4294967296.0 || rmo <= -4294967296.0 ||
+	   rw >= 4294967296.0 || rw <= -4294967296.0 ||
+	   ry >= 4294967296.0 || ry <= -4294967296.0)
+		errthrow(E_RANGE, "duration field out of range");
+	biglim := 9.0e18;
+	ovf := rd >= biglim || rd <= -biglim ||
+		rh >= biglim || rh <= -biglim ||
+		rmi >= biglim || rmi <= -biglim ||
+		rs >= biglim || rs <= -biglim ||
+		rms >= biglim || rms <= -biglim ||
+		rus >= biglim || rus <= -biglim ||
+		rns >= biglim || rns <= -biglim;
+	if(ovf != 0){
+		if(ry != 0.0 || rmo != 0.0 || rw != 0.0)
+			errthrow(E_RANGE,
+			  "duration is out of range");
+		tn := wbmulbig(wbfromrealint(rd),
+			big 86400000000000);
+		tn = wbadd(tn, wbmulbig(wbfromrealint(rh),
+			big 3600000000000), 0);
+		tn = wbadd(tn, wbmulbig(wbfromrealint(rmi),
+			big 60000000000), 0);
+		tn = wbadd(tn, wbmulbig(wbfromrealint(rs),
+			big 1000000000), 0);
+		tn = wbadd(tn, wbmulbig(wbfromrealint(rms),
+			big 1000000), 0);
+		tn = wbadd(tn, wbmulbig(wbfromrealint(rus),
+			big 1000), 0);
+		tn = wbadd(tn, wbfromrealint(rns), 0);
+		r.ovf = 1;
+		if(rns != 0.0)
+			r.rank = 6;
+		else if(rus != 0.0)
+			r.rank = 5;
+		else if(rms != 0.0)
+			r.rank = 4;
+		else if(rs != 0.0)
+			r.rank = 3;
+		else if(rmi != 0.0)
+			r.rank = 2;
+		else if(rh != 0.0)
+			r.rank = 1;
+		else
+			r.rank = 0;
+		r.wn = tn;
+		tdchkdur(r);
+		return r;
+	}
+	r.d = real2big(rd);
+	r.h = real2big(rh);
+	r.us = real2big(rus);
+	r.ms = real2big(rms);
+	r.mi = real2big(rmi);
+	r.mo = real2big(rmo);
+	r.ns = real2big(rns);
+	r.s = real2big(rs);
+	r.w = real2big(rw);
+	r.y = real2big(ry);
 	sgn := 0;
 	vals := array[10] of big;
 	vals[0]=r.y; vals[1]=r.mo; vals[2]=r.w;
@@ -8666,6 +8780,53 @@ tfdurfp(x: big): big
 # largest unit present in either operand.
 tdadddur2(a: ref Dur, b: ref Dur, sg: int): ref Dur
 {
+	if(a.ovf != 0 || b.ovf != 0){
+		if(a.y != big 0 || a.mo != big 0 || a.w != big 0 ||
+		   b.y != big 0 || b.mo != big 0 || b.w != big 0 ||
+		   a.d != big 0 || b.d != big 0)
+			errthrow(E_RANGE, "duration is out of range");
+		aw: ref JsRead->Big;
+		bw: ref JsRead->Big;
+		if(a.ovf != 0 && a.wn != nil)
+			aw = a.wn;
+		else
+			aw = wbfrombig(a.h * big 3600 + a.mi * big 60 +
+				a.s + a.ms / big 1000);
+		if(b.ovf != 0 && b.wn != nil)
+			bw = b.wn;
+		else
+			bw = wbfrombig(b.h * big 3600 + b.mi * big 60 +
+				b.s + b.ms / big 1000);
+		r := ref Dur;
+		r.wn = wbadd(aw, bw, 1 - (sg + 1) / 2);
+		if(sg < 0)
+			r.wn = wbadd(aw, bw, 1);
+		else
+			r.wn = wbadd(aw, bw, 0);
+		r.ovf = 1;
+		if(a.rank > b.rank)
+			r.rank = a.rank;
+		else
+			r.rank = b.rank;
+		rtot := real(r.wn.limbs[0]) +
+			real(r.wn.limbs[1]) * 1.0e18;
+		if(r.wn.neg != 0)
+			rtot = -rtot;
+		limns := 9007199254740992.0 * 1.0e9;
+		if(r.rank >= 4){
+			fac := 1000000.0;
+			if(r.rank == 5)
+				fac = 1000.0;
+			else if(r.rank == 6)
+				fac = 1.0;
+			fld := mt->floor(rtot / fac);
+			rn := fld * fac;
+			if(rn >= limns || rn <= -limns)
+				errthrow(E_RANGE, "duration out of range");
+		}else if(rtot >= limns || rtot <= -limns)
+			errthrow(E_RANGE, "duration out of range");
+		return r;
+	}
 	if(a.y != big 0 || a.mo != big 0 || a.w != big 0 ||
 	   b.y != big 0 || b.mo != big 0 || b.w != big 0)
 		errthrow(E_RANGE, "calendar units are not allowed without relativeTo");
@@ -8775,6 +8936,12 @@ tdadddur2(a: ref Dur, b: ref Dur, sg: int): ref Dur
 
 tdchkdur(r: ref Dur)
 {
+	if(r.ovf != 0 && r.wn != nil){
+		lim := wbmk(0, big 254740991999999999, big 9007199);
+		if(wbcmpmag(r.wn, lim) > 0)
+			errthrow(E_RANGE, "duration out of range");
+		return;
+	}
 	# every non-zero field must have the same sign
 	vals0 := array[10] of big;
 	vals0[0]=r.y; vals0[1]=r.mo; vals0[2]=r.w; vals0[3]=r.d;
@@ -8841,6 +9008,25 @@ tdintbig(v: JsRead->V): big
 	if(mt != nil && z != mt->floor(z) && z != mt->ceil(z))
 		errthrow(E_RANGE, "non-integer duration field");
 	return real2big(z);
+}
+
+tdfieldreal(v: JsRead->V, name: string): real
+{
+	if(v.tag != JsRead->VOBJ)
+		return 0.0;
+	x := getprop(v, name);
+	if(x.tag == JsRead->VUNDEF)
+		return 0.0;
+	if(x.tag == JsRead->VBIG)
+		typethrow("cannot convert a BigInt to a number");
+	if(x.tag == JsRead->VOBJ && x.o.nkind == OK_SYMBOL)
+		typethrow("Cannot convert a Symbol to a number");
+	z := numval(toprim(curg, currr, x, "number"));
+	if(isnanx(z) || isinfx(z))
+		errthrow(E_RANGE, "invalid duration field");
+	if(mt != nil && z != mt->floor(z) && z != mt->ceil(z))
+		errthrow(E_RANGE, "non-integer duration field");
+	return z;
 }
 
 tdobjbig(v: JsRead->V, name: string): big
@@ -9633,6 +9819,20 @@ tdmktime(h: int, mi: int, se: int, ms: int, us: int, ns: int): JsRead->V
 tdmkdur(r: ref Dur): JsRead->V
 {
 	o := tdnew(TD_DURATION);
+	if(r.ovf != 0 && r.wn != nil){
+		o.tarr = array[12] of big;
+		o.tarr[10] = r.wn.limbs[0];
+		o.tarr[11] = r.wn.limbs[1];
+		markw := "+";
+		if(r.wn.neg != 0)
+			markw = "-";
+		o.tstr = "ovf" + markw +
+			sys->sprint("%d", r.rank);
+		o.ty = 0; o.tm = 0; o.td = 0; o.th = 0;
+		o.tmi = 0; o.ts = 0; o.tms = 0; o.tus = 0;
+		o.tns = 0; o.tbig = big 0;
+		return mkobj(o);
+	}
 	o.tarr = array[10] of big;
 	o.tarr[0]=r.y; o.tarr[1]=r.mo; o.tarr[2]=r.w;
 	o.tarr[3]=r.d; o.tarr[4]=r.h; o.tarr[5]=r.mi;
@@ -11097,6 +11297,124 @@ wbadd(a: ref JsRead->Big, b: ref JsRead->Big,
 }
 
 # narrow view of a wide value when it fits, else the truncated int64
+# split a wide value into base-1e9 limbs (a2,a1,a0)
+wblimbs9(g: ref JsRead->Big): (big, big, big)
+{
+	lo := g.limbs[0];
+	hi := g.limbs[1];
+	a0 := lo % big 1000000000;
+	a1 := (lo / big 1000000000) % big 1000000000;
+	a2 := hi;
+	return (a2, a1, a0);
+}
+
+wbbuild(neg: int, p: array of big): ref JsRead->Big
+{
+	lo := big 0;
+	hi := big 0;
+	for(i := 0; i < len p; i++){
+		v1 := lo / big 1000000000;
+		v0 := lo % big 1000000000;
+		lo = v0 * big 1000000000;
+		hi = hi * big 1000000000 + v1;
+		lo += p[i];
+		if(lo >= big 1000000000000000000){
+			lo -= big 1000000000000000000;
+			hi++;
+		}
+	}
+	return wbmk(neg, lo, hi);
+}
+
+wbmulbig(g: ref JsRead->Big, m: big): ref JsRead->Big
+{
+	(a2, a1, a0) := wblimbs9(g);
+	m1 := m / big 1000000000;
+	m0 := m % big 1000000000;
+	aa := array[3] of big;
+	aa[0] = a0; aa[1] = a1; aa[2] = a2;
+	bb := array[2] of big;
+	bb[0] = m0; bb[1] = m1;
+	prod := array[6] of big;
+	for(i := 0; i < 6; i++)
+		prod[i] = big 0;
+	for(i = 0; i < 3; i++)
+		for(j := 0; j < 2; j++)
+			prod[i+j] += aa[i] * bb[j];
+	carry := big 0;
+	for(i = 0; i < 6; i++){
+		t := prod[i] + carry;
+		prod[i] = t % big 1000000000;
+		carry = t / big 1000000000;
+	}
+	lo := prod[0] + prod[1] * big 1000000000;
+	hi := prod[2] + prod[3] * big 1000000000;
+	if(prod[4] != big 0)
+		hi += prod[4] * big 1000000000000000000;
+	return wbmk(g.neg, lo, hi);
+}
+
+wbfromrealint(v: real): ref JsRead->Big
+{
+	x := v;
+	if(x < 0.0)
+		x = -x;
+	# %.0f prints the exact decimal value of the integer double
+	s := sys->sprint("%.0f", x);
+	if(s == "" || s == "0")
+		return wbmk(0, big 0, big 0);
+	c0 := big 0;
+	c1 := big 0;
+	nd := 0;
+	for(i := len s - 1; i >= 0; i--){
+		c := s[i];
+		if(c < '0' || c > '9')
+			continue;
+		d := big int (c - '0');
+		if(nd < 18){
+			c0 += d * tdpow10(nd);
+		}else if(nd < 36){
+			c1 += d * tdpow10(nd - 18);
+		}else
+			errthrow(E_RANGE, "duration field out of range");
+		nd++;
+	}
+	g := wbmk(0, c0, c1);
+	if(v < 0.0)
+		g.neg = 1;
+	return g;
+}
+
+tdpow10(n: int): big
+{
+	v := big 1;
+	for(i := 0; i < n; i++)
+		v = v * big 10;
+	return v;
+}
+
+# divide by 1e9: returns (quotient wide, remainder big)
+wbdiv9(g: ref JsRead->Big): (ref JsRead->Big, big)
+{
+	lo := g.limbs[0];
+	hi := g.limbs[1];
+	qhi := hi / big 1000000000;
+	rhi := hi % big 1000000000;
+	qlo := rhi * big 1000000000 + lo / big 1000000000;
+	rem := lo % big 1000000000;
+	if(g.neg != 0 && rem != big 0){
+		# quotient is negative; adjust to keep a positive remainder
+		qlo = qlo + big 1;
+		if(qlo >= big 1000000000000000000){
+			qlo -= big 1000000000000000000;
+			qhi++;
+		}
+		rem = big 1000000000 - rem;
+	}
+	q := wbmk(g.neg, qlo, qhi);
+	return (q, rem);
+}
+
 wbtrunc(g: ref JsRead->Big): big
 {
 	lo := g.limbs[0];
@@ -19821,6 +20139,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 						dsmall = tdnormunit(ss);
 					}
 				}
+				if(o.tstr != "" && o.tstr[0] == 'o')
+					return mkstr(tddurstr(o));
 				return mkstr(tddurstr3(o, dfdig, dhasf,
 					dsmall, dmode));
 			}
@@ -20147,6 +20467,13 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 						tdrelparse(rel);
 				}
 				if(!cal){
+					if(da.ovf != 0 && da.wn != nil){
+						if(db.ovf == 0 || db.wn == nil)
+							return mkint(1);
+						return mkint(wbcmp(da.wn, db.wn));
+					}
+					if(db.ovf != 0 && db.wn != nil)
+						return mkint(-1);
 					na = tddurns(da);
 					nb = tddurns(db);
 				}else{
