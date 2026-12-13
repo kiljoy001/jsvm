@@ -169,11 +169,26 @@ lex(src: string): string
 	srcs = src;
 	i := 0;
 	nl := 0;
+	bol := 1;
 	n := len src;
 	while(i < n){
 		c := src[i];
+		# Unicode whitespace (src is indexed by code point here)
+		if(c == 16rA0 || c == 16rFEFF || c == 16r1680 ||
+		   (c >= 16r2000 && c <= 16r200A) || c == 16r202F ||
+		   c == 16r205F || c == 16r3000){
+			i++;
+			continue;
+		}
+		if(c == 16r2028 || c == 16r2029){
+			nl = 1;
+			bol = 1;
+			i++;
+			continue;
+		}
 		if(c == '\n' || c == '\r'){
 			nl = 1;
+			bol = 1;
 			i++;
 			continue;
 		}
@@ -181,6 +196,18 @@ lex(src: string): string
 			i++;
 			continue;
 		}
+		# Annex B HTML-like comments: <!-- anywhere, --> at line start
+		if(c == '<' && haspre(i, "<!--")){
+			while(i < n && src[i] != '\n')
+				i++;
+			continue;
+		}
+		if(c == '-' && bol != 0 && haspre(i, "-->")){
+			while(i < n && src[i] != '\n')
+				i++;
+			continue;
+		}
+		bol = 0;
 		if(c == '/' && haspre(i, "//")){
 			while(i < n && src[i] != '\n')
 				i++;
