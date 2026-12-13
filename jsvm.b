@@ -3962,6 +3962,8 @@ getprop(v: JsRead->V, name: string): JsRead->V
 			return mkint(o.off);
 		if(name == "maxByteLength")
 			return mkint(o.nelem);
+		if(name == "immutable")
+			return mkbool(o.tstr == "immutable");
 		if(name == "resizable")
 			return mkbool(o.refkind != 0 && o.tstr != "detached");
 		if(name == "detached")
@@ -24512,6 +24514,16 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(recv.tag != JsRead->VOBJ || recv.o.nkind != OK_DVIEW)
 			typethrow("not a DataView");
 		o := recv.o;
+		wantset9 := id == N_DV_SET8 || id == N_DV_SETB8 ||
+			id == N_DV_SET16 || id == N_DV_SETB16 ||
+			id == N_DV_SET32 || id == N_DV_SETB32 ||
+			id == N_DV_SETF32 || id == N_DV_SETF64 ||
+			id == N_DV_SETB64 || id == N_DV_SETF16 ||
+			id == N_DV_SETBI64 || id == N_DV_SETBU64;
+		if(wantset9 != 0 && o.pval.tag == JsRead->VOBJ &&
+		   o.pval.o.nkind == OK_ABUF &&
+		   o.pval.o.tstr == "immutable")
+			typethrow("ArrayBuffer is immutable");
 		at := toindex(argat(argv, 0), 0);
 		width := 1;
 		if(id == N_DV_GET16 || id == N_DV_SET16 ||
@@ -24564,10 +24576,14 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return mkint(v);
 		}
 		if(id == N_DV_SET8 || id == N_DV_SETB8){
-			v := int numval(toprim(g, rr, argat(argv, 1), "number"));
+			x8 := numval(toprim(g, rr, argat(argv, 1),
+				"number"));
+			if(isnanx(x8) || isinfx(x8))
+				x8 = 0.0;
+			b8 := real2big(x8);
 			if(db.tstr == "detached")
 				typethrow("ArrayBuffer is detached");
-			dvset(db, at2, 1, 1, big (v & 16rFF));
+			dvset(db, at2, 1, 1, b8 & big 16rFF);
 			return mkundef();
 		}
 		if(id == N_DV_GET16 || id == N_DV_GETB16){
@@ -24578,10 +24594,14 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return mkint(v);
 		}
 		if(id == N_DV_SET16 || id == N_DV_SETB16){
-			v := int numval(toprim(g, rr, argat(argv, 1), "number"));
+			x16v := numval(toprim(g, rr, argat(argv, 1),
+				"number"));
+			if(isnanx(x16v) || isinfx(x16v))
+				x16v = 0.0;
+			b16v := real2big(x16v);
 			if(db.tstr == "detached")
 				typethrow("ArrayBuffer is detached");
-			dvset(db, at2, 2, le, big (v & 16rFFFF));
+			dvset(db, at2, 2, le, b16v & big 16rFFFF);
 			return mkundef();
 		}
 		if(id == N_DV_GETF16)
@@ -24601,10 +24621,14 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return mkint(int (u & big 16rFFFFFFFF));
 		}
 		if(id == N_DV_SET32 || id == N_DV_SETB32){
-			v := int numval(toprim(g, rr, argat(argv, 1), "number"));
+			x32v := numval(toprim(g, rr, argat(argv, 1),
+				"number"));
+			if(isnanx(x32v) || isinfx(x32v))
+				x32v = 0.0;
+			b32v := real2big(x32v);
 			if(db.tstr == "detached")
 				typethrow("ArrayBuffer is detached");
-			dvset(db, at2, 4, le, big v & big 16rFFFFFFFF);
+			dvset(db, at2, 4, le, b32v & big 16rFFFFFFFF);
 			return mkundef();
 		}
 		if(id == N_DV_GETF32)
@@ -24628,8 +24652,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(id == N_DV_GETB64 || id == N_DV_GETBI64 ||
 		   id == N_DV_GETBU64){
 			u := dvget(db, at2, 8, le);
-			if(id == N_DV_GETBI64 && u >= (big 1 << 63))
-				u = u - (big 1 << 64);
+			# dvget already returns the two's complement reading of the
+			# eight bytes, which is the signed BigInt64 value
 			return mkbig(u);
 		}
 		if(id == N_DV_SETB64 || id == N_DV_SETBI64 ||
@@ -25037,6 +25061,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				errthrow(E_RANGE, "invalid ArrayBuffer length");
 			no := ref JsRead->Obj;
 			no.nkind = OK_ABUF;
+			if(id == N_ABUF_TRANSFERIMM)
+				no.tstr = "immutable";
 			no.off = n;
 			if(id == N_ABUF_TRANSFER)
 				no.nelem = bo.nelem;
@@ -25050,6 +25076,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			ncp := bo.off;
 			if(ncp > n)
 				ncp = n;
+			# the backing byte array may be lazily allocated
+			if(ncp > len bo.elems)
+				ncp = len bo.elems;
 			for(i5 := 0; i5 < ncp; i5++)
 				no.elems[i5] = bo.elems[i5];
 			for(i6 := ncp; i6 < n; i6++)
