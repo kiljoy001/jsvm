@@ -2563,8 +2563,25 @@ descof(v: JsRead->V): ref JsRead->Obj
 
 defpropsall(tgt: JsRead->V, pv: JsRead->V): int
 {
-	if(pv.tag != JsRead->VOBJ)
+	if(pv.tag == JsRead->VUNDEF || pv.tag == JsRead->VNULL)
 		typethrow("Properties must be an object");
+	if(pv.tag != JsRead->VOBJ)
+		pv = mkboxprim(pv);
+	if(pv.tag == JsRead->VOBJ && pv.o.nkind == OK_BOX &&
+	   pv.o.pval.tag == JsRead->VSTR){
+		# a boxed string exposes its characters as own enumerable keys
+		# in addition to any properties set on the wrapper
+		bp := pv.o.pval.s;
+		bo := ref JsRead->Obj;
+		bo.nkind = OK_PLAIN;
+		for(bi := 0; bi < pv.o.nprop; bi++)
+			setplain(bo, pv.o.props[bi].name,
+				pv.o.props[bi].val);
+		for(bi = 0; bi < len bp; bi++)
+			setplain(bo, sys->sprint("%d", bi),
+				mkstr(bp[bi:bi+1]));
+		pv = mkobj(bo);
+	}
 	for(i := 0; i < pv.o.nprop; i++){
 		nm := pv.o.props[i].name;
 		if((pv.o.props[i].flags & P_NONENUM) != 0)
@@ -3528,6 +3545,8 @@ getprop(v: JsRead->V, name: string): JsRead->V
 				return mkint(0);
 			if(o.tstr == "@@args")
 				return mkint(o.off);
+			if(o.takind != 0)
+				return mkint(talen(o));
 			return mkint(o.nelem);
 		}
 		if(o.tstr == "@@args" && name == "callee"){
@@ -3552,73 +3571,61 @@ getprop(v: JsRead->V, name: string): JsRead->V
 			return pv1;
 		}
 		if(name == "map")
-			return nat(name, N_ARR_MAP);
+			return tafn(nat(name, N_ARR_MAP), name);
 		if(name == "filter")
-			return nat(name, N_ARR_FILTER);
-		if(name == "push")
-			return nat(name, N_ARR_PUSH);
-		if(name == "pop")
-			return nat(name, N_ARR_POP);
+			return tafn(nat(name, N_ARR_FILTER), name);
 		if(name == "join")
-			return nat(name, N_ARR_JOIN);
+			return tafn(nat(name, N_ARR_JOIN), name);
 		if(name == "indexOf")
-			return nat(name, N_ARR_INDEXOF);
+			return tafn(nat(name, N_ARR_INDEXOF), name);
 		if(name == "slice")
-			return nat(name, N_ARR_SLICE);
+			return tafn(nat(name, N_ARR_SLICE), name);
 		if(name == "forEach")
-			return nat(name, N_ARR_FOREACH);
+			return tafn(nat(name, N_ARR_FOREACH), name);
 		if(name == "sort")
-			return nat(name, N_ARR_SORT);
+			return tafn(nat(name, N_ARR_SORT), name);
 		if(name == "reverse")
-			return nat(name, N_ARR_REVERSE);
-		if(name == "concat")
-			return nat(name, N_ARR_CONCAT);
+			return tafn(nat(name, N_ARR_REVERSE), name);
 		if(name == "includes")
-			return nat(name, N_ARR_INCLUDES);
+			return tafn(nat(name, N_ARR_INCLUDES), name);
 		if(name == "every")
-			return nat(name, N_ARR_EVERY);
+			return tafn(nat(name, N_ARR_EVERY), name);
 		if(name == "some")
-			return nat(name, N_ARR_SOME);
+			return tafn(nat(name, N_ARR_SOME), name);
 		if(name == "reduce")
-			return nat(name, N_ARR_REDUCE);
+			return tafn(nat(name, N_ARR_REDUCE), name);
 		if(name == "reduceRight")
-			return nat(name, N_ARR_REDUCER);
+			return tafn(nat(name, N_ARR_REDUCER), name);
 		if(name == "lastIndexOf")
-			return nat(name, N_ARR_LASTINDEX);
-		if(name == "shift")
-			return nat(name, N_ARR_SHIFT);
-		if(name == "unshift")
-			return nat(name, N_ARR_UNSHIFT);
-		if(name == "splice")
-			return nat(name, N_ARR_SPLICE);
+			return tafn(nat(name, N_ARR_LASTINDEX), name);
 		if(name == "fill")
-			return nat(name, N_ARR_FILL);
+			return tafn(nat(name, N_ARR_FILL), name);
 		if(name == "find")
-			return nat(name, N_ARR_FIND);
+			return tafn(nat(name, N_ARR_FIND), name);
 		if(name == "findIndex")
-			return nat(name, N_ARR_FINDINDEX);
+			return tafn(nat(name, N_ARR_FINDINDEX), name);
 		if(name == "copyWithin")
-			return nat(name, N_ARR_COPYWITHIN);
+			return tafn(nat(name, N_ARR_COPYWITHIN), name);
 		if(name == "at")
-			return nat(name, N_ARR_AT);
-		if(name == "flat")
-			return nat(name, N_ARR_FLAT);
-		if(name == "flatMap")
-			return nat(name, N_ARR_FLATMAP);
+			return tafn(nat(name, N_ARR_AT), name);
 		if(name == "entries")
-			return nat(name, N_ARR_ENTRIES);
+			return tafn(nat(name, N_ARR_ENTRIES), name);
 		if(name == "keys")
-			return nat(name, N_ARR_KEYS);
+			return tafn(nat(name, N_ARR_KEYS), name);
 		if(name == "values")
-			return nat(name, N_ARR_VALUES);
+			return tafn(nat(name, N_ARR_VALUES), name);
 		if(name == "findLast")
-			return nat(name, N_ARR_FINDLAST);
+			return tafn(nat(name, N_ARR_FINDLAST), name);
 		if(name == "findLastIndex")
-			return nat(name, N_ARR_FINDLASTIDX);
+			return tafn(nat(name, N_ARR_FINDLASTIDX), name);
 		if(name == "toSpliced")
-			return nat(name, N_ARR_TOSPLICED);
+			return tafn(nat(name, N_ARR_TOSPLICED), name);
 		if(name == "toReversed")
-			return nat(name, N_ARR_TOREVERSED);
+			return tafn(nat(name, N_ARR_TOREVERSED), name);
+		if(name == "toSorted")
+			return tafn(nat(name, N_ARR_TOSORTED), name);
+		if(name == "with")
+			return tafn(nat(name, N_ARR_WITH), name);
 		if(name == "toSorted")
 			return nat(name, N_ARR_TOSORTED);
 		if(name == "with")
@@ -6001,7 +6008,17 @@ callv(g: ref G, rr: ref JsRead->R, fv: JsRead->V, recv: JsRead->V, argv: array o
 			   recv.o.pval.o.nkind == OK_ABUF &&
 			   recv.o.pval.o.tstr == "detached")
 				typethrow("ArrayBuffer is detached");
-			return native(fv.o.off, g, rr, recv, argv);
+			oldtam := tamethod;
+			tamethod = 1;
+			{
+				trv := native(fv.o.off, g, rr, recv, argv);
+				tamethod = oldtam;
+				return trv;
+			} exception e {
+			* =>
+				tamethod = oldtam;
+				raise e;
+			}
 		}
 		nb := fv.o.nelem;
 		na := nb;
@@ -9391,6 +9408,7 @@ tdmonthcode_isL(v: JsRead->V): int
 
 tdreject: int;
 tdleapdefer: int;	# PlainTime.from applies leap-second overflow itself
+tamethod: int;		# calling a %TypedArray%.prototype method
 chn_year: array of int;
 chn_leap: array of int;
 chn_len: array of int;
@@ -17637,9 +17655,6 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		   tb.pval.o.nkind == OK_ABUF){
 			if(tb.pval.o.tstr == "detached")
 				typethrow("ArrayBuffer is detached");
-			if(tb.off + tb.nelem * tabytes(tb.takind) >
-			   tb.pval.o.off)
-				typethrow("out of bounds");
 		}
 	}
 	if(id == N_PRINT){
@@ -22740,7 +22755,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				idx := k;
 				if(id == N_ARR_REDUCER)
 					idx = n - 1 - k;
-				if(!tapresent(recv, sys->sprint("%d", idx)))
+				if((o.takind == 0 || tamethod == 0) &&
+				   !tapresent(recv, sys->sprint("%d", idx)))
 					continue;
 				vv9 := getindex(recv, mkint(idx));
 				if(!have){
@@ -24338,7 +24354,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		N_TA_GETLEN =>
 			if(det)
 				return mkint(0);
-			return mkint(tvo.nelem);
+			return mkint(talen(tvo));
 		N_TA_GETBYTELEN =>
 			if(det)
 				return mkint(0);
@@ -25869,6 +25885,19 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return mkobj(no);
 		}
 		ov := argat(argv, 0);
+		if(ov.tag == JsRead->VINT || ov.tag == JsRead->VREAL ||
+		   ov.tag == JsRead->VBOOL || ov.tag == JsRead->VSTR ||
+		   ov.tag == JsRead->VBIG){
+			if(id == N_OBJ_ISFROZEN || id == N_OBJ_ISSEALED ||
+			   id == N_OBJ_ISEXT)
+				return mkbool(1);
+			if(ov.tag != JsRead->VSTR &&
+			   (id == N_OBJ_NAMES || id == N_OBJ_OWNNAMES ||
+			    id == N_OBJ_KEYITER || id == N_OBJ_ENTRIES ||
+			    id == N_OBJ_VALUES || id == N_OBJ_PROTO ||
+			    id == N_OBJ_DESCS))
+				ov = mkboxprim(ov);
+		}
 		if(ov.tag == JsRead->VOBJ && ov.o.nkind == OK_GLOBAL){
 			if(id == N_OBJ_NAMES || id == N_OBJ_KEYITER ||
 			   id == N_OBJ_VALUES || id == N_OBJ_ENTRIES){
@@ -25938,17 +25967,32 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					return mkbool(1);
 				}
 				if(id == N_OBJ_ASSIGN){
+					if(ov.tag == JsRead->VUNDEF ||
+					   ov.tag == JsRead->VNULL)
+						typethrow("Cannot convert undefined or null to object");
+					boxed := mkboxprim(ov);
 					if(argv != nil)
 						for(k := 1; k < len argv; k++){
 							src := argv[k];
+							if(src.tag == JsRead->VUNDEF ||
+							   src.tag == JsRead->VNULL)
+								continue;
+							if(src.tag == JsRead->VSTR){
+								ss := src.s;
+								for(i := 0; i < len ss; i++)
+									setprop(boxed,
+									  sys->sprint("%d", i),
+									  mkstr(ss[i:i+1]));
+								continue;
+							}
 							if(src.tag != JsRead->VOBJ)
 								continue;
 							so := src.o;
-							for(i := 0; i < so.nprop; i++)
-								setprop(ov, so.props[i].name,
+							for(i = 0; i < so.nprop; i++)
+								setprop(boxed, so.props[i].name,
 									getprop(src, so.props[i].name));
 						}
-					return ov;
+					return boxed;
 				}
 			}
 			if(id == N_OBJ_DESC){
@@ -26277,8 +26321,34 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				return mkbool(0);
 			if(id == N_OBJ_FREEZE || id == N_OBJ_SEAL || id == N_OBJ_PREVENT)
 				return ov;
-			if(id == N_OBJ_ASSIGN)
-				return ov;
+			if(id == N_OBJ_ASSIGN){
+				if(ov.tag == JsRead->VUNDEF ||
+				   ov.tag == JsRead->VNULL)
+					typethrow("Cannot convert undefined or null to object");
+				boxed := mkboxprim(ov);
+				if(argv != nil)
+					for(k := 1; k < len argv; k++){
+						src := argv[k];
+						if(src.tag == JsRead->VUNDEF ||
+						   src.tag == JsRead->VNULL)
+							continue;
+						if(src.tag == JsRead->VSTR){
+							ss := src.s;
+							for(i := 0; i < len ss; i++)
+								setprop(boxed,
+								  sys->sprint("%d", i),
+								  mkstr(ss[i:i+1]));
+							continue;
+						}
+						if(src.tag != JsRead->VOBJ)
+							continue;
+						so := src.o;
+						for(i = 0; i < so.nprop; i++)
+							setprop(boxed, so.props[i].name,
+								getprop(src, so.props[i].name));
+					}
+				return boxed;
+			}
 			typethrow("Object operation on non-object");
 		}
 		o := ov.o;
@@ -26653,8 +26723,32 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(id == N_OBJ_ASSIGN){
 			if(argv == nil)
 				return ov;
+			oldst := curstrict;
+			curstrict = 1;
+			{
 			for(k = 1; k < len argv; k++){
 				src := argv[k];
+				if(src.tag == JsRead->VUNDEF ||
+				   src.tag == JsRead->VNULL)
+					continue;
+				if(src.tag == JsRead->VSTR){
+					ss := src.s;
+					for(i := 0; i < len ss; i++)
+						setprop(ov,
+						  sys->sprint("%d", i),
+						  mkstr(ss[i:i+1]));
+					continue;
+				}
+				if(src.tag == JsRead->VOBJ &&
+				   src.o.nkind == OK_BOX &&
+				   src.o.pval.tag == JsRead->VSTR){
+					ss := src.o.pval.s;
+					for(i := 0; i < len ss; i++)
+						setprop(ov,
+						  sys->sprint("%d", i),
+						  mkstr(ss[i:i+1]));
+					continue;
+				}
 				if(src.tag != JsRead->VOBJ)
 					continue;
 				so := src.o;
@@ -26663,8 +26757,16 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 						setindex(ov, mkint(i), so.elems[i]);
 				}else
 					for(i = 0; i < so.nprop; i++)
-						setprop(ov, so.props[i].name, getprop(src, so.props[i].name));
+						setprop(ov, so.props[i].name,
+							getprop(src,
+							 so.props[i].name));
 			}
+			} exception e {
+			* =>
+				curstrict = oldst;
+				raise e;
+			}
+			curstrict = oldst;
 			return ov;
 		}
 		if(id == N_OBJ_FROMENTRIES){
@@ -28285,7 +28387,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(st < 0)
 				st = 0;
 			for(i = st; i < n; i++){
-				if(!tapresent(recv, sys->sprint("%d", i)))
+				if((o.takind == 0 || tamethod == 0) &&
+				   !tapresent(recv, sys->sprint("%d", i)))
 					continue;
 				if(samezero(getindex(recv, mkint(i)), target))
 					return mkbool(1);
@@ -28534,6 +28637,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 	if(id == N_STRING || id == N_NUMBER || id == N_BOOLEAN){
 		pv: JsRead->V;
 		if(id == N_STRING){
+			if(argv == nil || len argv < 1)
+				pv = mkstr("");
+			else{
 			sv := argat(argv, 0);
 			if(sv.tag == JsRead->VOBJ &&
 			   sv.o.nkind == OK_SYMBOL){
@@ -28549,6 +28655,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				   sv.tag == JsRead->VFUNC)
 					sv = toprim(g, rr, sv, "string");
 				pv = mkstr(strval(sv));
+			}
 			}
 		}else if(id == N_NUMBER){
 			nv0 := argat(argv, 0);
@@ -30236,7 +30343,10 @@ agetv(v: JsRead->V, i: int): JsRead->V
 		return mkstr(v.s[i:i+1]);
 	if(v.tag == JsRead->VOBJ){
 		if(v.o.nkind == OK_LIST){
-			if(i >= 0 && i < v.o.nelem)
+			lim := v.o.nelem;
+			if(v.o.takind != 0)
+				lim = talen(v.o);
+			if(i >= 0 && i < lim)
 				return v.o.elems[i];
 			return mkundef();
 		}
@@ -31493,6 +31603,25 @@ hasprop(v: JsRead->V, name: string, depth: int): int
 	return 0;
 }
 
+# effective TypedArray length: out-of-bounds views have length 0, and
+# length-tracking views follow the buffer
+talen(o: ref JsRead->Obj): int
+{
+	if(o.takind == 0)
+		return o.nelem;
+	if(o.pval.tag != JsRead->VOBJ || o.pval.o.nkind != OK_ABUF)
+		return o.nelem;
+	av := o.pval.o.off - o.off;
+	if(av < 0)
+		av = 0;
+	cur := av / tabytes(o.takind);
+	if(o.etype == 1)
+		return cur;
+	if(o.off + o.nelem * tabytes(o.takind) > o.pval.o.off)
+		return 0;
+	return o.nelem;
+}
+
 # array-method index presence: typed arrays always visit their captured
 # length (elements read as undefined once the buffer is detached)
 tapresent(v: JsRead->V, name: string): int
@@ -31502,7 +31631,12 @@ tapresent(v: JsRead->V, name: string): int
 		i := arrayname(name);
 		if(i < 0)
 			return hasplain(v.o, name);
-		return i < v.o.nelem;
+		if(v.o.takind != 0 && v.o.pval.tag == JsRead->VOBJ &&
+		   v.o.pval.o.nkind == OK_ABUF &&
+		   v.o.pval.o.tstr == "detached")
+			# a buffer detached mid-iteration keeps the captured length
+			return i < v.o.nelem;
+		return i < talen(v.o);
 	}
 	return hasprop(v, name, 0);
 }
@@ -31542,7 +31676,8 @@ tavalidate(v: JsRead->V)
 	if(o.pval.tag == JsRead->VOBJ && o.pval.o.nkind == OK_ABUF){
 		if(o.pval.o.tstr == "detached")
 			typethrow("ArrayBuffer is detached");
-		if(o.off + o.nelem * tabytes(o.takind) > o.pval.o.off)
+		if(o.nelem != 0 &&
+		   o.off + o.nelem * tabytes(o.takind) > o.pval.o.off)
 			typethrow("typed array is out of bounds");
 	}
 }
