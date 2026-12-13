@@ -190,6 +190,7 @@ N_DV_GETB8, N_DV_SETB8, N_DV_GETB16, N_DV_SETB16, N_DV_GETB32, N_DV_SETB32,
 N_DV_GETB64, N_DV_SETB64, N_DV_GETF16, N_DV_SETF16,
 N_DV_GETBI64, N_DV_SETBI64, N_DV_GETBU64, N_DV_SETBU64,
 N_DIRECTEVAL, N_DYNGET, N_DYNSET, N_DYNDEF, N_FUNC_HASINSTANCE,
+N_PATREST, N_DYNVAR, N_DYNTYPEOF,
 N_PROPCOUNT, N_OBJ_DEFGETTER, N_OBJ_DEFSETTER, N_OBJ_LOOKGETTER,
 N_OBJ_LOOKSETTER, N_OBJ_PROTOACC, N_ENCODEURI, N_ENCODECOMP, N_DECODEURI,
 N_DECODECOMP, N_GISFINITE, N_GISNAN, N_CREATEREALM,
@@ -22937,6 +22938,12 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		nm := "";
 		if(argv != nil && len argv >= 1)
 			nm = propekey(argv[0]);
+		if(recv.tag == JsRead->VOBJ && recv.o.nkind == OK_GLOBAL){
+			if(curgobj != nil && hasplain(curgobj, nm))
+				return mkbool((pfget(curgobj, nm) &
+					P_NONENUM) == 0);
+			return mkbool(find(curg, nm) >= 0);
+		}
 		if(recv.tag == JsRead->VOBJ &&
 		   recv.o.nkind == OK_PROXY){
 			dsc := proxy_desc(recv, nm);
@@ -26498,10 +26505,12 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		}
 		if(ov.tag == JsRead->VOBJ && ov.o.nkind == OK_GLOBAL){
 			if(id == N_OBJ_NAMES || id == N_OBJ_KEYITER ||
-			   id == N_OBJ_VALUES || id == N_OBJ_ENTRIES){
+			   id == N_OBJ_VALUES || id == N_OBJ_ENTRIES ||
+			   id == N_OBJ_OWNNAMES){
 				out := newlist();
 				for(i = 0; i < g.n; i++){
-					if(id == N_OBJ_NAMES || id == N_OBJ_KEYITER)
+					if(id == N_OBJ_NAMES || id == N_OBJ_KEYITER ||
+					   id == N_OBJ_OWNNAMES)
 						listpush(out, mkstr(g.names[i]));
 					else if(id == N_OBJ_VALUES)
 						listpush(out, g.vals[i]);
@@ -26595,6 +26604,19 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			}
 			if(id == N_OBJ_DESC){
 				kn := propekey(argat(argv, 1));
+				if(curgobj != nil && hasplain(curgobj, kn)){
+					fl := pfget(curgobj, kn);
+					dd := ref JsRead->Obj;
+					dd.nkind = OK_PLAIN;
+					setplain(dd, "value", getplain(curgobj, kn));
+					setplain(dd, "writable",
+						mkbool((fl & P_NONWRITE) == 0));
+					setplain(dd, "enumerable",
+						mkbool((fl & P_NONENUM) == 0));
+					setplain(dd, "configurable",
+						mkbool((fl & P_NONCONF) == 0));
+					return mkobj(dd);
+				}
 				gi := find(g, kn);
 				if(gi < 0){
 					gv := getg(g, kn);
@@ -26612,8 +26634,12 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				d.nkind = OK_PLAIN;
 				setplain(d, "value", g.vals[gi]);
 				setplain(d, "writable", mkbool(1));
-				setplain(d, "enumerable", mkbool(0));
-				setplain(d, "configurable", mkbool(1));
+				setplain(d, "enumerable", mkbool(1));
+				cf := 0;
+				for(k := 0; k < len annexgnames; k++)
+					if(annexgnames[k] == kn)
+						cf = 1;
+				setplain(d, "configurable", mkbool(cf));
 				return mkobj(d);
 			}
 			if(id == N_OBJ_PROTO || id == N_OBJ_SETPROTO)
@@ -27053,6 +27079,33 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		}
 		if(id == N_OBJ_DESC){
 			kn := propekey(argat(argv, 1));
+			if(ov.tag == JsRead->VOBJ && ov.o.nkind == OK_GLOBAL){
+				dv := ref JsRead->Obj;
+				dv.nkind = OK_PLAIN;
+				if(hasplain(ov.o, kn)){
+					fl := pfget(ov.o, kn);
+					setplain(dv, "value", getplain(ov.o, kn));
+					setplain(dv, "writable",
+						mkbool((fl & P_NONWRITE) == 0));
+					setplain(dv, "enumerable",
+						mkbool((fl & P_NONENUM) == 0));
+					setplain(dv, "configurable",
+						mkbool((fl & P_NONCONF) == 0));
+					return mkobj(dv);
+				}
+				gi := find(curg, kn);
+				if(gi < 0)
+					return mkundef();
+				setplain(dv, "value", curg.vals[gi]);
+				setplain(dv, "writable", mkbool(1));
+				setplain(dv, "enumerable", mkbool(1));
+				cf := 0;
+				for(k := 0; k < len annexgnames; k++)
+					if(annexgnames[k] == kn)
+						cf = 1;
+				setplain(dv, "configurable", mkbool(cf));
+				return mkobj(dv);
+			}
 			if(ov.tag == VNATIVE && ov.b == N_PROXY_CTOR &&
 			   kn == "prototype")
 				return mkundef();
@@ -27412,6 +27465,13 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					typethrow("Cannot define property");
 				return argv[0];
 			}
+			if(argv[0].o.nkind == OK_GLOBAL){
+				# the global object's properties live in the global table
+				if(dhas(dsc, "value"))
+					setg(curg, key, dget(dsc, "value"));
+				defpropobj(argv[0].o, key, dsc);
+				return argv[0];
+			}
 			if(defpropobj(argv[0].o, key, dsc) == 0)
 				typethrow("Cannot define property");
 			return argv[0];
@@ -27479,6 +27539,71 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		rv := doeval(g, rr, argv[0].s, mode, recv);
 		return rv;
 	}
+	if(id == N_PATREST){
+		v := argat(argv, 0);
+		st := 0;
+		if(argv != nil && len argv >= 2)
+			st = tointarg(argv[1], 0);
+		if(st < 0)
+			st = 0;
+		out := newlist();
+		if(v.tag == JsRead->VOBJ && v.o.nkind == OK_LIST)
+			for(i := st; i < v.o.nelem; i++)
+				listpush(out, v.o.elems[i]);
+		else if(v.tag == JsRead->VSTR)
+			for(i = st; i < len v.s; i++)
+				listpush(out, mkstr(v.s[i:i+1]));
+		return mkobj(out);
+	}
+	if(id == N_DYNVAR){
+		# Annex B eval instantiation: create the var binding only if absent
+		nm := "";
+		if(argv != nil && len argv >= 1)
+			nm = propekey(argv[0]);
+		if(nm == "")
+			return mkundef();
+		if(dynfind(evalparent, nm) >= 0)
+			return mkundef();
+		if(evalparent != nil && evalparent.f != rootfunc){
+			# function code: the binding lives in a per-call dynamic env
+			if(evalparent.dynenv == nil){
+				de := ref JsRead->Obj;
+				de.nkind = OK_PLAIN;
+				evalparent.dynenv = de;
+			}
+			if(!hasplain(evalparent.dynenv, nm))
+				setplain(evalparent.dynenv, nm, mkundef());
+			return mkundef();
+		}
+		if(find(g, nm) >= 0)
+			return mkundef();
+		setg(g, nm, mkundef());
+		na := array[len annexgnames + 1] of string;
+		for(k := 0; k < len annexgnames; k++)
+			na[k] = annexgnames[k];
+		na[len annexgnames] = nm;
+		annexgnames = na;
+		return mkundef();
+	}
+	if(id == N_DYNTYPEOF){
+		# resolve like __dynget but yield undefined for a missing name
+		nm := "";
+		if(argv != nil && len argv >= 1)
+			nm = propekey(argv[0]);
+		idx := dynfind(evalparent, nm);
+		if(idx >= 0){
+			if(idx < evalparent.f.nargs)
+				return argget(evalparent, idx);
+			return locget(evalparent, idx);
+		}
+		if(evalparent != nil && evalparent.dynenv != nil &&
+		   hasplain(evalparent.dynenv, nm))
+			return getplain(evalparent.dynenv, nm);
+		gi := find(g, nm);
+		if(gi >= 0)
+			return g.vals[gi];
+		return mkundef();
+	}
 	if(id == N_DYNGET){
 		nm := "";
 		if(argv != nil && len argv >= 1)
@@ -27489,6 +27614,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				return argget(evalparent, idx);
 			return locget(evalparent, idx);
 		}
+		if(evalparent != nil && evalparent.dynenv != nil &&
+		   hasplain(evalparent.dynenv, nm))
+			return getplain(evalparent.dynenv, nm);
 		gi := find(g, nm);
 		if(gi < 0){
 			throwval = mkerr(E_REF, nm + " is not defined");
@@ -27510,11 +27638,15 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			else
 				locset(evalparent, idx, v);
 		}else{
-			if(id == N_DYNSET && dynstrict != 0 && find(g, nm) < 0){
+			if(evalparent != nil && evalparent.dynenv != nil &&
+			   hasplain(evalparent.dynenv, nm))
+				setplain(evalparent.dynenv, nm, v);
+			else if(id == N_DYNSET && dynstrict != 0 &&
+			   find(g, nm) < 0){
 				throwval = mkerr(E_REF, nm + " is not defined");
 				raise "js: throw";
-			}
-			setg(g, nm, v);
+			}else
+				setg(g, nm, v);
 		}
 		return v;
 	}
@@ -30640,11 +30772,14 @@ Frame: adt {
 	genv:	JsRead->V;
 	catchsp:	array of int;
 	catchpc:	array of int;
+	dynenv:	ref JsRead->Obj;
 };
 
 curfr: ref Frame;
 evalparent: ref Frame;
 dynstrict: int;
+rootfunc: ref JsRead->Func;
+annexgnames: array of string;
 
 pushv(fr: ref Frame, v: JsRead->V)
 {
@@ -37780,6 +37915,9 @@ if(root.tag != JsRead->VFUNC){
 	setg(g, "__tdz", mkobj(tdzobj));
 	setg(g, "__dynset", mknative(N_DYNSET));
 	setg(g, "__dyndef", mknative(N_DYNDEF));
+	setg(g, "__rest", mknative(N_PATREST));
+	setg(g, "__dynvar", mknative(N_DYNVAR));
+	setg(g, "__dyntypeof", mknative(N_DYNTYPEOF));
 	no := getnatprop(N_NUMBER);
 	nconst := array[] of {"MAX_VALUE", "MIN_VALUE", "EPSILON",
 		"MAX_SAFE_INTEGER", "MIN_SAFE_INTEGER", "POSITIVE_INFINITY",
@@ -37994,6 +38132,7 @@ if(root.tag != JsRead->VFUNC){
 	# failed test is a normal exit with a marker (and emu shuts down)
 	{
 		v: JsRead->V;
+		rootfunc = root.f;
 		if(rootm != nil){
 			rsi := registerroot(rootm);
 			re := rootenv(rootm);
@@ -38005,8 +38144,7 @@ if(root.tag != JsRead->VFUNC){
 				moddone[rsi] = 1;
 			}
 		}else
-			v = run(g, rr, root.f, nil, mkundef(), nil);
-		if(!quiet && (v.tag == JsRead->VINT || v.tag == JsRead->VREAL ||
+			v = run(g, rr, root.f, nil, mkundef(), nil);		if(!quiet && (v.tag == JsRead->VINT || v.tag == JsRead->VREAL ||
 		   v.tag == JsRead->VSTR || v.tag == JsRead->VBOOL))
 			printv(v);
 		for(;;){

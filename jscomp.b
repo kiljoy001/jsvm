@@ -35,7 +35,7 @@ NK_DOWHILE, NK_FOR, NK_FORIN, NK_BLOCK, NK_RETURN, NK_BREAK,
 NK_CONTINUE, NK_THROW, NK_TRY, NK_EMPTY, NK_PROGRAM, NK_SWITCH,
 NK_CASE, NK_LABEL, NK_DIMPORT, NK_ARROW, NK_CLASS, NK_CELT,
 NK_CLASSDECL, NK_SUPERCALL, NK_FIELDINIT, NK_GETTHIS,
-NK_SUPER, NK_NEWTARGET, NK_PRIVMEMBER: con iota;
+NK_SUPER, NK_NEWTARGET, NK_PRIVMEMBER, NK_REST: con iota;
 
 Node: adt {
 	k:	int;
@@ -107,6 +107,19 @@ srcs: string;
 # 0x100 super.prop, 0x200 arguments
 evallow: int;
 evalinit: int;
+forceRename: int;
+annexnames: array of string;
+topnames: array of string;
+nbfn: int;
+ncatch: int;
+catchOrig: array of string;
+catchHidden: array of string;
+catchStart: array of int;
+catchN: array of int;
+blkOrig: array of string;
+blkHidden: array of string;
+blkStart: array of int;
+blkN: array of int;
 classdepth: int;
 noin: int;
 evalhomev: JsRead->V;
@@ -606,7 +619,7 @@ parseStatement(): ref Node
 		if(tp + 1 < ntok && toks[tp+1].k == TK_PUNC && toks[tp+1].s == ":"){
 			lab := t.s;
 			tp += 2;
-			body := parseStatement();
+			body := wrapDecl(parseStatement());
 			n := mknode(NK_LABEL);
 			n.s = lab;
 			n.a = body;
@@ -628,6 +641,22 @@ parseVar(kind: string): ref Node
 	n.kids = nil;
 	n.n = 0;
 	for(;;){
+		if(punc("[") || punc("{")){
+			pat := parseBindingPattern();
+			if(perr != "") return n;
+			d := mknode(NK_DECL);
+			d.s = "";
+			d.a = pat;
+			if(eatp("="))
+				d.b = parseAssign();
+			else
+				perr = "SyntaxError: missing initializer in destructuring declaration";
+			n.kids = listadd(n.kids, n.n, d);
+			n.n++;
+			if(!eatp(","))
+				break;
+			continue;
+		}
 		name := expectid();
 		if(perr != "") return n;
 		if(kwd(name))
@@ -675,17 +704,210 @@ parseParams(): (ref Node, array of ref Node)
 			tp++;
 			# rest parameter is not represented specially yet
 		}
-		name := expectid();
-		if(perr != "") break;
-		if(kwd(name))
-			perr = "SyntaxError: reserved word as identifier";
-		params = listadd(params, np, mkid(name));
+		p := parseBindingTarget();
+		if(p == nil || perr != "")
+			break;
+		if(p.k == NK_IDENT){
+			if(kwd(p.s))
+				perr = "SyntaxError: reserved word as identifier";
+			params = listadd(params, np, p);
+		}else if(p.k == NK_ASSIGN && p.a != nil && p.a.k == NK_IDENT){
+			id := p.a;
+			id.a = p;
+			params = listadd(params, np, id);
+		}else{
+			syn := mkid("$parg" + sys->sprint("%d", np));
+			syn.a = p;
+			params = listadd(params, np, syn);
+		}
 		np++;
 		if(!eatp(","))
 			break;
 	}
 	expectp(")");
 	return (nil, params);
+}
+
+# ---------------- binding patterns ----------------
+
+# A binding pattern is an NK_ARRAY or NK_OBJECT node with iv = 1. Array
+# elements are nil (elision), a binding target, NK_ASSIGN (target with
+# default) or NK_REST; object properties are NK_PROP with .s = key and
+# .a = target (or NK_REST with .s = "...").
+parseBindingPattern(): ref Node
+{
+	if(punc("[")){
+		tp++;
+		n := mknode(NK_ARRAY);
+		n.iv = 1;
+		n.kids = nil;
+		n.n = 0;
+		while(perr == "" && tp < ntok && !punc("]")){
+			if(punc(",")){
+				n.kids = listadd(n.kids, n.n, nil);
+				n.n++;
+				tp++;
+				continue;
+			}
+			if(punc("...")){
+				tp++;
+				r := mknode(NK_REST);
+				r.a = parseBindingTarget();
+				n.kids = listadd(n.kids, n.n, r);
+				n.n++;
+				break;
+			}
+			n.kids = listadd(n.kids, n.n, parseBindingTarget());
+			n.n++;
+			if(!eatp(","))
+				break;
+		}
+		expectp("]");
+		return n;
+	}
+	if(punc("{")){
+		tp++;
+		n := mknode(NK_OBJECT);
+		n.iv = 1;
+		n.kids = nil;
+		n.n = 0;
+		while(perr == "" && tp < ntok && !punc("}")){
+			if(punc("...")){
+				tp++;
+				p := mknode(NK_PROP);
+				p.s = "...";
+				p.a = parseBindingTarget();
+				n.kids = listadd(n.kids, n.n, p);
+				n.n++;
+				break;
+			}
+			key := "";
+			if(cur().k == TK_ID || cur().k == TK_STR ||
+			   cur().k == TK_NUM){
+				key = cur().s;
+				tp++;
+			}else{
+				perr = "expected property name";
+				break;
+			}
+			p := mknode(NK_PROP);
+			p.s = key;
+			if(eatp(":"))
+				p.a = parseBindingTarget();
+			else{
+				if(kwd(key))
+					perr = "SyntaxError: reserved word as identifier";
+				id := mkid(key);
+				if(eatp("=")){
+					as := mknode(NK_ASSIGN);
+					as.s = "=";
+					as.a = id;
+					as.b = parseAssign();
+					p.a = as;
+				}else
+					p.a = id;
+			}
+			n.kids = listadd(n.kids, n.n, p);
+			n.n++;
+			if(!eatp(","))
+				break;
+		}
+		expectp("}");
+		return n;
+	}
+	return nil;
+}
+
+parseBindingTarget(): ref Node
+{
+	p := parseBindingPattern();
+	if(p != nil)
+		return p;
+	name := expectid();
+	if(perr != "")
+		return mkid("");
+	if(kwd(name))
+		perr = "SyntaxError: reserved word as identifier";
+	t := mkid(name);
+	if(eatp("=")){
+		as := mknode(NK_ASSIGN);
+		as.s = "=";
+		as.a = t;
+		as.b = parseAssign();
+		return as;
+	}
+	return t;
+}
+
+# add every bound name of a pattern to the function's locals
+collectPat(c: ref CC, n: ref Node)
+{
+	if(n == nil)
+		return;
+	case n.k {
+	NK_IDENT =>
+		if(n.s != "")
+			addvar(c, n.s);
+	NK_ARRAY =>
+		for(i := 0; i < n.n; i++)
+			if(n.kids[i] != nil)
+				collectPat(c, n.kids[i]);
+	NK_OBJECT =>
+		for(i := 0; i < n.n; i++)
+			if(n.kids[i] != nil)
+				collectPat(c, n.kids[i].a);
+	NK_PROP =>
+		collectPat(c, n.a);
+	NK_ASSIGN or NK_REST =>
+		collectPat(c, n.a);
+	}
+}
+
+# mark a parsed literal as an assignment pattern, rejecting invalid targets
+toPat(n: ref Node): int
+{
+	if(n == nil)
+		return 0;
+	case n.k {
+	NK_IDENT or NK_MEMBER or NK_INDEX =>
+		return 1;
+	NK_ASSIGN =>
+		if(n.s != "=")
+			return 0;
+		return toPat(n.a);
+	NK_ARRAY =>
+		for(i := 0; i < n.n; i++){
+			if(n.kids[i] == nil)
+				continue;
+			if(!toPat(n.kids[i]))
+				return 0;
+		}
+		n.iv = 1;
+		return 1;
+	NK_OBJECT =>
+		for(i := 0; i < n.n; i++){
+			p := n.kids[i];
+			if(p == nil || p.k != NK_PROP)
+				return 0;
+			if(p.s == "...")
+				return 0;
+			if(p.b != nil)
+				return 0;
+			if(!toPat(p.a))
+				return 0;
+		}
+		n.iv = 1;
+		return 1;
+	}
+	return 0;
+}
+
+# create a scratch local for pattern destructuring
+newtemp(c: ref CC): int
+{
+	idx := addvar(c, " <pat" + sys->sprint("%d", c.ntmp) + ">");
+	c.ntmp++;
+	return idx;
 }
 
 # class body element kinds (NK_CELT.iv)
@@ -846,6 +1068,20 @@ parseClass(): ref Node
 	return n;
 }
 
+# a function declaration in a single-statement position (if/else/loop body,
+# label, case clause) is block-level for Annex B purposes
+wrapDecl(s: ref Node): ref Node
+{
+	if(s != nil && s.k == NK_FUNCDECL){
+		b := mknode(NK_BLOCK);
+		b.kids = nil;
+		b.kids = listadd(b.kids, 0, s);
+		b.n = 1;
+		return b;
+	}
+	return s;
+}
+
 parseIf(): ref Node
 {
 	tp++;
@@ -853,10 +1089,10 @@ parseIf(): ref Node
 	n := mknode(NK_IF);
 	n.a = parseExpr();
 	expectp(")");
-	n.b = parseStatement();
+	n.b = wrapDecl(parseStatement());
 	if(ideq("else")){
 		tp++;
-		n.c = parseStatement();
+		n.c = wrapDecl(parseStatement());
 	}
 	return n;
 }
@@ -868,7 +1104,7 @@ parseWhile(): ref Node
 	n := mknode(NK_WHILE);
 	n.a = parseExpr();
 	expectp(")");
-	n.b = parseStatement();
+	n.b = wrapDecl(parseStatement());
 	return n;
 }
 
@@ -876,7 +1112,7 @@ parseDoWhile(): ref Node
 {
 	tp++;
 	n := mknode(NK_DOWHILE);
-	n.b = parseStatement();
+	n.b = wrapDecl(parseStatement());
 	if(!ideq("while")){
 		perr = "expected while";
 		return n;
@@ -908,6 +1144,18 @@ parseFor(): ref Node
 		vn.kids = nil;
 		vn.n = 0;
 		for(;;){
+			if(punc("[") || punc("{")){
+				pat := parseBindingPattern();
+				if(perr != "") return n;
+				d := mknode(NK_DECL);
+				d.s = "";
+				d.a = pat;
+				vn.kids = listadd(vn.kids, vn.n, d);
+				vn.n++;
+				if(!eatp(","))
+					break;
+				continue;
+			}
 			name := expectid();
 			if(kwd(name))
 				perr = "SyntaxError: reserved word as identifier";
@@ -931,7 +1179,7 @@ parseFor(): ref Node
 			tp++;
 			n.b = parseExpr();
 			expectp(")");
-			n.d = parseStatement();
+			n.d = wrapDecl(parseStatement());
 			n.s = op;
 			n.k = NK_FORIN;
 			return n;
@@ -947,7 +1195,7 @@ parseFor(): ref Node
 			tp++;
 			n.b = parseExpr();
 			expectp(")");
-			n.d = parseStatement();
+			n.d = wrapDecl(parseStatement());
 			n.a = e;
 			n.s = op;
 			n.k = NK_FORIN;
@@ -962,7 +1210,7 @@ parseFor(): ref Node
 	if(!punc(")"))
 		n.c = parseExpr();
 	expectp(")");
-	n.d = parseStatement();
+	n.d = wrapDecl(parseStatement());
 	return n;
 }
 
@@ -1006,9 +1254,31 @@ parseTry(): ref Node
 	if(ideq("catch")){
 		tp++;
 		if(eatp("(")){
-			n.s = expectid();
-			if(kwd(n.s))
-				perr = "SyntaxError: reserved word as identifier";
+			if(punc("[") || punc("{")){
+				id := len catchStart;
+				nk := array[id + 1] of int;
+				for(i := 0; i < id; i++)
+					nk[i] = catchStart[i];
+				nk[id] = len catchOrig;
+				catchStart = nk;
+				nn := array[id + 1] of int;
+				for(i = 0; i < id; i++)
+					nn[i] = catchN[i];
+				nn[id] = 0;
+				catchN = nn;
+				n.d = parseBindingPattern();
+				renameCatchPat(n.d, id);
+				n.iv = id;
+			}else{
+				orig := expectid();
+				if(kwd(orig))
+					perr = "SyntaxError: reserved word as identifier";
+				# the catch parameter is block-scoped: keep it in a
+				# hidden local and alias the name inside the block
+				n.s = "$ce" + sys->sprint("%d", ncatch);
+				ncatch++;
+				n.d = mkid(orig);
+			}
 			expectp(")");
 		}
 		n.b = parseBlock();
@@ -1047,7 +1317,7 @@ parseSwitch(): ref Node
 		c.kids = nil;
 		c.n = 0;
 		while(tp < ntok && !punc("}") && !ideq("case") && !ideq("default")){
-			s := parseStatement();
+			s := wrapDecl(parseStatement());
 			if(s != nil){
 				c.kids = listadd(c.kids, c.n, s);
 				c.n++;
@@ -1116,11 +1386,16 @@ parseAssign(): ref Node
 			perr = "SyntaxError: line terminator before =>";
 		tp++;
 		params: array of ref Node = nil;
-		if(left.k != NK_IDENT){
+		if((left.k == NK_ARRAY || left.k == NK_OBJECT) &&
+		   toPat(left)){
+			syn := mkid("$parg0");
+			syn.a = left;
+			params = listadd(params, 0, syn);
+		}else if(left.k != NK_IDENT){
 			perr = "invalid arrow parameter";
 			return left;
-		}
-		params = listadd(params, 0, left);
+		}else
+			params = listadd(params, 0, left);
 		body: ref Node;
 		isexpr := 1;
 		if(punc("{")){
@@ -1139,6 +1414,14 @@ parseAssign(): ref Node
 	n.s = op;
 	n.a = left;
 	n.b = right;
+	if(op == "=" && (left.k == NK_ARRAY || left.k == NK_OBJECT)){
+		# an array/object literal on the left of = is a pattern
+		if(!toPat(left)){
+			perr = "invalid assignment target";
+			return n;
+		}
+		n.iv = 1;
+	}
 	return n;
 }
 
@@ -1585,6 +1868,10 @@ CC: adt {
 	pnames:	array of string;
 	pkinds:	array of int;
 	np:	int;
+	ntmp:	int;
+	aliasFrom: array of string;
+	aliasTo: array of string;
+	nalias: int;
 };
 
 ccnew(parent: ref CC): ref CC
@@ -1723,6 +2010,12 @@ addparam(c: ref CC, name: string): int
 # resolve finds an identifier: 0 global, 1 arg, 2 local, 3 closure, 4 dynamic
 resolve(c: ref CC, name: string): (int, int)
 {
+	# block-scoped names are renamed to a hidden local in this unit; aliases
+	# of enclosing units are resolved through the normal parent recursion so
+	# that closures are created correctly
+	for(j := c.nalias - 1; j >= 0; j--)
+		if(c.aliasFrom[j] == name)
+			return resolve(c, c.aliasTo[j]);
 	for(i := 0; i < c.nparam; i++)
 		if(c.params[i] == name)
 			return (1, i);
@@ -1731,7 +2024,7 @@ resolve(c: ref CC, name: string): (int, int)
 			return (2, i);
 	for(i = 0; i < c.ncl; i++)
 		if(c.clos[i] == name)
-			return (3, c.closidx[i]);
+			return (3, i);
 	if(c.parent != nil){
 		(k, idx) := resolve(c.parent, name);
 		if(k == 1){
@@ -1756,7 +2049,7 @@ addclose(c: ref CC, name: string, idx: int, isarg: int): int
 {
 	for(i := 0; i < c.ncl; i++)
 		if(c.clos[i] == name)
-			return c.closidx[i];
+			return i;
 	na := array[c.ncl + 1] of string;
 	ni := array[c.ncl + 1] of int;
 	nf := array[c.ncl + 1] of int;
@@ -1785,6 +2078,12 @@ collectDecls(c: ref CC, n: ref Node)
 	NK_VAR =>
 		for(i := 0; i < n.n; i++)
 			if(n.kids[i] != nil){
+				if(n.kids[i].a != nil &&
+				   (n.kids[i].a.k == NK_ARRAY ||
+				    n.kids[i].a.k == NK_OBJECT)){
+					collectPat(c, n.kids[i].a);
+					continue;
+				}
 				addvar(c, n.kids[i].s);
 				if(n.s != "var")
 					marklex(c, n.kids[i].s);
@@ -1812,6 +2111,10 @@ collectDecls(c: ref CC, n: ref Node)
 		collectDecls(c, n.a);
 		collectDecls(c, n.b);
 		collectDecls(c, n.c);
+		if(n.d != nil && (n.d.k == NK_ARRAY || n.d.k == NK_OBJECT))
+			collectPat(c, n.d);
+		else if(n.s != "")
+			addvar(c, n.s);
 	NK_LABEL =>
 		collectDecls(c, n.a);
 	NK_SWITCH =>
@@ -1909,6 +2212,219 @@ addname(names: array of string, n: int, x: string): array of string
 		na[i] = names[i];
 	na[n] = x;
 	return na;
+}
+
+# ---------------- Annex B eval block functions ----------------
+
+# lexical names declared directly by a statement list (Program excludes
+# function declarations: those are var-scoped at the top level)
+lexNames(n: ref Node, isprog: int): array of string
+{
+	out: array of string;
+	for(i := 0; i < n.n; i++){
+		k := n.kids[i];
+		if(k == nil)
+			continue;
+		if(k.k == NK_VAR && k.s != "var"){
+			for(j := 0; j < k.n; j++)
+				if(k.kids[j] != nil){
+					if(k.kids[j].a != nil &&
+					   (k.kids[j].a.k == NK_ARRAY ||
+					    k.kids[j].a.k == NK_OBJECT)){
+						out = patNames(out, k.kids[j].a);
+					}else
+						out = addname(out, len out,
+							k.kids[j].s);
+				}
+		}else if(k.k == NK_CLASSDECL)
+			out = addname(out, len out, k.s);
+		else if(k.k == NK_FUNCDECL && isprog == 0){
+			nm0 := k.s;
+			if(k.d != nil)
+				nm0 = k.d.s;
+			out = addname(out, len out, nm0);
+		}
+	}
+	return out;
+}
+
+patNames(out: array of string, pat: ref Node): array of string
+{
+	if(pat == nil)
+		return out;
+	case pat.k {
+	NK_IDENT =>
+		out = addname(out, len out, pat.s);
+	NK_ARRAY =>
+		for(i := 0; i < pat.n; i++)
+			if(pat.kids[i] != nil)
+				out = patNames(out, pat.kids[i]);
+	NK_OBJECT =>
+		for(i := 0; i < pat.n; i++)
+			if(pat.kids[i] != nil)
+				out = patNames(out, pat.kids[i].a);
+	NK_ASSIGN or NK_REST or NK_PROP =>
+		out = patNames(out, pat.a);
+	}
+	return out;
+}
+
+# names declared by a declaration node (any kind), including patterns
+declNames(d: ref Node, out: array of string): array of string
+{
+	if(d == nil)
+		return out;
+	for(j := 0; j < d.n; j++){
+		if(d.kids[j] == nil)
+			continue;
+		if(d.kids[j].a != nil &&
+		   (d.kids[j].a.k == NK_ARRAY || d.kids[j].a.k == NK_OBJECT))
+			out = patNames(out, d.kids[j].a);
+		else if(d.kids[j].s != "")
+			out = addname(out, len out, d.kids[j].s);
+	}
+	return out;
+}
+
+# lexical names declared by the case clauses of a switch (CaseBlock scope)
+caseLexNames(sw: ref Node): array of string
+{
+	out: array of string;
+	for(i := 0; i < sw.n; i++){
+		c := sw.kids[i];
+		if(c == nil)
+			continue;
+		for(j := 0; j < c.n; j++){
+			k := c.kids[j];
+			if(k == nil)
+				continue;
+			if(k.k == NK_VAR && k.s != "var")
+				out = declNames(k, out);
+			else if(k.k == NK_CLASSDECL)
+				out = addname(out, len out, k.s);
+			else if(k.k == NK_FUNCDECL){
+				nmk := k.s;
+				if(k.d != nil)
+					nmk = k.d.s;
+				out = addname(out, len out, nmk);
+			}
+		}
+	}
+	return out;
+}
+
+annexScan(n: ref Node, anc: array of string, cats: array of string)
+{
+	if(n == nil)
+		return;
+	case n.k {
+	NK_BLOCK =>
+		# direct block-level function declarations are candidates
+		for(a1 := 0; a1 < n.n; a1++){
+			k := n.kids[a1];
+			if(k != nil && k.k == NK_FUNCDECL && k.d == nil){
+				orig := k.s;
+				conf := 0;
+				for(a2 := 0; a2 < len anc; a2++)
+					if(anc[a2] == orig)
+						conf = 1;
+				for(a3 := 0; a3 < len cats; a3++)
+					if(cats[a3] == orig)
+						conf = 1;
+				if(conf == 0){
+					k.iv = 1;
+					annexnames = addname(annexnames,
+						len annexnames, orig);
+					# a top-level declaration of the same name
+					# shares the binding: keep the plain name
+					shared := 0;
+					for(a9 := 0; a9 < len topnames; a9++)
+						if(topnames[a9] == orig)
+							shared = 1;
+					if(shared != 0)
+						continue;
+				}
+				k.d = mkid(orig);
+				k.s = "$bf" + sys->sprint("%d", nbfn);
+				nbfn++;
+			}
+		}
+		deep := anc;
+		lns := lexNames(n, 0);
+		for(a4 := 0; a4 < len lns; a4++)
+			deep = addname(deep, len deep, lns[a4]);
+		for(a5 := 0; a5 < n.n; a5++)
+			annexScan(n.kids[a5], deep, cats);
+	NK_IF or NK_WHILE or NK_DOWHILE or NK_LABEL =>
+		annexScan(n.b, anc, cats);
+		if(n.c != nil)
+			annexScan(n.c, anc, cats);
+		if(n.d != nil)
+			annexScan(n.d, anc, cats);
+	NK_FOR or NK_FORIN =>
+		anc2 := anc;
+		if(n.a != nil && n.a.k == NK_VAR && n.a.s != "var")
+			anc2 = declNames(n.a, anc2);
+		annexScan(n.d, anc2, cats);
+	NK_TRY =>
+		annexScan(n.a, anc, cats);
+		if(n.b != nil){
+			cc := cats;
+			# only destructured catch parameters create a var conflict
+			# (B.3.5 allows a simple binding identifier)
+			if(n.d != nil && (n.d.k == NK_ARRAY || n.d.k == NK_OBJECT)){
+				if(n.iv >= 0 && n.iv < len catchStart)
+					for(ci := 0; ci < catchN[n.iv]; ci++)
+						cc = addname(cc, len cc,
+							catchOrig[catchStart[n.iv] + ci]);
+			}
+			annexScan(n.b, anc, cc);
+		}
+		if(n.c != nil)
+			annexScan(n.c, anc, cats);
+	NK_SWITCH =>
+		deep2 := anc;
+		lns2 := caseLexNames(n);
+		for(a6 := 0; a6 < len lns2; a6++)
+			deep2 = addname(deep2, len deep2, lns2[a6]);
+		for(a7 := 0; a7 < n.n; a7++)
+			annexScan(n.kids[a7], deep2, cats);
+	NK_CASE or NK_PROGRAM =>
+		for(a8 := 0; a8 < n.n; a8++)
+			annexScan(n.kids[a8], anc, cats);
+	}
+}
+
+annexPrepare(prog: ref Node)
+{
+	annexnames = nil;
+	topnames = nil;
+	nbfn = 0;
+	# names declared at the top level of the eval body
+	for(i := 0; i < prog.n; i++){
+		k := prog.kids[i];
+		if(k == nil)
+			continue;
+		if(k.k == NK_VAR && k.s == "var"){
+			for(j := 0; j < k.n; j++)
+				if(k.kids[j] != nil){
+					if(k.kids[j].a != nil &&
+					   (k.kids[j].a.k == NK_ARRAY ||
+					    k.kids[j].a.k == NK_OBJECT))
+						topnames = patNames(topnames,
+							k.kids[j].a);
+					else
+						topnames = addname(topnames,
+							len topnames,
+							k.kids[j].s);
+				}
+		}else if(k.k == NK_FUNCDECL)
+			topnames = addname(topnames, len topnames, k.s);
+	}
+	lns := lexNames(prog, 1);
+	for(i = 0; i < prog.n; i++)
+		if(prog.kids[i] != nil)
+			annexScan(prog.kids[i], lns, nil);
 }
 
 collectNames(nnames: array of string, nn: int, n: ref Node): (array of string, int)
@@ -2054,13 +2570,31 @@ gen(c: ref CC, n: ref Node)
 		genStmts(c, n);
 	NK_BLOCK =>
 		c.blockdepth++;
+		pushBlockAliases(c, n);
+		if(n.iv > 0)
+			pushLexAliases(c, n.iv - 1);
 		genStmts(c, n);
+		if(n.iv > 0)
+			popLexAliases(c, n.iv - 1);
+		popBlockAliases(c, n);
 		c.blockdepth--;
 	NK_EMPTY =>
 		;
 	NK_VAR =>
 		for(i := 0; i < n.n; i++){
 			d := n.kids[i];
+			if(d.a != nil &&
+			   (d.a.k == NK_ARRAY || d.a.k == NK_OBJECT)){
+				if(d.b == nil)
+					continue;
+				genExpr(c, d.b);
+				tp0 := newtemp(c);
+				putloc(c, tp0);
+				genBind(c, d.a, tp0);
+				if(n.s == "var")
+					emitPatDyn(c, d.a);
+				continue;
+			}
 			if(d.b != nil){
 				genExpr(c, d.b);
 				storeName(c, d.s, 0);
@@ -2077,7 +2611,18 @@ gen(c: ref CC, n: ref Node)
 		emitop(c, "fclosure");
 		emit32(c, cp);
 		storeName(c, n.s, 0);
-		if(c.blockdepth == 0)
+		if(n.iv == 1){
+			nmx := n.s;
+			if(n.d != nil)
+				nmx = n.d.s;
+			# copy the stored function object out (the name may be
+			# aliased to a block-local inside a catch or block)
+			emitopatom(c, "get_var", atomid(rc, "__dynset"));
+			pushstr(c, nmx);
+			loadName(c, n.s);
+			emitop(c, "call2");
+			emitop(c, "drop");
+		}else if(c.blockdepth == 0)
 			emitdynset(c, n.s);
 	NK_CLASSDECL =>
 		genExpr(c, n.a);
@@ -2110,6 +2655,8 @@ gen(c: ref CC, n: ref Node)
 		emitjumpback(c, "if_true", top);
 		ctrlpop(c);
 	NK_FOR =>
+		if(n.iv > 0)
+			pushLexAliases(c, n.iv - 1);
 		if(n.a != nil) gen(c, n.a);
 		top := c.ncode;
 		ctrlpush(c, 1);
@@ -2124,6 +2671,8 @@ gen(c: ref CC, n: ref Node)
 		emitjumpback(c, "goto", top);
 		if(jf >= 0) patch(c, jf);
 		ctrlpop(c);
+		if(n.iv > 0)
+			popLexAliases(c, n.iv - 1);
 	NK_FORIN =>
 		genForIn(c, n);
 	NK_RETURN =>
@@ -2689,9 +3238,11 @@ genUnary(c: ref CC, n: ref Node)
 	if(n.s == "typeof"){
 		if(n.a != nil && n.a.k == NK_IDENT){
 			(k, idx) := resolve(c, n.a.s);
-			if(k == 4)
-				emitopatom(c, "get_var_undef", atomid(rc, n.a.s));
-			else
+			if(k == 4){
+				emitopatom(c, "get_var", atomid(rc, "__dyntypeof"));
+				pushstr(c, n.a.s);
+				emitop(c, "call1");
+			}else
 				loadName(c, n.a.s);
 		}else
 			genExpr(c, n.a);
@@ -2801,9 +3352,436 @@ genUpdate(c: ref CC, n: ref Node, prefix: int)
 	c.err = "unsupported update target";
 }
 
+# destructure the value in local slot t into the bindings of pattern pat
+genBind(c: ref CC, pat: ref Node, t: int)
+{
+	if(pat == nil)
+		return;
+	case pat.k {
+	NK_IDENT =>
+		getloc(c, t);
+		storeName(c, pat.s, 0);
+	NK_ASSIGN =>
+		getloc(c, t);
+		emitop(c, "undefined");
+		emitop(c, "strict_eq");
+		jf := emitjump(c, "if_false");
+		genExpr(c, pat.b);
+		putloc(c, t);
+		patch(c, jf);
+		genBind(c, pat.a, t);
+	NK_REST =>
+		genBind(c, pat.a, t);
+	NK_MEMBER =>
+		genExpr(c, pat.a);
+		getloc(c, t);
+		emitopatom(c, "put_field", atomid(rc, pat.s));
+	NK_INDEX =>
+		genExpr(c, pat.a);
+		genExpr(c, pat.b);
+		getloc(c, t);
+		emitop(c, "put_array_el");
+	NK_ARRAY =>
+		for(i := 0; i < pat.n; i++){
+			kid := pat.kids[i];
+			if(kid == nil)
+				continue;
+			if(kid.k == NK_REST){
+				emitopatom(c, "get_var", atomid(rc, "__rest"));
+				getloc(c, t);
+				emitop(c, "push_i32");
+				emit32(c, i);
+				emitop(c, "call2");
+				tt := newtemp(c);
+				putloc(c, tt);
+				genBind(c, kid.a, tt);
+				break;
+			}
+			getloc(c, t);
+			emitop(c, "push_i32");
+			emit32(c, i);
+			emitop(c, "get_array_el");
+			tt := newtemp(c);
+			putloc(c, tt);
+			genBind(c, kid, tt);
+		}
+	NK_OBJECT =>
+		for(i := 0; i < pat.n; i++){
+			p := pat.kids[i];
+			if(p == nil || p.s == "...")
+				continue;
+			getloc(c, t);
+			emitopatom(c, "get_field", atomid(rc, p.s));
+			tt := newtemp(c);
+			putloc(c, tt);
+			genBind(c, p.a, tt);
+		}
+	}
+}
+
+# for direct eval, var declarations of destructured names must also reach
+# the caller's variable environment
+emitPatDyn(c: ref CC, pat: ref Node){
+	if(pat == nil || c.direct == 0)
+		return;
+	case pat.k {
+	NK_IDENT =>
+		if(pat.s != "")
+			emitdynset(c, pat.s);
+	NK_ARRAY =>
+		for(i := 0; i < pat.n; i++)
+			if(pat.kids[i] != nil)
+				emitPatDyn(c, pat.kids[i]);
+	NK_OBJECT =>
+		for(i := 0; i < pat.n; i++)
+			if(pat.kids[i] != nil)
+				emitPatDyn(c, pat.kids[i].a);
+	NK_PROP =>
+		emitPatDyn(c, pat.a);
+	NK_ASSIGN or NK_REST =>
+		emitPatDyn(c, pat.a);
+	}
+}
+
+# track block-scoped function declaration renames while generating a block
+pushBlockAliases(c: ref CC, n: ref Node)
+{
+	for(i := 0; i < n.n; i++){
+		k := n.kids[i];
+		if(k == nil || k.k != NK_FUNCDECL || k.d == nil)
+			continue;
+		na := array[c.nalias + 1] of string;
+		nb := array[c.nalias + 1] of string;
+		for(j := 0; j < c.nalias; j++){
+			na[j] = c.aliasFrom[j];
+			nb[j] = c.aliasTo[j];
+		}
+		na[c.nalias] = k.d.s;
+		nb[c.nalias] = k.s;
+		c.aliasFrom = na;
+		c.aliasTo = nb;
+		c.nalias++;
+	}
+}
+
+popBlockAliases(c: ref CC, n: ref Node)
+{
+	for(i := 0; i < n.n; i++){
+		k := n.kids[i];
+		if(k == nil || k.k != NK_FUNCDECL || k.d == nil)
+			continue;
+		if(c.nalias > 0)
+			c.nalias--;
+	}
+}
+
+pushAlias(c: ref CC, fromName: string, toName: string)
+{
+	na := array[c.nalias + 1] of string;
+	nb := array[c.nalias + 1] of string;
+	for(j := 0; j < c.nalias; j++){
+		na[j] = c.aliasFrom[j];
+		nb[j] = c.aliasTo[j];
+	}
+	na[c.nalias] = fromName;
+	nb[c.nalias] = toName;
+	c.aliasFrom = na;
+	c.aliasTo = nb;
+	c.nalias++;
+}
+
+popAlias(c: ref CC)
+{
+	if(c.nalias > 0)
+		c.nalias--;
+}
+
+# plain append (duplicates matter: the arrays are parallel to catch bindings)
+appendStr(a: array of string, x: string): array of string
+{
+	na := array[len a + 1] of string;
+	for(i := 0; i < len a; i++)
+		na[i] = a[i];
+	na[len a] = x;
+	return na;
+}
+
+# rename the bindings of a catch parameter pattern to hidden locals and
+# record the original names so references inside the block can alias them
+renameCatchPat(pat: ref Node, id: int)
+{
+	if(pat == nil)
+		return;
+	case pat.k {
+	NK_IDENT =>
+		orig := pat.s;
+		pat.s = "$cp" + sys->sprint("%d", ncatch);
+		ncatch++;
+		catchOrig = appendStr(catchOrig, orig);
+		catchHidden = appendStr(catchHidden, pat.s);
+		catchN[id] = catchN[id] + 1;
+	NK_ARRAY =>
+		for(i := 0; i < pat.n; i++)
+			renameCatchPat(pat.kids[i], id);
+	NK_OBJECT =>
+		for(i := 0; i < pat.n; i++)
+			if(pat.kids[i] != nil)
+				renameCatchPat(pat.kids[i].a, id);
+	NK_ASSIGN or NK_REST or NK_PROP =>
+		renameCatchPat(pat.a, id);
+	}
+}
+
+# push aliases for the catch pattern bindings of catch node id
+pushCatchAliases(c: ref CC, id: int)
+{
+	if(id < 0 || id >= len catchStart)
+		return;
+	for(k := 0; k < catchN[id]; k++)
+		pushAlias(c, catchOrig[catchStart[id] + k],
+			catchHidden[catchStart[id] + k]);
+}
+
+popCatchAliases(c: ref CC, id: int)
+{
+	if(id < 0 || id >= len catchStart)
+		return;
+	for(k := 0; k < catchN[id]; k++)
+		popAlias(c);
+}
+
+# generate a function body or eval program: direct function declarations are
+# hoisted (instantiated) before any other statement
+genBody(c: ref CC, body: ref Node)
+{
+	if(body == nil)
+		return;
+	if(body.k == NK_PROGRAM || body.k == NK_BLOCK){
+		for(i := 0; i < body.n; i++){
+			k := body.kids[i];
+			if(k != nil && k.k == NK_FUNCDECL)
+				gen(c, k);
+		}
+		for(i = 0; i < body.n; i++){
+			k := body.kids[i];
+			if(k == nil || k.k == NK_FUNCDECL)
+				continue;
+			gen(c, k);
+		}
+		return;
+	}
+	gen(c, body);
+}
+
+# ---------------- block-scoped lexical declarations ----------------
+
+# rename the bindings of a block's lexical declarations to hidden locals
+renameBlkPat(pat: ref Node, id: int)
+{
+	if(pat == nil)
+		return;
+	case pat.k {
+	NK_IDENT =>
+		orig := pat.s;
+		pat.s = "$bl" + sys->sprint("%d", ncatch);
+		ncatch++;
+		blkOrig = appendStr(blkOrig, orig);
+		blkHidden = appendStr(blkHidden, pat.s);
+		blkN[id] = blkN[id] + 1;
+	NK_ARRAY =>
+		for(i := 0; i < pat.n; i++)
+			renameBlkPat(pat.kids[i], id);
+	NK_OBJECT =>
+		for(i := 0; i < pat.n; i++)
+			if(pat.kids[i] != nil)
+				renameBlkPat(pat.kids[i].a, id);
+	NK_ASSIGN or NK_REST or NK_PROP =>
+		renameBlkPat(pat.a, id);
+	}
+}
+
+blockRename(n: ref Node)
+{
+	if(n == nil)
+		return;
+	case n.k {
+	NK_BLOCK =>
+		id := len blkStart;
+		nk := array[id + 1] of int;
+		for(i := 0; i < id; i++)
+			nk[i] = blkStart[i];
+		nk[id] = len blkOrig;
+		blkStart = nk;
+		nn := array[id + 1] of int;
+		for(i = 0; i < id; i++)
+			nn[i] = blkN[i];
+		nn[id] = 0;
+		blkN = nn;
+		for(b1 := 0; b1 < n.n; b1++){
+			k := n.kids[b1];
+			if(k == nil)
+				continue;
+			if(k.k == NK_VAR && k.s != "var"){
+				for(b2 := 0; b2 < k.n; b2++){
+					if(k.kids[b2] == nil)
+						continue;
+					if(k.kids[b2].a != nil &&
+					   (k.kids[b2].a.k == NK_ARRAY ||
+					    k.kids[b2].a.k == NK_OBJECT))
+						renameBlkPat(k.kids[b2].a, id);
+					else if(k.kids[b2].s != ""){
+						orig := k.kids[b2].s;
+						k.kids[b2].s = "$bl" +
+							sys->sprint("%d", ncatch);
+						ncatch++;
+						blkOrig = appendStr(blkOrig,
+							orig);
+						blkHidden = appendStr(blkHidden,
+							k.kids[b2].s);
+						blkN[id] = blkN[id] + 1;
+					}
+				}
+			}else if(k.k == NK_CLASSDECL){
+				orig := k.s;
+				k.s = "$bl" + sys->sprint("%d", ncatch);
+				ncatch++;
+				blkOrig = appendStr(blkOrig, orig);
+				blkHidden = appendStr(blkHidden, k.s);
+				blkN[id] = blkN[id] + 1;
+			}else if(k.k == NK_FUNCDECL && k.d == nil && k.iv == 0){
+				# a block-level function declaration is block scoped
+				# (no Annex B copy when the code is strict)
+				orig := k.s;
+				k.s = "$bf" + sys->sprint("%d", nbfn);
+				nbfn++;
+				k.d = mkid(orig);
+				blkOrig = appendStr(blkOrig, orig);
+				blkHidden = appendStr(blkHidden, k.s);
+				blkN[id] = blkN[id] + 1;
+			}
+		}
+		n.iv = id + 1;
+		for(i = 0; i < n.n; i++)
+			blockRename(n.kids[i]);
+	NK_IF or NK_WHILE or NK_DOWHILE or NK_LABEL =>
+		blockRename(n.b);
+		blockRename(n.c);
+		blockRename(n.d);
+	NK_FOR or NK_FORIN =>
+		if(n.a != nil && n.a.k == NK_VAR && n.a.s != "var"){
+			# loop-head lexical declarations are scoped to the loop
+			id2 := len blkStart;
+			nk2 := array[id2 + 1] of int;
+			for(i := 0; i < id2; i++)
+				nk2[i] = blkStart[i];
+			nk2[id2] = len blkOrig;
+			blkStart = nk2;
+			nn2 := array[id2 + 1] of int;
+			for(i = 0; i < id2; i++)
+				nn2[i] = blkN[i];
+			nn2[id2] = 0;
+			blkN = nn2;
+			for(fi := 0; fi < n.a.n; fi++){
+				d := n.a.kids[fi];
+				if(d == nil)
+					continue;
+				if(d.a != nil &&
+				   (d.a.k == NK_ARRAY || d.a.k == NK_OBJECT))
+					renameBlkPat(d.a, id2);
+				else if(d.s != ""){
+					orig := d.s;
+					d.s = "$bl" + sys->sprint("%d", ncatch);
+					ncatch++;
+					blkOrig = appendStr(blkOrig, orig);
+					blkHidden = appendStr(blkHidden, d.s);
+					blkN[id2] = blkN[id2] + 1;
+				}
+			}
+			n.iv = id2 + 1;
+		}
+		blockRename(n.b);
+		blockRename(n.c);
+		blockRename(n.d);
+	NK_TRY =>
+		blockRename(n.a);
+		blockRename(n.b);
+		blockRename(n.c);
+	NK_SWITCH =>
+		for(i := 0; i < n.n; i++)
+			blockRename(n.kids[i]);
+	NK_CASE or NK_PROGRAM =>
+		for(i := 0; i < n.n; i++)
+			blockRename(n.kids[i]);
+	}
+}
+
+# push the aliases of a block's lexical declarations (id = n.iv - 1)
+pushLexAliases(c: ref CC, id: int)
+{
+	if(id < 0 || id >= len blkStart)
+		return;
+	for(k := 0; k < blkN[id]; k++)
+		pushAlias(c, blkOrig[blkStart[id] + k],
+			blkHidden[blkStart[id] + k]);
+}
+
+popLexAliases(c: ref CC, id: int)
+{
+	if(id < 0 || id >= len blkStart)
+		return;
+	for(k := 0; k < blkN[id]; k++)
+		popAlias(c);
+}
+
+# strict code forbids function declarations inside blocks
+strictBlockFn(n: ref Node): int
+{
+	if(n == nil)
+		return 0;
+	case n.k {
+	NK_BLOCK =>
+		for(i := 0; i < n.n; i++){
+			k := n.kids[i];
+			if(k == nil)
+				continue;
+			if(k.k == NK_FUNCDECL)
+				return 1;
+		}
+		for(i = 0; i < n.n; i++)
+			if(strictBlockFn(n.kids[i]))
+				return 1;
+	NK_IF or NK_WHILE or NK_DOWHILE or NK_LABEL or NK_FOR or NK_FORIN =>
+		if(strictBlockFn(n.b))
+			return 1;
+		if(strictBlockFn(n.c))
+			return 1;
+		if(strictBlockFn(n.d))
+			return 1;
+	NK_TRY =>
+		if(strictBlockFn(n.a) || strictBlockFn(n.b) ||
+		   strictBlockFn(n.c))
+			return 1;
+	NK_SWITCH or NK_CASE or NK_PROGRAM =>
+		for(i := 0; i < n.n; i++)
+			if(strictBlockFn(n.kids[i]))
+				return 1;
+	}
+	return 0;
+}
+
 genAssign(c: ref CC, n: ref Node)
 {
 	t := n.a;
+	if(n.iv == 1 && t != nil &&
+	   (t.k == NK_ARRAY || t.k == NK_OBJECT)){
+		# destructuring assignment: value is the right-hand side
+		genExpr(c, n.b);
+		tt := newtemp(c);
+		putloc(c, tt);
+		genBind(c, t, tt);
+		getloc(c, tt);
+		return;
+	}
 	if(t != nil && t.k == NK_PRIVMEMBER){
 		genExpr(c, t.a);
 		putloc(c, c.t0);
@@ -2904,6 +3882,8 @@ genAssign(c: ref CC, n: ref Node)
 
 genForIn(c: ref CC, n: ref Node)
 {
+	if(n.iv > 0)
+		pushLexAliases(c, n.iv - 1);
 	genExpr(c, n.b);
 	isof := n.s == "of";
 	if(isof)
@@ -2913,9 +3893,22 @@ genForIn(c: ref CC, n: ref Node)
 	jnext := emitjump(c, "goto");
 	bodytop := c.ncode;
 	tgt := n.a;
-	if(tgt != nil && tgt.k == NK_VAR && tgt.n >= 1)
-		storeName(c, tgt.kids[0].s, 0);
-	else if(tgt != nil && tgt.k == NK_IDENT)
+	if(tgt != nil && tgt.k == NK_VAR && tgt.n >= 1){
+		d := tgt.kids[0];
+		if(d.a != nil && (d.a.k == NK_ARRAY || d.a.k == NK_OBJECT)){
+			tt := newtemp(c);
+			putloc(c, tt);
+			genBind(c, d.a, tt);
+			if(tgt.s == "var")
+				emitPatDyn(c, d.a);
+		}else
+			storeName(c, d.s, 0);
+	}else if(tgt != nil && (tgt.k == NK_ARRAY || tgt.k == NK_OBJECT) &&
+	   tgt.iv == 1){
+		tt := newtemp(c);
+		putloc(c, tt);
+		genBind(c, tgt, tt);
+	}else if(tgt != nil && tgt.k == NK_IDENT)
 		storeName(c, tgt.s, 0);
 	else if(tgt != nil && tgt.k == NK_MEMBER){
 		genExpr(c, tgt.a);
@@ -2942,6 +3935,8 @@ genForIn(c: ref CC, n: ref Node)
 	if(isof)
 		emitop(c, "iterator_close");
 	patchto(c, jnext, lnext);
+	if(n.iv > 0)
+		popLexAliases(c, n.iv - 1);
 }
 
 
@@ -2957,9 +3952,22 @@ genTry(c: ref CC, n: ref Node)
 	patch(c, pos);
 	if(n.b != nil){
 		# exception value is on the stack
-		if(n.s != "") storeName(c, n.s, 0);
-		else emitop(c, "drop");
-		gen(c, n.b);
+		if(n.d != nil && (n.d.k == NK_ARRAY || n.d.k == NK_OBJECT)){
+			tt := newtemp(c);
+			putloc(c, tt);
+			genBind(c, n.d, tt);
+			pushCatchAliases(c, n.iv);
+			gen(c, n.b);
+			popCatchAliases(c, n.iv);
+		}else if(n.d != nil){
+			storeName(c, n.s, 0);
+			pushAlias(c, n.d.s, n.s);
+			gen(c, n.b);
+			popAlias(c);
+		}else{
+			emitop(c, "drop");
+			gen(c, n.b);
+		}
 	}
 	if(n.c != nil) gen(c, n.c);
 	patch(c, jend);
@@ -3020,6 +4028,9 @@ genFunc(c: ref CC, n: ref Node): JsRead->V
 	}
 	for(i := 0; i < n.n; i++)
 		addparam(fc, n.kids[i].s);
+	for(i = 0; i < n.n; i++)
+		if(n.kids[i].a != nil)
+			collectPat(fc, n.kids[i].a);
 	body := n.a;
 	isexpr := isarrow != 0 && n.s == "expr";
 	if(!isexpr)
@@ -3037,11 +4048,21 @@ genFunc(c: ref CC, n: ref Node): JsRead->V
 		emitop(fc, "push_this");
 		putloc(fc, thisidx);
 	}
+	# destructured and defaulted parameters are bound after the prologue
+	for(i = 0; i < n.n; i++){
+		kid := n.kids[i];
+		if(kid.a != nil){
+			tp1 := newtemp(fc);
+			loadName(fc, kid.s);
+			putloc(fc, tp1);
+			genBind(fc, kid.a, tp1);
+		}
+	}
 	if(isexpr){
 		genExpr(fc, body);
 		emitop(fc, "return");
 	}else{
-		genStmts(fc, body);
+		genBody(fc, body);
 		emitop(fc, "undefined");
 		emitop(fc, "return");
 	}
@@ -3519,13 +4540,30 @@ compile(r: ref JsRead->R, src: string, mode: int,
 		}
 		break;
 	}
+	# a direct eval is strict when the calling code is strict
+	if(mode == 1 && parent != nil && (parent.jsmode & 1) != 0)
+		st = 1;
 	c := ccnew(nil);
 	c.strict = st;
 	c.direct = mode;
+	if(st == 0){
+		forceRename = 1;
+		annexPrepare(prog);
+		forceRename = 0;
+	}
+	blockRename(prog);
 	collectDecls(c, prog);
 	thisidx0 := addvar(c, "this");
 	emitop(c, "push_this");
 	putloc(c, thisidx0);
+	# Annex B: block-level function declarations create a var binding in
+	# the surrounding variable environment, initialized to undefined
+	for(ai := 0; ai < len annexnames; ai++){
+		emitopatom(c, "get_var", atomid(rc, "__dynvar"));
+		pushstr(c, annexnames[ai]);
+		emitop(c, "call1");
+		emitop(c, "drop");
+	}
 	for(i := 0; i < c.nlex; i++){
 		emitopatom(c, "get_var", atomid(rc, "__tdz"));
 		putloc(c, addvar(c, c.lexnames[i]));
@@ -3533,7 +4571,7 @@ compile(r: ref JsRead->R, src: string, mode: int,
 	# eval completion value lives in a scratch local
 	retv := addvar(c, " <ret>");
 	c.retloc = retv;
-	gen(c, prog);
+	genBody(c, prog);
 	if(c.err != "")
 		return (nil, c.err);
 	getloc(c, retv);
