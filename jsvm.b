@@ -190,6 +190,7 @@ N_DV_SET32, N_DV_GETF32, N_DV_SETF32, N_DV_GETF64, N_DV_SETF64,
 N_DV_GETB8, N_DV_SETB8, N_DV_GETB16, N_DV_SETB16, N_DV_GETB32, N_DV_SETB32,
 N_DV_GETB64, N_DV_SETB64, N_DV_GETF16, N_DV_SETF16,
 N_DV_GETBI64, N_DV_SETBI64, N_DV_GETBU64, N_DV_SETBU64,
+N_DV_GETBUFV, N_DV_GETBYTELENV, N_DV_GETBYTEOFFV,
 N_DIRECTEVAL, N_DYNGET, N_DYNSET, N_DYNDEF, N_FUNC_HASINSTANCE,
 N_PATREST, N_DYNVAR, N_DYNTYPEOF, N_GFNCHK, N_ITER_DISPOSE,
 N_HTMLDDA,
@@ -1398,9 +1399,15 @@ isuninit(v: JsRead->V): int
 subproto(): ref JsRead->Obj
 {
 	if(newtargetv.tag == JsRead->VFUNC ||
-	   newtargetv.tag == VNATIVE){
+	   newtargetv.tag == VNATIVE ||
+	   (newtargetv.tag == JsRead->VOBJ &&
+	    (newtargetv.o.nkind == OK_BOUND ||
+	     newtargetv.o.nkind == OK_PROXY))){
+		# GetPrototypeFromConstructor: a throwing prototype getter
+		# propagates out of the constructor
 		pv := getprop(newtargetv, "prototype");
-		if(pv.tag == JsRead->VOBJ && pv.o.nkind == OK_PLAIN)
+		if(pv.tag == JsRead->VOBJ &&
+		   pv.o.nkind != OK_SYMBOL)
 			return pv.o;
 	}
 	return nil;
@@ -3661,6 +3668,13 @@ getprop(v: JsRead->V, name: string): JsRead->V
 				   o.pval.o.nkind == OK_ABUF &&
 				   o.pval.o.tstr == "detached")
 					return mkint(0);
+				# a fixed-length view whose buffer shrank past it
+				# is out of bounds and reports zero
+				if(o.pval.tag == JsRead->VOBJ &&
+				   o.pval.o.nkind == OK_ABUF &&
+				   o.off + o.nelem * tabytes(o.takind) >
+				   o.pval.o.off)
+					return mkint(0);
 				return mkint(o.nelem * tabytes(o.takind));
 			}
 			if(name == "byteOffset"){
@@ -3809,6 +3823,18 @@ getprop(v: JsRead->V, name: string): JsRead->V
 		if(name == "text")
 			return nat(name, N_TEXT);
 	OK_DVIEW =>
+		# user-defined properties live in the plain property table
+		if(hasplain(o, name)){
+			pv := getplain(o, name);
+			if(pv.tag == JsRead->VOBJ &&
+			   pv.o.nkind == OK_ACCESSOR){
+				gk := pv.o.gfn;
+				if(gk.tag == JsRead->VFUNC || gk.tag == VNATIVE)
+					return callv(curg, currr, gk, v, nil);
+				return mkundef();
+			}
+			return pv;
+		}
 		if(name == "byteLength" || name == "byteOffset"){
 			if(o.pval.tag == JsRead->VOBJ &&
 			   o.pval.o.nkind == OK_ABUF){
@@ -24825,21 +24851,28 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			bv := argat(argv, 0);
 			if(bv.tag != JsRead->VOBJ || bv.o.nkind != OK_ABUF)
 				typethrow("DataView requires an ArrayBuffer");
-			size := bv.o.off;
 			at := toindex(argat(argv, 1), 0);
+			if(bv.o.tstr == "detached")
+				typethrow("ArrayBuffer is detached");
+			size := bv.o.off;
 			ln := size - at;
 			if(argv != nil && len argv >= 3)
 				ln = toindex(argv[2], ln);
 			if(at < 0 || ln < 0 || at + ln > size)
 				errthrow(E_RANGE, "Invalid DataView range");
+			# the prototype getter may detach or resize the buffer
+			spv0 := subproto();
+			if(bv.o.tstr == "detached")
+				typethrow("ArrayBuffer is detached");
+			if(at + ln > bv.o.off)
+				typethrow("DataView is out of bounds");
 			o := ref JsRead->Obj;
 			o.nkind = OK_DVIEW;
 			o.pval = bv;
 			o.off = at;
 			o.nelem = ln;
-			spv := subproto();
-			if(spv != nil)
-				o.proto = spv;
+			if(spv0 != nil)
+				o.proto = spv0;
 			tabytesof(bv.o);
 			o.elems = array[ln] of JsRead->V;
 			for(i := 0; i < ln; i++)
@@ -24904,7 +24937,24 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		db := o.pval.o;
 		tabytesof(db);
 		at2 := o.off + at;
-		if(id == N_DV_GET8 || id == N_DV_GETB8){
+		if(id == N_DV_GETBUFV || id == N_DV_GETBYTELENV ||
+	   id == N_DV_GETBYTEOFFV){
+		if(recv.tag != JsRead->VOBJ || recv.o.nkind != OK_DVIEW)
+			typethrow("not a DataView");
+		if(id == N_DV_GETBUFV)
+			return recv.o.pval;
+		if(recv.o.pval.tag == JsRead->VOBJ &&
+		   recv.o.pval.o.nkind == OK_ABUF){
+			if(recv.o.pval.o.tstr == "detached")
+				typethrow("ArrayBuffer is detached");
+			if(recv.o.off + recv.o.nelem > recv.o.pval.o.off)
+				typethrow("DataView is out of bounds");
+		}
+		if(id == N_DV_GETBYTELENV)
+			return mkint(recv.o.nelem);
+		return mkint(recv.o.off);
+	}
+	if(id == N_DV_GET8 || id == N_DV_GETB8){
 			v := int numval(db.elems[at2]);
 			if(id == N_DV_GET8 && v >= 128)
 				v -= 256;
@@ -27969,6 +28019,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				return ov;
 			}
 			if(o.nkind == OK_LIST){
+				# an explicit [[Prototype]] (a derived constructor's
+				# prototype) wins over the intrinsic one
+				if(o.proto != nil)
+					return mkobj(o.proto);
 				if(o.takind != 0){
 					k := o.takind - TA_INT8;
 					if(k >= 0 && k < 11 &&
@@ -27982,8 +28036,11 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				return mkobj(abufproto);
 			if(o.nkind == OK_BOUND)
 				return mkobj(funcproto);
-			if(o.nkind == OK_DVIEW)
+			if(o.nkind == OK_DVIEW){
+				if(o.proto != nil)
+					return mkobj(o.proto);
 				return mkobj(dvproto);
+			}
 			if(o.nullproto != 0)
 				return mknull();
 			if(o.proto != nil)
@@ -32782,7 +32839,7 @@ delprop(ov: JsRead->V, key: JsRead->V): int
 		if(tr.tag == JsRead->VFUNC || tr.tag == VNATIVE){
 			two := array[2] of JsRead->V;
 			two[0] = ov.o.pval;
-			two[1] = mkstr(kn);
+			two[1] = trapkey(kn);
 			db := truthy(callv(curg, currr, tr, ov.o.gfn, two));
 			if(db){
 				tv := ov.o.pval;
@@ -32802,7 +32859,8 @@ delprop(ov: JsRead->V, key: JsRead->V): int
 		return 1;
 	}
 	if(ov.tag == JsRead->VOBJ &&
-	   (ov.o.nkind == OK_PLAIN || ov.o.nkind == OK_STRPROTO)){
+	   (ov.o.nkind == OK_PLAIN || ov.o.nkind == OK_STRPROTO ||
+	    ov.o.nkind == OK_DVIEW)){
 		o := ov.o;
 		n := 0;
 		found := 0;
@@ -38463,6 +38521,20 @@ if(root.tag != JsRead->VFUNC){
 	setg(g, "DataView", mknative(N_DVIEW_CTOR));
 	dvproto = ref JsRead->Obj;
 	dvproto.nkind = OK_PLAIN;
+	dva1 := ref JsRead->Obj;
+	dva1.nkind = OK_ACCESSOR;
+	dva1.gfn = mkn(N_DV_GETBUFV, "get buffer");
+	setplain(dvproto, "buffer", mkobj(dva1));
+	dva2 := ref JsRead->Obj;
+	dva2.nkind = OK_ACCESSOR;
+	dva2.gfn = mkn(N_DV_GETBYTELENV, "get byteLength");
+	setplain(dvproto, "byteLength", mkobj(dva2));
+	dva3 := ref JsRead->Obj;
+	dva3.nkind = OK_ACCESSOR;
+	dva3.gfn = mkn(N_DV_GETBYTEOFFV, "get byteOffset");
+	setplain(dvproto, "byteOffset", mkobj(dva3));
+	setplain(dvproto, "@@toStringTag", mkstr("DataView"));
+	pfset(dvproto, "@@toStringTag", P_NONENUM | P_NONWRITE, 1);
 	setplain(dvproto, "getInt8", mkn(N_DV_GET8, "getInt8"));
 	setplain(dvproto, "setInt8", mkn(N_DV_SET8, "setInt8"));
 	setplain(dvproto, "getFloat16", mkn(N_DV_GETF16, "getFloat16"));
