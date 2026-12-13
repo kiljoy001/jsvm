@@ -17299,23 +17299,21 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		}
 		if(id == N_TD_ZDT_FROM){
 			x := argat(argv, 0);
-			tdsetoverflow(argat(argv, 1));
+			if(x.tag != JsRead->VOBJ && x.tag != JsRead->VSTR &&
+			   x.tag != JsRead->VFUNC && x.tag != VNATIVE)
+				typethrow("item must be a string or object");
+			opts := argat(argv, 1);
 			zone := "";
 			ofsopt := "reject";
-			opts := argat(argv, 1);
-			if(opts.tag == JsRead->VOBJ){
-				dis := tdoptstr(opts, "disambiguation", "compatible");
-				if(dis != "compatible" && dis != "earlier" &&
-				   dis != "later" && dis != "reject")
-					errthrow(E_RANGE, "invalid disambiguation");
-				ofs := tdoptstr(opts, "offset", "reject");
-				if(ofs != "prefer" && ofs != "use" &&
-				   ofs != "ignore" && ofs != "reject")
-					errthrow(E_RANGE, "invalid offset option");
-				ofsopt = ofs;
-				zv := getprop(opts, "timeZone");
-				if(zv.tag == JsRead->VSTR)
-					zone = zv.s;
+			istr := x.tag == JsRead->VSTR;
+			if(!istr){
+				tdobjopts(opts);
+				tdoptstr(opts, "disambiguation", "compatible");
+				ofsopt = tdoptstr(opts, "offset", "reject");
+				ovf := tdoptstr(opts, "overflow", "constrain");
+				tdreject = 0;
+				if(ovf == "reject")
+					tdreject = 1;
 			}
 			if(tdis(x, TD_ZDT)){
 				o := tdnew(TD_ZDT);
@@ -17381,6 +17379,19 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					if(!ok)
 						errthrow(E_RANGE,
 						  "invalid zoned datetime string");
+				}
+				if(istr){
+					# options are read only after the string parsed
+					tdobjopts(opts);
+					tdoptstr(opts, "disambiguation",
+						"compatible");
+					ofsopt = tdoptstr(opts, "offset",
+						"reject");
+					ovf := tdoptstr(opts, "overflow",
+						"constrain");
+					tdreject = 0;
+					if(ovf == "reject")
+						tdreject = 1;
 				}
 				if(hadf != 0)
 					fsec = tdzstrresolve(sx, zone, ofsopt,
