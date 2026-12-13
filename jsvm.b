@@ -11809,6 +11809,175 @@ tdzdt_new(sec: big, nsec: int, zone: string): JsRead->V
 # whether an offset field was present.
 tdbagofs: string;
 
+# ISO property bag readers for PlainDate / PlainDateTime, in spec order.
+tdbagpi(x: JsRead->V, name: string): (int, int)
+{
+	v := getprop(x, name);
+	if(v.tag == JsRead->VUNDEF)
+		return (0, 0);
+	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_SYMBOL)
+		typethrow(name + " cannot convert to a number");
+	if(v.tag == JsRead->VBIG)
+		typethrow(name + " cannot convert to a number");
+	z := numval(toprim(curg, currr, v, "number"));
+	if(isnanx(z))
+		return (0, 1);
+	if(isinfx(z) || z >= 2147483647.0 || z <= -2147483648.0)
+		errthrow(E_RANGE, name + " is out of range");
+	return (tdtrunc(z), 1);
+}
+
+tdbagmc(x: JsRead->V): (int, int, int)
+{
+	v := getprop(x, "monthCode");
+	if(v.tag == JsRead->VUNDEF)
+		return (-1, 0, 0);
+	s := tdstrv(v, "monthCode");
+	mo := -1;
+	leap := 0;
+	ok := 0;
+	if(len s == 3 || (len s == 4 && s[3] == 'L')){
+		if(s[0] == 'M' && s[1] >= '0' && s[1] <= '9' &&
+		   s[2] >= '0' && s[2] <= '9'){
+			mo = (int s[1] - '0') * 10 + int s[2] - '0';
+			ok = 1;
+			if(len s == 4)
+				leap = 1;
+		}
+	}
+	if(ok == 0)
+		errthrow(E_RANGE, "invalid monthCode");
+	return (mo, 1, leap);
+}
+
+tdpdbag(x: JsRead->V, opts: JsRead->V): ref JsRead->Obj
+{
+	cal := tdcalinput(x);
+	if(cal != "" && cal != "iso8601"){
+		tdsetoverflow(opts);
+		return tdasdate(x);
+	}
+	(day, bday) := tdbagpi(x, "day");
+	(month, bmon) := tdbagpi(x, "month");
+	(mcode, bmc, mleap) := tdbagmc(x);
+	(year, byr) := tdbagpi(x, "year");
+	tdobjopts(opts);
+	ovf := tdoptstr(opts, "overflow", "constrain");
+	tdreject = 0;
+	if(ovf == "reject")
+		tdreject = 1;
+	if(bday == 0 || byr == 0 || (bmon == 0 && bmc == 0))
+		typethrow("required field is missing");
+	if(bmon != 0 && month < 1)
+		errthrow(E_RANGE, "invalid month");
+	if(day < 1)
+		errthrow(E_RANGE, "invalid day");
+	if(bmc != 0 && bmon != 0 && mcode != month)
+		errthrow(E_RANGE, "month and monthCode conflict");
+	if(bmc != 0){
+		if(mcode < 1 || mcode > 12 ||
+		   (mleap != 0 && mcode != 2))
+			errthrow(E_RANGE, "invalid monthCode for calendar");
+		if(bmon == 0)
+			month = mcode;
+	}
+	if(tdreject != 0){
+		if(month > 12 || !tdvalid(year, month, day))
+			errthrow(E_RANGE, "invalid date");
+	}
+	(y3, m3, d3) := tdclampdate(year, month, day);
+	if(!tdvalidpdt(y3, m3, d3, 1, 0, 0, 0, 0, 0))
+		errthrow(E_RANGE, "date is outside the representable range");
+	o := tdnew(TD_PDATE);
+	o.ty = y3; o.tm = m3; o.td = d3;
+	return o;
+}
+
+tdpdtbag(x: JsRead->V, opts: JsRead->V): ref JsRead->Obj
+{
+	cal := tdcalinput(x);
+	if(cal != "" && cal != "iso8601"){
+		tdsetoverflow(opts);
+		return tdaspdt(x);
+	}
+	(day, bday) := tdbagpi(x, "day");
+	(hour, bhr) := tdbagpi(x, "hour");
+	(us, bus) := tdbagpi(x, "microsecond");
+	(ms, bms) := tdbagpi(x, "millisecond");
+	(mi, bmi) := tdbagpi(x, "minute");
+	(month, bmon) := tdbagpi(x, "month");
+	(mcode, bmc, mleap) := tdbagmc(x);
+	(ns, bns) := tdbagpi(x, "nanosecond");
+	(sec, bsec) := tdbagpi(x, "second");
+	(year, byr) := tdbagpi(x, "year");
+	tdobjopts(opts);
+	ovf := tdoptstr(opts, "overflow", "constrain");
+	tdreject = 0;
+	if(ovf == "reject")
+		tdreject = 1;
+	if(bday == 0 || byr == 0 || (bmon == 0 && bmc == 0))
+		typethrow("required field is missing");
+	if(bmon != 0 && month < 1)
+		errthrow(E_RANGE, "invalid month");
+	if(day < 1)
+		errthrow(E_RANGE, "invalid day");
+	if(bmc != 0 && bmon != 0 && mcode != month)
+		errthrow(E_RANGE, "month and monthCode conflict");
+	if(bmc != 0){
+		if(mcode < 1 || mcode > 12 ||
+		   (mleap != 0 && mcode != 2))
+			errthrow(E_RANGE, "invalid monthCode for calendar");
+		if(bmon == 0)
+			month = mcode;
+	}
+	if(sec == 60){
+		if(tdreject != 0)
+			errthrow(E_RANGE, "invalid second");
+		sec = 59;
+	}
+	if(tdreject != 0){
+		if(month > 12 || hour > 23 || hour < 0 ||
+		   mi > 59 || mi < 0 || sec > 59 || sec < 0 ||
+		   ms > 999 || ms < 0 || us > 999 || us < 0 ||
+		   ns > 999 || ns < 0 ||
+		   !tdvalid(year, month, day))
+			errthrow(E_RANGE, "invalid datetime");
+	}
+	(y3, m3, d3) := tdclampdate(year, month, day);
+	if(hour < 0) hour = 0;
+	if(hour > 24) hour = 24;
+	if(mi < 0) mi = 0;
+	if(mi > 59) mi = 59;
+	if(sec < 0) sec = 0;
+	if(sec > 59) sec = 59;
+	if(ms < 0) ms = 0;
+	if(ms > 999) ms = 999;
+	if(us < 0) us = 0;
+	if(us > 999) us = 999;
+	if(ns < 0) ns = 0;
+	if(ns > 999) ns = 999;
+	dayinc := 0;
+	if(hour == 24){
+		if(mi != 0 || sec != 0 || ms != 0 || us != 0 || ns != 0)
+			errthrow(E_RANGE, "invalid time");
+		hour = 0;
+		dayinc = 1;
+	}
+	o := tdnew(TD_DATETIME);
+	o.ty = y3; o.tm = m3; o.td = d3;
+	o.th = hour; o.tmi = mi; o.ts = sec;
+	o.tms = ms; o.tus = us; o.tns = ns;
+	if(dayinc != 0){
+		z9 := daysfrom(o.ty, o.tm, o.td) + 1;
+		(zy9, zm9, zd9) := civilfrom(z9);
+		o.ty = zy9; o.tm = zm9; o.td = zd9;
+	}
+	if(!tdvalidpdt(o.ty, o.tm, o.td, o.th, o.tmi, o.ts,
+	   o.tms, o.tus, o.tns))
+		errthrow(E_RANGE, "datetime is outside the representable range");
+	return o;
+}
+
 tdzdtbag(x: JsRead->V, opts: JsRead->V):
 	(ref JsRead->Obj, string, string, int)
 {
@@ -17272,8 +17441,26 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		}
 		if(id == N_TD_PDT_FROM){
 			x := argat(argv, 0);
-			tdsetoverflow(argat(argv, 1));
-			o := tdaspdt(x);
+			opts0 := argat(argv, 1);
+			if(tdis(x, TD_PDATE)){
+				tdsetoverflow(opts0);
+				r0 := tdnew(TD_DATETIME);
+				r0.boxed = tdcalv(x.o);
+				r0.ty = x.o.ty; r0.tm = x.o.tm; r0.td = x.o.td;
+				return mkobj(r0);
+			}
+			if(x.tag == JsRead->VSTR || tdis(x, TD_DATETIME) ||
+			   x.tag != JsRead->VOBJ){
+				o := tdaspdt(x);
+				tdsetoverflow(opts0);
+				r := tdnew(TD_DATETIME);
+				r.boxed = tdcalv(o);
+				r.ty = o.ty; r.tm = o.tm; r.td = o.td;
+				r.th = o.th; r.tmi = o.tmi; r.ts = o.ts;
+				r.tms = o.tms; r.tus = o.tus; r.tns = o.tns;
+				return mkobj(r);
+			}
+			o := tdpdtbag(x, opts0);
 			r := tdnew(TD_DATETIME);
 			r.boxed = tdcalv(o);
 			r.ty = o.ty; r.tm = o.tm; r.td = o.td;
@@ -18498,14 +18685,30 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		}
 		if(id == N_TD_PDATE_FROM){
 			x := argat(argv, 0);
-			tdsetoverflow(argat(argv, 1));
+			opts0 := argat(argv, 1);
 			if(tdis(x, TD_PDATE)){
+				tdsetoverflow(opts0);
 				o := tdnew(TD_PDATE);
 				o.ty = x.o.ty; o.tm = x.o.tm; o.td = x.o.td;
 				o.boxed = tdcalv(x.o);
 				return mkobj(o);
 			}
-			o := tdasdate(x);
+			if(tdis(x, TD_DATETIME)){
+				tdsetoverflow(opts0);
+				o := tdnew(TD_PDATE);
+				o.ty = x.o.ty; o.tm = x.o.tm; o.td = x.o.td;
+				o.boxed = tdcalv(x.o);
+				return mkobj(o);
+			}
+			if(x.tag == JsRead->VSTR || tdis(x, TD_ZDT)){
+				o := tdasdate(x);
+				tdsetoverflow(opts0);
+				r := tdnew(TD_PDATE);
+				r.ty = o.ty; r.tm = o.tm; r.td = o.td;
+				r.boxed = tdcalv(o);
+				return mkobj(r);
+			}
+			o := tdpdbag(x, opts0);
 			r := tdnew(TD_PDATE);
 			r.ty = o.ty; r.tm = o.tm; r.td = o.td;
 			r.boxed = tdcalv(o);
