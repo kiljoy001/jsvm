@@ -3776,10 +3776,19 @@ getprop(v: JsRead->V, name: string): JsRead->V
 		if(name == "text")
 			return nat(name, N_TEXT);
 	OK_DVIEW =>
-		if(name == "byteLength")
-			return mkint(o.nelem);
-		if(name == "byteOffset")
+		if(name == "byteLength" || name == "byteOffset"){
+			if(o.pval.tag == JsRead->VOBJ &&
+			   o.pval.o.nkind == OK_ABUF){
+				if(o.pval.o.tstr == "detached")
+					typethrow("ArrayBuffer is detached");
+				# a view that no longer fits is out of bounds
+				if(o.off + o.nelem > o.pval.o.off)
+					typethrow("DataView is out of bounds");
+			}
+			if(name == "byteLength")
+				return mkint(o.nelem);
 			return mkint(o.off);
+		}
 		if(name == "buffer")
 			return o.pval;
 		if(name == "getInt8")
@@ -18666,6 +18675,12 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				lim9 = 0;
 			if(po.takind != 0 && po.pval.tag == JsRead->VOBJ &&
 			   po.pval.o.nkind == OK_ABUF){
+				if(po.pval.o.tstr == "detached")
+					typethrow("ArrayBuffer is detached");
+				# a view that no longer fits is invalid
+				if(po.off + po.nelem * tabytes(po.takind) >
+				   po.pval.o.off)
+					typethrow("typed array is out of bounds");
 				av9 := po.pval.o.off - po.off;
 				if(av9 < 0)
 					av9 = 0;
@@ -18979,10 +18994,18 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				else
 					fl = rxflagsstr(argv[0].o.off);
 			}else{
-				src = strval(toprim(g, rr, argv[0], "string"));
+				# RegExp-like object: source and, when no flags
+				# argument is given, flags come from getters
+				src = strval(toprim(g, rr,
+					getprop(argv[0], "source"),
+					"string"));
 				if(argv != nil && len argv >= 2 &&
 				   argv[1].tag != JsRead->VUNDEF)
 					fl = symstr(argv[1]);
+				else
+					fl = strval(toprim(g, rr,
+						getprop(argv[0], "flags"),
+						"string"));
 			}
 		}else{
 			if(argv != nil && len argv >= 1 &&
@@ -19752,6 +19775,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(x.tag != JsRead->VOBJ || x.o.nkind == OK_SYMBOL ||
 			   x.o.nkind == OK_LIST)
 				typethrow("with requires an object");
+			# calendar and timeZone fields are not accepted
+			if(getprop(x, "calendar").tag != JsRead->VUNDEF ||
+			   getprop(x, "timeZone").tag != JsRead->VUNDEF)
+				typethrow("calendar and timeZone are not allowed");
 			o := recv.o;
 			# convert to local datetime, apply fields, rebuild
 			lo := tdnew(TD_DATETIME);
@@ -23273,6 +23300,35 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			o.boxed += ":" + strval(argv[0]);
 		return mkobj(o);
 	}
+	if(id == N_ARR_FINDLAST || id == N_ARR_FINDLASTIDX){
+		# array-likes with lengths beyond the int range are not
+		# materialised: only the first (last) index is inspected
+		if(recv.tag == JsRead->VOBJ &&
+		   recv.o.nkind != OK_LIST){
+			lenr := numval(toprim(g, rr,
+				getprop(recv, "length"), "number"));
+			if(!isnanx(lenr) && lenr > 2147483647.0){
+				kr := lenr - 1.0;
+				if(kr > 9007199254740990.0)
+					kr = 9007199254740990.0;
+				keyr := strval(mkreal(kr));
+				valr := getprop(recv, keyr);
+				three := array[3] of JsRead->V;
+				three[0] = valr;
+				three[1] = mkreal(kr);
+				three[2] = recv;
+				if(truthy(callv(g, rr, argat(argv, 0),
+				   argat(argv, 1), three))){
+					if(id == N_ARR_FINDLAST)
+						return valr;
+					return mkreal(kr);
+				}
+				if(id == N_ARR_FINDLASTIDX)
+					return mkint(-1);
+				return mkundef();
+			}
+		}
+	}
 	if(id >= N_ARR_EVERY && id <= N_ARR_OF){
 		i: int;
 		tavalidate(recv);
@@ -23573,6 +23629,22 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			   o.pval.o.nkind == OK_ABUF &&
 			   o.pval.o.tstr == "detached")
 				typethrow("ArrayBuffer is detached");
+			if(o.takind != 0){
+				# typed arrays read through the buffer so writes made
+				# via another view are observed
+				tasync(o);
+				if(src < tgt && tgt < src + n){
+					for(i = n - 1; i >= 0; i--)
+						o.elems[tgt+i] =
+							taelem(o, src+i);
+				}else{
+					for(i = 0; i < n; i++)
+						o.elems[tgt+i] =
+							taelem(o, src+i);
+				}
+				tasynco(o);
+				return orig2;
+			}
 			if(src < tgt && tgt < src + n){
 				for(i = n - 1; i >= 0; i--)
 					o.elems[tgt+i] = o.elems[src+i];
@@ -24461,6 +24533,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		   o.pval.o.nkind == OK_ABUF){
 			if(o.pval.o.tstr == "detached")
 				typethrow("ArrayBuffer is detached");
+			if(o.off + o.nelem > o.pval.o.off)
+				typethrow("DataView is out of bounds");
 			avail := o.pval.o.off - o.off;
 			if(avail < blim)
 				blim = avail;
@@ -25260,6 +25334,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(id == N_TA_SET){
 			src := argat(argv, 0);
 			at := tointarg(argat(argv, 1), 0);
+			# ToInteger(offset) may have detached the target
+			tavalidate_force(recv);
 			if(src.tag == JsRead->VOBJ &&
 			   src.o.nkind == OK_LIST){
 				for(i := 0; i < src.o.nelem &&
@@ -25295,7 +25371,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				tasynco(o);
 			}else
 				typethrow("set source is not an array");
-			tavalidate_force(recv);
+			# a target detached by a source getter simply ignores the
+			# out-of-bounds element writes
 			return mkundef();
 		}
 		lo := tointarg(argat(argv, 0), 0);
@@ -25390,6 +25467,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			   res2.o.nkind != OK_LIST ||
 			   res2.o.takind == 0)
 				typethrow("species constructor returned a non-typed array");
+			if(talen(res2.o) < hi - lo)
+				typethrow("typed array is too small");
 			return res2;
 		}
 		no := newtyped(o.takind, hi - lo);
@@ -26127,9 +26206,18 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 	if(id == N_DV_GETLEN || id == N_DV_GETOFF){
 		if(recv.tag != JsRead->VOBJ || recv.o.nkind != OK_DVIEW)
 			typethrow("not a DataView");
+		dvo := recv.o;
+		if(dvo.pval.tag == JsRead->VOBJ &&
+		   dvo.pval.o.nkind == OK_ABUF){
+			if(dvo.pval.o.tstr == "detached")
+				typethrow("ArrayBuffer is detached");
+			# a view that no longer fits in its buffer is out of bounds
+			if(dvo.off + dvo.nelem > dvo.pval.o.off)
+				typethrow("DataView is out of bounds");
+		}
 		if(id == N_DV_GETLEN)
-			return mkint(recv.o.nelem);
-		return mkint(recv.o.off);
+			return mkint(dvo.nelem);
+		return mkint(dvo.off);
 	}
 	if(id == N_ABUF_GETLEN){
 		if(recv.tag != JsRead->VOBJ || recv.o.nkind != OK_ABUF ||
@@ -33079,6 +33167,9 @@ taspeciescreate(recv: JsRead->V, n: int): JsRead->V
 	if(res.tag != JsRead->VOBJ || res.o.nkind != OK_LIST ||
 	   res.o.takind == 0)
 		typethrow("species constructor returned a non-typed array");
+	# TypedArrayCreate: the new array must be able to hold n elements
+	if(talen(res.o) < n)
+		typethrow("typed array is too small");
 	return res;
 }
 
