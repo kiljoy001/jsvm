@@ -11381,6 +11381,18 @@ tddiffdt(a0: ref JsRead->Obj, b0: ref JsRead->Obj, largest: string,
 	return tdmkdur(r);
 }
 
+# RangeError when the calendar part cannot be normalized to < 2^32 days or
+# the time part would move the date outside the representable range.
+tdreldurcheck(r: ref Dur)
+{
+	dpart := r.d + big 7 * r.w;
+	if(dpart >= big 4294967296 || dpart <= -big 4294967296)
+		errthrow(E_RANGE, "date duration is out of range");
+	tsec := r.h * big 3600 + r.mi * big 60 + r.s;
+	if(tsec >= big 100000000000000 || tsec <= -big 100000000000000)
+		errthrow(E_RANGE, "time duration is out of range");
+}
+
 tdaddpdt(o: ref JsRead->Obj, r: ref Dur, sg: int): ref JsRead->Obj
 {
 	months := sg * int (r.y * big 12 + r.mo);
@@ -19093,6 +19105,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				if(rel4.tag == JsRead->VOBJ)
 					tdchecktz(getprop(rel4, "timeZone"));
 				st4 := tdrelparse(rel4);
+				tdreldurcheck(dr);
 				en4 := tdaddpdt(st4, dr, 1);
 				daylen4 := big 86400000000000;
 				if(dunit == "week" || dunit == "day"){
@@ -19219,6 +19232,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				if(rel.tag == JsRead->VOBJ)
 					tdchecktz(getprop(rel, "timeZone"));
 				start := tdrelparse(rel);
+				tdreldurcheck(r2);
 				end := tdaddpdt(start, r2, 1);
 				end.tstr = start.tstr;
 				return tddiffdt(start, end, rl, rsmall, rinc, rmode);
@@ -20146,8 +20160,26 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 						errthrow(E_RANGE, "relativeTo is required");
 					}
 					st := tdrelparse(rel);
+					tdreldurcheck(da);
+					tdreldurcheck(db);
 					ea := tdaddpdt(st, da, 1);
 					eb := tdaddpdt(st, db, 1);
+					if(!tdvalidpdt(ea.ty, ea.tm, ea.td, ea.th,
+					   ea.tmi, ea.ts, ea.tms, ea.tus, ea.tns) ||
+					   !tdvalidpdt(eb.ty, eb.tm, eb.td, eb.th,
+					   eb.tmi, eb.ts, eb.tms, eb.tus, eb.tns))
+						errthrow(E_RANGE,
+						  "relativeTo target is out of range");
+					dda := daysfrom(ea.ty, ea.tm, ea.td) -
+						daysfrom(st.ty, st.tm, st.td);
+					ddb := daysfrom(eb.ty, eb.tm, eb.td) -
+						daysfrom(st.ty, st.tm, st.td);
+					if(big dda >= big 4294967296 ||
+					   big dda <= -big 4294967296 ||
+					   big ddb >= big 4294967296 ||
+					   big ddb <= -big 4294967296)
+						errthrow(E_RANGE,
+						  "date duration is out of range");
 					daylen3 := big 86400000000000;
 					na = big (daysfrom(ea.ty, ea.tm, ea.td) - daysfrom(st.ty, st.tm, st.td)) * daylen3 +
 						big ((ea.th * 3600 + ea.tmi * 60 + ea.ts) - (st.th * 3600 + st.tmi * 60 + st.ts)) * big 1000000000 +
