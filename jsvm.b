@@ -2899,8 +2899,15 @@ getprop(v: JsRead->V, name: string): JsRead->V
 		typethrow("undefined has no properties");
 	if(v.tag == JsRead->VNULL)
 		typethrow("null has no properties");
-	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_GLOBAL)
-		return getg(curg, name);
+	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_GLOBAL){
+		gvv := getg(curg, name);
+		if(gvv.tag != JsRead->VUNDEF)
+			return gvv;
+		# the global object inherits Object.prototype
+		if(objproto != nil)
+			return getprop(mkobj(objproto), name);
+		return gvv;
+	}
 	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_PROXY){
 		tr := proxytrap(v, "get");
 		if(tr.tag == JsRead->VFUNC || tr.tag == VNATIVE){
@@ -3072,8 +3079,14 @@ getprop(v: JsRead->V, name: string): JsRead->V
 		if(isnatgone(v.b, name))
 			return mkundef();
 		if((name == "name" || name == "length" ||
-		    name == "prototype") && isnatdel(v.b, name))
+		    name == "prototype") && isnatdel(v.b, name)){
+			# the deleted own property falls back to %Function.prototype%
+			if(name == "length")
+				return mkint(0);
+			if(name == "name")
+				return mkstr("");
 			return mkundef();
+		}
 		if(name == "name"){
 			if(v.s != "")
 				return mkstr(v.s);
@@ -3382,6 +3395,9 @@ getprop(v: JsRead->V, name: string): JsRead->V
 			if(name == "UTC")
 				return nat(name, N_DATE_UTC);
 		}
+		# native functions inherit from %Function.prototype%
+		if(funcproto != nil)
+			return getprop(mkobj(funcproto), name);
 		return mkundef();
 	}
 	if(v.tag == JsRead->VINT || v.tag == JsRead->VREAL){
@@ -4670,18 +4686,87 @@ uriunreserved(c: int, comp: int): int
 	return 0;
 }
 
+# append one code point encoded as UTF-8 (sys->sprint("%c") drops NUL)
+utf8app(out: string, cp: int): string
+{
+	bs := array[4] of byte;
+	n := 1;
+	if(cp < 128)
+		bs[0] = byte cp;
+	else if(cp < 2048){
+		bs[0] = byte (16rC0 | (cp >> 6));
+		bs[1] = byte (16r80 | (cp & 63));
+		n = 2;
+	}else if(cp < 65536){
+		bs[0] = byte (16rE0 | (cp >> 12));
+		bs[1] = byte (16r80 | ((cp >> 6) & 63));
+		bs[2] = byte (16r80 | (cp & 63));
+		n = 3;
+	}else{
+		bs[0] = byte (16rF0 | (cp >> 18));
+		bs[1] = byte (16r80 | ((cp >> 12) & 63));
+		bs[2] = byte (16r80 | ((cp >> 6) & 63));
+		bs[3] = byte (16r80 | (cp & 63));
+		n = 4;
+	}
+	return out + string bs[0:n];
+}
+
 urienc(s: string, comp: int): string
 {
 	hex := "0123456789ABCDEF";
 	out := "";
 	for(i := 0; i < len s; i++){
 		c := int s[i];
-		if(uriunreserved(c, comp))
+		# lone surrogates cannot be encoded as UTF-8
+		if(c >= 16rD800 && c <= 16rDFFF)
+			errthrow(E_URI, "URI malformed");
+		if(uriunreserved(c, comp)){
 			out += s[i:i+1];
-		else{
-			c = c & 255;
-			out += "%" + hex[c/16:c/16+1] + hex[c%16:c%16+1];
+			continue;
 		}
+		if(c < 128)
+			out += "%" + hex[c/16:c/16+1] +
+				hex[c%16:c%16+1];
+		else if(c < 2048)
+			out += "%" + hex[(192+(c>>6))/16:
+				(192+(c>>6))/16+1] +
+				hex[(192+(c>>6))%16:
+				(192+(c>>6))%16+1] +
+				"%" + hex[(128+(c&63))/16:
+				(128+(c&63))/16+1] +
+				hex[(128+(c&63))%16:
+				(128+(c&63))%16+1];
+		else if(c < 65536)
+			out += "%" + hex[(224+(c>>12))/16:
+				(224+(c>>12))/16+1] +
+				hex[(224+(c>>12))%16:
+				(224+(c>>12))%16+1] +
+				"%" + hex[(128+((c>>6)&63))/16:
+				(128+((c>>6)&63))/16+1] +
+				hex[(128+((c>>6)&63))%16:
+				(128+((c>>6)&63))%16+1] +
+				"%" + hex[(128+(c&63))/16:
+				(128+(c&63))/16+1] +
+				hex[(128+(c&63))%16:
+				(128+(c&63))%16+1];
+		else
+			out += "%" + hex[(240+(c>>18))/16:
+				(240+(c>>18))/16+1] +
+				hex[(240+(c>>18))%16:
+				(240+(c>>18))%16+1] +
+				"%" + hex[(128+((c>>12)&63))/16:
+				(128+((c>>12)&63))/16+1] +
+				hex[(128+((c>>12)&63))%16:
+				(128+((c>>12)&63))%16+1] +
+				"%" + hex[(128+((c>>6)&63))/16:
+				(128+((c>>6)&63))/16+1] +
+				hex[(128+((c>>6)&63))%16:
+				(128+((c>>6)&63))%16+1] +
+				"%" + hex[(128+(c&63))/16:
+				(128+(c&63))/16+1] +
+				hex[(128+(c&63))%16:
+				(128+(c&63))%16+1];
 	}
 	return out;
 }
@@ -4711,7 +4796,7 @@ uridec(s: string, comp: int): string
 			continue;
 		}
 		if(b < 128){
-			out += sys->sprint("%c", b);
+			out = utf8app(out, b);
 			i += 3;
 			continue;
 		}
@@ -4748,8 +4833,18 @@ uridec(s: string, comp: int): string
 			errthrow(E_URI, "URI malformed");
 		if(b == 244 && bs[1] > 143)
 			errthrow(E_URI, "URI malformed");
-		for(k = 0; k <= need; k++)
-			out += sys->sprint("%c", bs[k]);
+		# rebuild the code point from the UTF-8 bytes
+		cp := 0;
+		if(need == 1)
+			cp = ((bs[0] & 31) << 6) | (bs[1] & 63);
+		else if(need == 2)
+			cp = ((bs[0] & 15) << 12) |
+				((bs[1] & 63) << 6) | (bs[2] & 63);
+		else
+			cp = ((bs[0] & 7) << 18) |
+				((bs[1] & 63) << 12) |
+				((bs[2] & 63) << 6) | (bs[3] & 63);
+		out = utf8app(out, cp);
 		i = j + 3;
 	}
 	return out;
@@ -26353,7 +26448,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		k := 0;
 		if(argv != nil)
 			for(i := 0; i < len argv; i++){
-				c := int numval(argat(argv, i));
+				c := int numval(toprim(g, rr,
+					argat(argv, i), "number"));
 				if(c < 0 || c > 16r10FFFF)
 					errthrow(E_RANGE, "Invalid code point");
 				if(c < 128)
@@ -28549,22 +28645,14 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		return v;
 	}
 	if(id == N_STR_FROMCHAR){
-		n := 0;
-		if(argv != nil)
-			n = len argv;
-		buf := array[n * 3] of byte;
-		k := 0;
+		out := "";
 		if(argv != nil)
 			for(i := 0; i < len argv; i++){
-				c := int numval(argv[i]) & 16rFFFF;
-				if(c < 128)
-					buf[k++] = byte c;
-				else{
-					buf[k++] = byte (16rC0 | (c >> 6));
-					buf[k++] = byte (16r80 | (c & 16r3F));
-				}
+				c := int numval(toprim(g, rr, argv[i],
+					"number")) & 16rFFFF;
+				out = utf8app(out, c);
 			}
-		return mkstr(string buf[0:k]);
+		return mkstr(out);
 	}
 	if(id == N_MATH_FROUND){
 		x := numval(toprim(g, rr, argat(argv, 0), "number"));
@@ -29251,14 +29339,15 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		return mkobj(io);
 	}
 	if(id == N_ENCODEURI || id == N_ENCODECOMP){
+		# ToString runs first, so user toString/valueOf are observed
 		if(id == N_ENCODEURI)
-			return mkstr(urienc(strval(argat(argv, 0)), 0));
-		return mkstr(urienc(strval(argat(argv, 0)), 1));
+			return mkstr(urienc(symstr(argat(argv, 0)), 0));
+		return mkstr(urienc(symstr(argat(argv, 0)), 1));
 	}
 	if(id == N_DECODEURI || id == N_DECODECOMP){
 		if(id == N_DECODEURI)
-			return mkstr(uridec(strval(argat(argv, 0)), 0));
-		return mkstr(uridec(strval(argat(argv, 0)), 1));
+			return mkstr(uridec(symstr(argat(argv, 0)), 0));
+		return mkstr(uridec(symstr(argat(argv, 0)), 1));
 	}
 	if(id == N_GISFINITE || id == N_GISNAN){
 		x := numval(toprim(g, rr, argat(argv, 0), "number"));
@@ -29267,7 +29356,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		return mkbool(!isnanx(x) && !isinfx(x));
 	}
 	if(id == N_ESCAPE){
-		ex := strval(argat(argv, 0));
+		ex := symstr(argat(argv, 0));
 		hex := "0123456789ABCDEF";
 		out := "";
 		for(i := 0; i < len ex; i++){
@@ -29288,14 +29377,15 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		return mkstr(out);
 	}
 	if(id == N_UNESCAPE){
-		ux := strval(argat(argv, 0));
+		ux := symstr(argat(argv, 0));
 		out2 := "";
 		for(i := 0; i < len ux; i++){
 			if(ux[i] == '%' && i + 5 < len ux && ux[i+1] == 'u'){
 				hi := hexval(ux[i+2:i+4]);
 				lo := hexval(ux[i+4:i+6]);
 				if(hi >= 0 && lo >= 0){
-					out2 += sys->sprint("%c", hi * 256 + lo);
+					out2 = utf8app(out2,
+						hi * 256 + lo);
 					i += 5;
 					continue;
 				}
@@ -29304,7 +29394,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				hi := hexval(ux[i+1:i+2]);
 				lo := hexval(ux[i+2:i+3]);
 				if(hi >= 0 && lo >= 0){
-					out2 += sys->sprint("%c", hi * 16 + lo);
+					out2 = utf8app(out2, hi * 16 + lo);
 					i += 2;
 					continue;
 				}
