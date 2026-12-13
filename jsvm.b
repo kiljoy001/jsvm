@@ -1281,6 +1281,9 @@ callable(v: JsRead->V): int
 {
 	if(v.tag == JsRead->VFUNC || v.tag == VNATIVE)
 		return 1;
+	# [[IsHTMLDDA]] objects are callable
+	if(isdda(v) != 0)
+		return 1;
 	if(v.tag == JsRead->VOBJ &&
 	   (v.o.nkind == OK_BOUND || v.o.nkind == OK_PROXY))
 		return 1;
@@ -5160,6 +5163,16 @@ isdda(v: JsRead->V): int
 	   v.o.tstr == "@@html")
 		return 1;
 	return 0;
+}
+
+# GetMethod: null/undefined mean absent, anything else must be callable
+getmeth(v: JsRead->V): int
+{
+	if(v.tag == JsRead->VUNDEF || v.tag == JsRead->VNULL)
+		return 0;
+	if(callable(v) == 0)
+		typethrow("value is not a function");
+	return 1;
 }
 
 truthy(v: JsRead->V): int
@@ -23584,36 +23597,88 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(mf.tag != JsRead->VUNDEF && mf.tag != JsRead->VFUNC &&
 			   mf.tag != VNATIVE)
 				typethrow("Array.from: when provided, the second argument must be a function");
+			havemf := mf.tag == JsRead->VFUNC || mf.tag == VNATIVE;
+			thv := argat(argv, 2);
+			no = newlist();
+			itar := 0;
 			if(x.tag == JsRead->VOBJ && x.o.nkind == OK_LIST){
-				for(i = 0; i < x.o.nelem; i++)
-					listpush(no, x.o.elems[i]);
+				# elements are read one at a time: the mapper may
+				# change the ones that follow
+				for(i = 0; i < x.o.nelem; i++){
+					v := x.o.elems[i];
+					if(havemf){
+						two := array[2] of JsRead->V;
+						two[0] = v;
+						two[1] = mkint(i);
+						v = callv(g, rr, mf, thv, two);
+					}
+					listpush(no, v);
+				}
 			}else if(x.tag == JsRead->VSTR){
-				for(i = 0; i < len x.s; i++)
-					listpush(no, mkstr(x.s[i:i+1]));
+				itar = 1;
+				for(i = 0; i < len x.s; i++){
+					v := mkstr(x.s[i:i+1]);
+					if(havemf){
+						two := array[2] of JsRead->V;
+						two[0] = v;
+						two[1] = mkint(i);
+						v = callv(g, rr, mf, thv, two);
+					}
+					listpush(no, v);
+				}
 			}else if(x.tag == JsRead->VOBJ){
 				iv := getprop(x, "@@iterator");
-				if(iv.tag == JsRead->VFUNC || iv.tag == VNATIVE){
+				if(getmeth(iv) != 0){
+					itar = 1;
 					it := callv(g, rr, iv, x, nil);
 					nv := getprop(it, "next");
 					for(;;){
 						res := callv(g, rr, nv, it, nil);
 						if(truthy(getprop(res, "done")))
 							break;
-						listpush(no, getprop(res, "value"));
+						v := getprop(res, "value");
+						if(havemf){
+							two := array[2] of JsRead->V;
+							two[0] = v;
+							two[1] = mkint(no.nelem);
+							v = callv(g, rr, mf, thv, two);
+						}
+						listpush(no, v);
 					}
 				}else{
 					n := int numval(getprop(x, "length"));
-					for(i = 0; i < n; i++)
-						listpush(no, getindex(x, mkint(i)));
+					for(i = 0; i < n; i++){
+						v := getindex(x, mkint(i));
+						if(havemf){
+							two := array[2] of JsRead->V;
+							two[0] = v;
+							two[1] = mkint(i);
+							v = callv(g, rr, mf, thv, two);
+						}
+						listpush(no, v);
+					}
 				}
 			}
-			if((mf.tag == JsRead->VFUNC || mf.tag == VNATIVE) && no.nelem > 0){
-				for(i = 0; i < no.nelem; i++){
-					two := array[2] of JsRead->V;
-					two[0] = no.elems[i];
-					two[1] = mkint(i);
-					no.elems[i] = callv(g, rr, mf, argat(argv, 2), two);
-				}
+			# when this is a constructor, build the result through it
+			if(!(recv.tag == VNATIVE && recv.b == N_ARRAY_CTOR) &&
+			   (recv.tag == JsRead->VFUNC ||
+			    recv.tag == VNATIVE ||
+			    (recv.tag == JsRead->VOBJ &&
+			     (recv.o.nkind == OK_BOUND ||
+			      recv.o.nkind == OK_PROXY)))){
+				av := array[1] of JsRead->V;
+				av[0] = mkint(no.nelem);
+				av2 := mkundef();
+				if(itar != 0)
+					av2 = constructv(g, rr, recv,
+						mkundef(), nil);
+				else
+					av2 = constructv(g, rr, recv,
+						mkundef(), av);
+				for(i = 0; i < no.nelem; i++)
+					cset(av2, i, no.elems[i]);
+				setprop(av2, "length", mkint(no.nelem));
+				return av2;
 			}
 			return mkobj(no);
 		}
@@ -24612,7 +24677,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			typethrow("mapper must be a function");
 		tmp := newlist();
 		iv := getprop(x, "@@iterator");
-		if(iv.tag == JsRead->VFUNC || iv.tag == VNATIVE){
+		if(getmeth(iv) != 0){
 			it := callv(g, rr, iv, x, nil);
 			nv := getprop(it, "next");
 			for(;;){
@@ -25082,6 +25147,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return mkobj(ioz);
 		}
 		if(recv.tag != JsRead->VOBJ && recv.tag != JsRead->VFUNC)
+			typethrow("this is not an object");
+		# symbol primitives are boxed here but are not Objects
+		if(recv.tag == JsRead->VOBJ &&
+		   recv.o.nkind == OK_SYMBOL)
 			typethrow("this is not an object");
 		# argument validation happens before the iterator is looked up
 		if(id == N_ITER_TAKE || id == N_ITER_DROP){
@@ -25591,6 +25660,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			at := tointarg(argat(argv, 1), 0);
 			# ToInteger(offset) may have detached the target
 			tavalidate_force(recv);
+			if(at < 0)
+				errthrow(E_RANGE, "invalid typed array offset");
+			# targetLength is taken before the source length is read
+			tlen0 := o.nelem;
 			if(src.tag == JsRead->VOBJ &&
 			   src.o.nkind == OK_LIST){
 				for(i := 0; i < src.o.nelem &&
@@ -25615,6 +25688,14 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					}
 				}else{
 					ln3 := alenv(src);
+					# reading the length may have resized the target,
+					# but the range check uses the original length
+					if(at < 0)
+						errthrow(E_RANGE,
+							"invalid typed array offset");
+					if(at + ln3 > tlen0)
+						errthrow(E_RANGE,
+							"source is too large");
 					for(i = 0; i < ln3; i++)
 						listpush(tmp3,
 							agetv(src, i));
@@ -25624,8 +25705,19 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					o.elems[at+i] = tacoerce(o.takind,
 						tmp3.elems[i]);
 				tasynco(o);
-			}else
-				typethrow("set source is not an array");
+			}else if(src.tag == JsRead->VSTR){
+				# string sources are array-like over their characters
+				ln3 := len src.s;
+				if(at + ln3 > tlen0)
+					errthrow(E_RANGE, "source is too large");
+				for(i = 0; i < ln3; i++)
+					o.elems[at+i] = tacoerce(o.takind,
+						mkstr(src.s[i:i+1]));
+				tasynco(o);
+			}else if(src.tag == JsRead->VUNDEF ||
+			   src.tag == JsRead->VNULL)
+				typethrow("cannot convert undefined or null to object");
+			# other primitives ToObject to an object with no length
 			# a target detached by a source getter simply ignores the
 			# out-of-bounds element writes
 			return mkundef();
@@ -38626,7 +38718,19 @@ if(root.tag != JsRead->VFUNC){
 		setplain(tp2, "@@toStringTag",
 			mkstr(taname(TA_INT8 + tpi)));
 		pfset(tp2, "@@toStringTag", P_NONENUM | P_NONWRITE, 1);
+		setplain(tp2, "BYTES_PER_ELEMENT",
+			mkint(tabytes(TA_INT8 + tpi)));
+		pfset(tp2, "BYTES_PER_ELEMENT",
+			P_NONENUM | P_NONWRITE | P_NONCONF, 1);
 		taprotos[tpi] = tp2;
+	# the constructors carry the same read-only BYTES_PER_ELEMENT
+	for(tci := 0; tci < 11; tci++){
+		cp2 := getnatprop(N_TA_INT8 + tci);
+		setplain(cp2, "BYTES_PER_ELEMENT",
+			mkint(tabytes(TA_INT8 + tci)));
+		pfset(cp2, "BYTES_PER_ELEMENT",
+			P_NONENUM | P_NONWRITE | P_NONCONF, 1);
+	}
 	}
 	abufproto = ref JsRead->Obj;
 	abufproto.nkind = OK_PLAIN;
