@@ -207,7 +207,7 @@ N_OBJ_GROUPBY, N_DATE_TOJSON, N_NUM_TOSTRING,
 N_NF_RANGE, N_NF_RANGEPARTS, N_PLURAL_SELECTRANGE, N_SEG_CONTAINING,
 N_TA_TOHEX, N_TA_SETFROMHEX, N_TA_FROMHEX, N_TA_TOB64,
 N_TA_SETFROMB64, N_TA_FROMB64, N_REGEX_COMPILE,
-N_REGEX_ESCAPE: con iota;
+N_REGEX_ESCAPE, N_AGF_CTOR, N_ITER_ADISPOSE: con iota;
 
 # Temporal instance classes (Obj.cls for OK_PLAIN instances)
 TD_NONE, TD_PDATE, TD_PTIME, TD_DATETIME, TD_DURATION, TD_INSTANT,
@@ -395,6 +395,10 @@ tzln: int;
 tzlloaded: int;
 mseed: big = big 20171019;
 funcproto: ref JsRead->Obj;
+asynitproto: ref JsRead->Obj;	# %AsyncIteratorPrototype%
+agenproto: ref JsRead->Obj;	# %AsyncGeneratorPrototype%
+agfproto: ref JsRead->Obj;	# %AsyncGeneratorFunction.prototype%
+agfctor: JsRead->V;		# %AsyncGeneratorFunction%
 boolproto: ref JsRead->Obj;
 promiseproto: ref JsRead->Obj;
 numproto: ref JsRead->Obj;
@@ -532,7 +536,9 @@ arityof(name: string): int
 		return 0;
 	if(name == "__defineGetter__" || name == "__defineSetter__")
 		return 2;
-	if(name == "[Symbol.toStringTag]" || name == "get global" ||
+	if(name == "[Symbol.asyncDispose]" || name == "[Symbol.asyncIterator]" ||
+	   name == "[Symbol.toStringTag]" ||
+	   name == "get global" ||
 	   name == "get ignoreCase" || name == "get multiline" ||
 	   name == "get dotAll" || name == "get unicode" ||
 	   name == "get unicodeSets" || name == "get sticky" ||
@@ -1492,7 +1498,19 @@ resolvep(p: JsRead->V, v: JsRead->V)
 		return;
 	}
 	if(v.tag == JsRead->VOBJ){
-		tv := getprop(v, "then");
+		tv: JsRead->V;
+		tv = mkundef();
+		{
+			tv = getprop(v, "then");
+		} exception e {
+		"js: throw" =>
+			rejectp(p, throwval);
+			throwval.tag = JsRead->VUNDEF;
+			return;
+		"*" =>
+			rejectp(p, mkerr(E_ERROR, "then lookup failed"));
+			return;
+		}
 		if(tv.tag == JsRead->VFUNC || tv.tag == VNATIVE){
 			two := array[2] of JsRead->V;
 			two[0] = mkasyncp(-1, p, 4);
@@ -2837,6 +2855,8 @@ getprop(v: JsRead->V, name: string): JsRead->V
 		if(name == "prototype"){
 			po := ref JsRead->Obj;
 			po.nkind = OK_PLAIN;
+			if(isgen(v.f) && isasync(v.f) && agenproto != nil)
+				po.proto = agenproto;
 			setplain(po, "constructor", v);
 			pv = mkobj(po);
 			setfprop(v.f, "prototype", pv);
@@ -3805,6 +3825,11 @@ getprop(v: JsRead->V, name: string): JsRead->V
 			return nat(name, N_ABUF_SLICE);
 		}
 	OK_GEN =>
+		if(o.proto != nil){
+			pvg := getprop(mkobj(o.proto), name);
+			if(pvg.tag != JsRead->VUNDEF)
+				return pvg;
+		}
 		if(name == "next")
 			return nat(name, N_GEN_NEXT);
 		if(name == "return")
@@ -5922,6 +5947,42 @@ callv(g: ref G, rr: ref JsRead->R, fv: JsRead->V, recv: JsRead->V, argv: array o
 		}
 		if(fv.o.refkind == 5){
 			rejectp(fv.o.pval, av);
+			return mkundef();
+		}
+		if(fv.o.refkind == 10){
+			resolvep(fv.o.pval, mkundef());
+			return mkundef();
+		}
+		if(fv.o.refkind == 6){
+			# async generator yield: await value, then settle next()
+			resolvep(fv.o.pval, mkresult(av, 0));
+			return mkundef();
+		}
+		if(fv.o.refkind == 8){
+			# awaited yield fulfilled: settle the head request, resume
+			gi := fv.o.off;
+			if(gi >= 0 && gi < len gens && gens[gi] != nil){
+				gf := gens[gi];
+				if(gf.gqn > 0){
+					hp := gf.gqp[0];
+					agqdrop(gf);
+					resolvep(hp, mkresult(av, 0));
+				}
+				if(fv.o.gfn.tag == JsRead->VOBJ)
+					agstep(g, rr, fv.o.gfn, 0);
+			}
+			return mkundef();
+		}
+		if(fv.o.refkind == 9){
+			# awaited yield rejected: throw into the generator
+			gi2 := fv.o.off;
+			if(gi2 >= 0 && gi2 < len gens && gens[gi2] != nil){
+				gf2 := gens[gi2];
+				gf2.gval = av;
+				gf2.gresume = 3;
+				if(fv.o.gfn.tag == JsRead->VOBJ)
+					agstep(g, rr, fv.o.gfn, 2);
+			}
 			return mkundef();
 		}
 		async_resume(g, rr, fv.o.off, av, fv.o.refkind, fv.o.pval);
@@ -13589,6 +13650,7 @@ rxgstack: array of int;
 rxgsn: int;
 rxnogroup: int;
 rxgnames: array of string;
+rxgalts: array of string;		# alternative-path signature per group name
 rxraw: array of string;		# raw text of a \k<name> escape
 rxnnames: int;
 rxoff: array of int;		# range list offset per class node
@@ -13814,6 +13876,20 @@ rxesc(s: string, i: int): (int, int)
 	if(e == 'v') return (11, nx);
 	if(e == '0') return (0, nx);
 	if(e == 'b') return (8, nx);
+	if(e >= '0' && e <= '7'){
+		v := e - '0';
+		j := i + 1;
+		k := 1;
+		lim := 2;
+		if(e <= '3')
+			lim = 3;
+		while(k < lim && j < len s && s[j] >= '0' && s[j] <= '7'){
+			v = v * 8 + (int s[j] - '0');
+			j++;
+			k++;
+		}
+		return (v, j);
+	}
 	if(e == 'x' && i + 2 < len s){
 		h1 := rxhex(int s[i+1]);
 		h2 := rxhex(int s[i+2]);
@@ -13887,6 +13963,18 @@ rxclass(s: string, i: int): (string, int)
 				if(int s[i] == 'P')
 					neg = !neg;
 				i = j;
+				continue;
+			}
+			if(int s[i] == 'c' && i + 1 < len s &&
+			   ((s[i+1] >= 'a' && s[i+1] <= 'z') ||
+			    (s[i+1] >= 'A' && s[i+1] <= 'Z') ||
+			    (s[i+1] >= '0' && s[i+1] <= '9') ||
+			    s[i+1] == '_')){
+				ch := int s[i+1] % 32;
+				if(ch < 128)
+					set[ch] = '1';
+				prev = ch;
+				i = i + 1;
 				continue;
 			}
 			(e, ei) := rxesc(s, i);
@@ -14329,6 +14417,7 @@ rxparse(pat: string, flags: int): int
 		rxsave[gi0] = -1;
 		rxend[gi0] = -1;
 		rxgnames[gi0] = "";
+		rxgalts[gi0] = "";
 	}
 	rxflags = flags;
 	rxnparts = 0;
@@ -14337,7 +14426,17 @@ rxparse(pat: string, flags: int): int
 	(vs, nv) := rxvariants(pat);
 	for(vi := 0; vi < nv; vi++){
 		start := rxn;
+		nbase := rxng;
 		rxparse_seq(vs[vi]);
+		for(a9 := nbase; a9 < rxng && a9 < 64; a9++){
+			if(rxgnames[a9] == "")
+				continue;
+			for(b9 := nbase; b9 < a9; b9++)
+				if(rxgnames[b9] == rxgnames[a9] &&
+				   rxgalts[b9] == rxgalts[a9])
+					errthrow(E_SYNTAX,
+						"duplicate capture group name");
+		}
 		rxaddpart(start, rxn);
 	}
 	# a decimal escape beyond the group count is a legacy octal escape
@@ -14345,7 +14444,10 @@ rxparse(pat: string, flags: int): int
 		if(rxkind[ai3a] == 11 && rxoff[ai3a] > 0 &&
 		   rxoff[ai3a] >= rxng){
 			rxkind[ai3a] = 0;
-			rxch[ai3a] = rxoff[ai3a];
+			if(rxoff[ai3a] >= 8)
+				rxch[ai3a] = '0' + rxoff[ai3a];
+			else
+				rxch[ai3a] = rxoff[ai3a];
 			rxoff[ai3a] = 0;
 		}
 	}
@@ -14610,10 +14712,24 @@ rxprebody(body: string): int
 {
 	base := rxng;
 	i := 0;
+	depth := 0;
+	branch := array[32] of int;
 	while(i < len body){
 		c := int body[i];
 		if(c == '\\'){
 			i += 2;
+			continue;
+		}
+		if(c == '|'){
+			if(depth < 32)
+				branch[depth]++;
+			i++;
+			continue;
+		}
+		if(c == ')'){
+			if(depth > 0)
+				depth--;
+			i++;
 			continue;
 		}
 		if(c == '['){
@@ -14652,10 +14768,16 @@ rxprebody(body: string): int
 				if(nm != "" && !rxnmok(dm))
 					errthrow(E_SYNTAX,
 						"invalid capture group name");
-				if(rxng < 64)
+				sig := "";
+				for(bd := 0; bd <= depth && bd < 32; bd++)
+					sig += string branch[bd] + ".";
+				if(rxng < 64){
 					rxgnames[rxng] = dm;
+					rxgalts[rxng] = sig;
+				}
 				rxng++;
 			}
+			depth++;
 			i++;
 			continue;
 		}
@@ -14822,11 +14944,19 @@ rxparse_seq(pat: string): int
 			kind := 5;
 			if(pat[i+2] == '!')
 				kind = 6;
-			(inner, ni) := rxgroup(pat, i + 2);
+			(full5, ni) := rxgroup(pat, i);
+			inner := "";
+			if(len full5 >= 2)
+				inner = full5[2:];
 			bs5 := rxprebody(inner);
 			rxadd(kind, 0, 0, inner, 1, 1);
 			rxoff[rxn-1] = bs5;
-			i = ni;
+			# a lookahead is a quantifiable assertion (annexB)
+			(mn5, mx5, ni5, lz5) := rxquant2(pat, ni);
+			rxmin[rxn-1] = mn5;
+			rxmax[rxn-1] = mx5;
+			rxlazy[rxn-1] = lz5;
+			i = ni5;
 			continue;
 		}
 		if(c == '(' && i + 3 < len pat &&
@@ -14903,8 +15033,10 @@ rxparse_seq(pat: string): int
 							"invalid capture group name");
 					gida := rxng;
 					rxng++;
-					if(gida < 64 && named != 0)
+					if(gida < 64 && named != 0){
 						rxgnames[gida] = dma;
+						rxgalts[gida] = "";
+					}
 					bsa := rxprebody(alta);
 					rxadd(9, 0, 0, "", 1, 1);
 					rxoff[rxn-1] = gida;
@@ -14947,8 +15079,10 @@ rxparse_seq(pat: string): int
 					if(!rxnmok(dm9))
 						errthrow(E_SYNTAX,
 							"invalid capture group name");
-					if(gid9 < 64)
+					if(gid9 < 64){
 						rxgnames[gid9] = dm9;
+						rxgalts[gid9] = "";
+					}
 					i += 1 + k3 + 1;
 					continue;
 				}
@@ -15239,22 +15373,35 @@ rxmatchat(text: string, pos: int, ai: int): int
 		b7 := rxoff[ai];
 		if(b7 < 0)
 			b7 = 0;
-		rxnogroup = 0;
-		rxng = b7;
-		st7 := rxn;
-		rxparse_seq(inner7);
-		rxng = saveG7ng;
-		rxnogroup = saveG7;
-		en7 := rxn;
-		rxlimit = en7;
-		r7 := rxmatchat(text, pos, st7);
-		rxlimit = saveL7;
-		rxn = saveN7;
-		ok7 := r7 >= 0;
+		vs7: array of string;
+		nv7 := 0;
+		(vs7, nv7) = rxvariants(inner7);
+		ok7 := 0;
+		for(v7 := 0; v7 < nv7; v7++){
+			rxn = saveN7;
+			rxnogroup = 0;
+			rxng = b7;
+			st7 := rxn;
+			rxparse_seq(vs7[v7]);
+			rxng = saveG7ng;
+			rxnogroup = saveG7;
+			en7 := rxn;
+			rxlimit = en7;
+			r7 := rxmatchat(text, pos, st7);
+			rxlimit = saveL7;
+			rxn = saveN7;
+			if(r7 >= 0){
+				ok7 = 1;
+				break;
+			}
+		}
 		if(k == 6)
 			ok7 = !ok7;
-		if(!ok7)
+		if(!ok7){
+			if(rxmin[ai] == 0)
+				return rxmatchat(text, pos, ai + 1);
 			return -1;
+		}
 		return rxmatchat(text, pos, ai + 1);
 	}
 	if(k == 8){
@@ -17746,6 +17893,28 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		}
 		return mkbool(0);
 	}
+	if(id == N_AGF_CTOR){
+		src := "(function anonymous(";
+		n := 0;
+		if(argv != nil)
+			n = len argv;
+		for(i := 0; i + 1 < n; i++){
+			if(i > 0)
+				src += ",";
+			src += strval(toprim(curg, currr, argv[i], "string"));
+		}
+		src += "\n){\n";
+		if(n > 0)
+			src += strval(toprim(curg, currr, argv[n-1], "string"));
+		src += "\n})";
+		rv := doeval(g, rr, src, 0, mkundef());
+		if(rv.tag != JsRead->VFUNC)
+			typethrow("AsyncGeneratorFunction did not return a function");
+		# the in-VM compiler has no generator syntax: compile an
+		# ordinary body and mark the function as an async generator
+		rv.f.flags = rv.f.flags | (1 << 4) | (1 << 5);
+		return rv;
+	}
 	if(id == N_FUNCTION){
 		src := "(function anonymous(";
 		n := 0;
@@ -17831,7 +18000,11 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			OK_DATE => tag = "Date";
 			OK_SYMBOL => tag = "Symbol";
 			OK_DVIEW => tag = "DataView";
-			OK_GEN => tag = "Generator";
+			OK_GEN =>
+				if(recv.o.tstr == "async")
+					tag = "AsyncGenerator";
+				else
+					tag = "Generator";
 			OK_PROMISE => tag = "Promise";
 			OK_MAP => tag = "Map";
 			OK_SET => tag = "Set";
@@ -22643,6 +22816,31 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			typethrow("not a DisposableStack");
 		return ds_dispose(recv.o, 0);
 	}
+	if(id == N_ITER_ADISPOSE){
+		p := newpromise();
+		{
+			rv := getprop(recv, "return");
+			if(rv.tag == JsRead->VUNDEF || rv.tag == JsRead->VNULL)
+				resolvep(p, mkundef());
+			else if(!callable(rv))
+				typethrow("return is not a function");
+			else{
+				res := callv(g, rr, rv, recv, nil);
+				ap2 := newpromise();
+				resolvep(ap2, res);
+				cr := mkasyncp(-1, p, 10);
+				er := mkasyncp(-1, p, 5);
+				attach(ap2, cr, er, mkundef());
+			}
+		} exception ex {
+		"js: throw" =>
+			rejectp(p, throwval);
+			throwval.tag = JsRead->VUNDEF;
+		* =>
+			rejectp(p, mkerr(E_ERROR, "asyncDispose failed"));
+		}
+		return p;
+	}
 	if(id == N_ADS_DISPOSEASYNC){
 		if(recv.tag != JsRead->VOBJ || !hasplain(recv.o, "@@dse"))
 			typethrow("not an AsyncDisposableStack");
@@ -23047,6 +23245,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				if(sv9.tag == JsRead->VFUNC ||
 				   sv9.tag == VNATIVE)
 					return sv9;
+				if(isgen(ov.f) && isasync(ov.f) &&
+				   agfproto != nil)
+					return mkobj(agfproto);
 				return mkobj(funcproto);
 			}
 			if(ov.tag == VNATIVE)
@@ -25557,6 +25758,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					if(svg2.tag == JsRead->VFUNC ||
 					   svg2.tag == VNATIVE)
 						return svg2;
+					if(isgen(ov.f) && isasync(ov.f) &&
+					   agfproto != nil)
+						return mkobj(agfproto);
 					return mkobj(funcproto);
 				}
 				if(ov.tag == VNATIVE)
@@ -25599,6 +25803,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 						   svg.tag == VNATIVE)
 							return svg;
 					}
+					if(id == N_OBJ_PROTO && ov.tag == JsRead->VFUNC &&
+					   isgen(ov.f) && isasync(ov.f) &&
+					   agfproto != nil)
+						return mkobj(agfproto);
 					if(id == N_OBJ_PROTO)
 						return mkobj(funcproto);
 					if(id == N_OBJ_ISEXT)
@@ -29326,6 +29534,13 @@ Frame: adt {
 	ncatch:	int;
 	pending:	JsRead->V;
 	pendingbad:	int;
+	ayitsync:	int;
+	gqv:	array of JsRead->V;
+	gqm:	array of int;
+	gqp:	array of JsRead->V;
+	gqn:	int;
+	gresume:	int;
+	gval:	JsRead->V;
 	genv:	JsRead->V;
 	catchsp:	array of int;
 	catchpc:	array of int;
@@ -29676,6 +29891,15 @@ arrayreadok(id: int): int
 	return 1;
 }
 
+# [[Prototype]] of a function object
+vprotoof(v: JsRead->V): ref JsRead->Obj
+{
+	if(v.tag == JsRead->VFUNC && isgen(v.f) && isasync(v.f) &&
+	   agfproto != nil)
+		return agfproto;
+	return funcproto;
+}
+
 isnatctor(id: int): int
 {
 	if(id == N_OBJECT_CTOR || id == N_ARRAY_CTOR || id == N_FUNCTION ||
@@ -29686,7 +29910,8 @@ isnatctor(id: int): int
 	   id == N_PROMISE_CTOR || id == N_ABUF_CTOR || id == N_SAB_CTOR ||
 	   id == N_DVIEW_CTOR || id == N_TYPEDARRAY_CTOR ||
 	   id == N_BIGINT_CTOR || id == N_SYMBOL || id == N_PROXY_CTOR ||
-	   id == N_DS_CTOR || id == N_ADS_CTOR || id == N_SUPERR_CTOR)
+	   id == N_DS_CTOR || id == N_ADS_CTOR || id == N_SUPERR_CTOR ||
+	   id == N_AGF_CTOR)
 		return 1;
 	if(id >= N_TA_INT8 && id <= N_TA_BIGUINT64)
 		return 1;
@@ -31851,6 +32076,9 @@ mkframe(f: ref JsRead->Func, args: array of JsRead->V, recv: JsRead->V,
 	fr.cells = array[len f.locals] of ref JsRead->Obj;
 	fr.catchsp = array[32] of int;
 	fr.catchpc = array[32] of int;
+	fr.gqv = array[8] of JsRead->V;
+	fr.gqm = array[8] of int;
+	fr.gqp = array[8] of JsRead->V;
 	for(i := 0; i < len fr.loc; i++)
 		fr.loc[i].tag = JsRead->VUNDEF;
 	na := f.nargs;
@@ -32030,6 +32258,8 @@ arglist(av: JsRead->V): array of JsRead->V
 constructv(g: ref G, rr: ref JsRead->R, fv: JsRead->V, recv: JsRead->V,
            argv: array of JsRead->V): JsRead->V
 {
+	if(fv.tag == JsRead->VFUNC && isgen(fv.f))
+		typethrow("not a constructor");
 	if(fv.tag == VNATIVE && !isnatctor(fv.b) && fv.b != N_ITER_CTOR)
 		typethrow("not a constructor");
 	if(fv.tag == JsRead->VOBJ && fv.o.nkind == OK_BOUND &&
@@ -32126,7 +32356,7 @@ constructv(g: ref G, rr: ref JsRead->R, fv: JsRead->V, recv: JsRead->V,
 	rv2 := callv(g, rr, fv, mkobj(th), argv);
 	constructing = 0;
 	newtargetv = oldnt;
-	if(rv2.tag == JsRead->VOBJ)
+	if(rv2.tag == JsRead->VOBJ || rv2.tag == JsRead->VFUNC)
 		return rv2;
 	return mkobj(th);
 }
@@ -32167,6 +32397,20 @@ mkgen(g: ref G, rr: ref JsRead->R, f: ref JsRead->Func,
 	o.nkind = OK_GEN;
 	o.off = idx;
 	o.refkind = 0;
+	if(agenproto != nil && isgen(f) && isasync(f)){
+		o.tstr = "async";
+		# OrdinaryCreateFromConstructor: use the function's prototype
+		# when it is an object, else %AsyncGeneratorPrototype%
+		pvg := getfprop(f, "prototype");
+		if(pvg.tag != JsRead->VOBJ){
+			igp := ref JsRead->Obj;
+			igp.nkind = OK_PLAIN;
+			igp.proto = agenproto;
+			pvg = mkobj(igp);
+			setfprop(f, "prototype", pvg);
+		}
+		o.proto = pvg.o;
+	}
 	gv := mkobj(o);
 	fr.genv = gv;
 	{
@@ -32176,7 +32420,7 @@ mkgen(g: ref G, rr: ref JsRead->R, f: ref JsRead->Func,
 	"g:*" =>
 		if(trace)
 			sys->print("mkgen suspended\n");
-		o.refkind = 1;
+		o.refkind = 0;
 	* =>
 		if(trace)
 			sys->print("mkgen other exception\n");
@@ -32240,6 +32484,40 @@ mkasyncp(idx: int, p: JsRead->V, mode: int): JsRead->V
 	return mkobj(o);
 }
 
+# async generator requests queue on the frame; a request is settled only
+# when the generator suspends with a yield or completes.
+agqpush(fr: ref Frame, sent: JsRead->V, magic: int, p: JsRead->V)
+{
+	if(fr.gqn >= len fr.gqv){
+		n := len fr.gqv + 8;
+		nv := array[n] of JsRead->V;
+		nm := array[n] of int;
+		np := array[n] of JsRead->V;
+		for(i := 0; i < fr.gqn; i++){
+			nv[i] = fr.gqv[i];
+			nm[i] = fr.gqm[i];
+			np[i] = fr.gqp[i];
+		}
+		fr.gqv = nv;
+		fr.gqm = nm;
+		fr.gqp = np;
+	}
+	fr.gqv[fr.gqn] = sent;
+	fr.gqm[fr.gqn] = magic;
+	fr.gqp[fr.gqn] = p;
+	fr.gqn++;
+}
+
+agqdrop(fr: ref Frame)
+{
+	for(i := 0; i + 1 < fr.gqn; i++){
+		fr.gqv[i] = fr.gqv[i+1];
+		fr.gqm[i] = fr.gqm[i+1];
+		fr.gqp[i] = fr.gqp[i+1];
+	}
+	fr.gqn--;
+}
+
 asynccall(g: ref G, rr: ref JsRead->R, f: ref JsRead->Func,
           args: array of JsRead->V, recv: JsRead->V,
           env: array of ref JsRead->Obj): JsRead->V
@@ -32268,6 +32546,14 @@ async_resume(g: ref G, rr: ref JsRead->R, idx: int, sent: JsRead->V,
 	}
 	fr := gens[idx];
 	ag := fr.genv.tag == JsRead->VOBJ && fr.genv.o.nkind == OK_GEN;
+	if(ag){
+		fr.gval = sent;
+		if(mode != 0)
+			agstep(g, rr, fr.genv, 2);
+		else
+			agstep(g, rr, fr.genv, 1);
+		return;
+	}
 	if(mode != 0){
 		fr.pending = sent;
 		fr.pendingbad = 1;
@@ -32276,11 +32562,7 @@ async_resume(g: ref G, rr: ref JsRead->R, idx: int, sent: JsRead->V,
 	{
 		rv := runframe(g, rr, fr);
 		gens[idx] = nil;
-		if(ag){
-			fr.genv.o.refkind = 3;
-			resolvep(p, mkresult(rv, 1));
-		}else
-			resolvep(p, rv);
+		resolvep(p, rv);
 	} exception e {
 	"a:await" =>
 		av := yieldval;
@@ -32289,10 +32571,6 @@ async_resume(g: ref G, rr: ref JsRead->R, idx: int, sent: JsRead->V,
 		cr := mkasyncp(idx, p, 0);
 		er := mkasyncp(idx, p, 1);
 		attach(ap, cr, er, mkundef());
-	"g:yield" =>
-		if(ag)
-			fr.genv.o.refkind = 2;
-		resolvep(p, mkresult(yieldval, 0));
 	"js: throw" =>
 		gens[idx] = nil;
 		rejectp(p, throwval);
@@ -32303,63 +32581,133 @@ async_resume(g: ref G, rr: ref JsRead->R, idx: int, sent: JsRead->V,
 	}
 }
 
+# AsyncGeneratorResumeNext.  rk 0 processes the head request (resuming a
+# suspended generator with the request's value and completion kind);
+# rk 1/2 restart an await continuation (value / throw), which settles the
+# head request only when the generator next yields or completes.
+agstep(g: ref G, rr: ref JsRead->R, gen: JsRead->V, rk: int): int
+{
+	o := gen.o;
+	idx := o.off;
+	for(;;){
+		if(idx < 0 || idx >= len gens || gens[idx] == nil)
+			return 0;
+		fr := gens[idx];
+		if(fr.gqn == 0)
+			return 0;
+		if(o.refkind == 1 && rk == 0)
+			return 0;
+		p := fr.gqp[0];
+		sent := fr.gqv[0];
+		magic := fr.gqm[0];
+		if(rk == 0){
+			if(o.refkind == 3){
+				agqdrop(fr);
+				if(magic == 2)
+					rejectp(p, sent);
+				else if(magic == 1)
+					resolvep(p, mkresult(sent, 1));
+				else
+					resolvep(p, mkresult(mkundef(), 1));
+				continue;
+			}
+			if(o.refkind == 2){
+				pushv(fr, sent);
+				pushv(fr, mkint(magic));
+			}else{
+				if(magic == 2){
+					o.refkind = 3;
+					agqdrop(fr);
+					gens[idx] = nil;
+					rejectp(p, sent);
+					continue;
+				}
+				if(magic == 1){
+					o.refkind = 3;
+					agqdrop(fr);
+					gens[idx] = nil;
+					resolvep(p, mkresult(sent, 1));
+					continue;
+				}
+			}
+		}else{
+			if(rk == 1)
+				pushv(fr, fr.gval);
+			else{
+				fr.pending = fr.gval;
+				fr.pendingbad = 1;
+			}
+		}
+		rk = 0;
+		fr.gresume = 0;
+		{
+			rv := runframe(g, rr, fr);
+			o.refkind = 3;
+			agqdrop(fr);
+			gens[idx] = nil;
+			resolvep(p, mkresult(rv, 1));
+			continue;
+		} exception e {
+		"a:await" =>
+			o.refkind = 1;
+			ap := newpromise();
+			resolvep(ap, yieldval);
+			cr := mkasyncp(idx, p, 0);
+			er := mkasyncp(idx, p, 1);
+			attach(ap, cr, er, mkundef());
+			return 0;
+		"g:yield" =>
+			o.refkind = 2;
+			ap := newpromise();
+			resolvep(ap, yieldval);
+			cr := mkasyncp(idx, p, 8);
+			cr.o.gfn = gen;
+			er := mkasyncp(idx, p, 9);
+			er.o.gfn = gen;
+			attach(ap, cr, er, mkundef());
+			return 0;
+		"g:ystar" =>
+			o.refkind = 2;
+			agqdrop(fr);
+			resolvep(p, mkresult(yieldval, 0));
+			continue;
+		"js: throw" =>
+			o.refkind = 3;
+			agqdrop(fr);
+			gens[idx] = nil;
+			rejectp(p, throwval);
+			throwval.tag = JsRead->VUNDEF;
+			continue;
+		* =>
+			o.refkind = 3;
+			agqdrop(fr);
+			gens[idx] = nil;
+			rejectp(p, mkerr(E_ERROR, "async generator failed"));
+			continue;
+		}
+	}
+}
+
 agennext(g: ref G, rr: ref JsRead->R, gen: JsRead->V,
         argv: array of JsRead->V, magic: int): JsRead->V
 {
 	o := gen.o;
 	p := newpromise();
-	if(o.refkind == 3){
-		if(magic == 1 && argv != nil && len argv >= 1)
-			resolvep(p, mkresult(argv[0], 1));
-		else if(magic == 2)
-			rejectp(p, mkundef());
+	sent := mkundef();
+	if(argv != nil && len argv >= 1)
+		sent = argv[0];
+	if(o.off < 0 || o.off >= len gens || gens[o.off] == nil){
+		if(magic == 2)
+			rejectp(p, sent);
+		else if(magic == 1)
+			resolvep(p, mkresult(sent, 1));
 		else
 			resolvep(p, mkresult(mkundef(), 1));
 		return p;
 	}
 	fr := gens[o.off];
-	sent := mkundef();
-	if(argv != nil && len argv >= 1)
-		sent = argv[0];
-	if(o.refkind == 2){
-		pushv(fr, sent);
-		pushv(fr, mkint(magic));
-	}else if(magic != 0){
-		o.refkind = 3;
-		gens[o.off] = nil;
-		if(magic == 2){
-			rejectp(p, sent);
-			return p;
-		}
-		resolvep(p, mkresult(sent, 1));
-		return p;
-	}
-	{
-		rv := runframe(g, rr, fr);
-		o.refkind = 3;
-		gens[o.off] = nil;
-		resolvep(p, mkresult(rv, 1));
-	} exception e {
-	"g:yield" =>
-		o.refkind = 2;
-		resolvep(p, mkresult(yieldval, 0));
-	"a:await" =>
-		o.refkind = 1;
-		ap2 := newpromise();
-		resolvep(ap2, yieldval);
-		cr := mkasyncp(o.off, p, 0);
-		er := mkasyncp(o.off, p, 1);
-		attach(ap2, cr, er, mkundef());
-	"js: throw" =>
-		o.refkind = 3;
-		gens[o.off] = nil;
-		rejectp(p, throwval);
-		throwval.tag = JsRead->VUNDEF;
-	* =>
-		o.refkind = 3;
-		gens[o.off] = nil;
-		rejectp(p, mkerr(E_ERROR, "async generator failed"));
-	}
+	agqpush(fr, sent, magic, p);
+	agstep(g, rr, gen, 0);
 	return p;
 }
 
@@ -33151,10 +33499,12 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			# top of stack is the inner iterator's result object
 			res := popv(fr);
 			yieldval = getprop(res, "value");
-			raise "g:yield";
+			raise "g:ystar";
 		K_ASYNC_YIELD_STAR =>
 			yieldval = popv(fr);
-			raise "g:yield";
+			if(fr.ayitsync != 0)
+				raise "g:yield";
+			raise "g:ystar";
 		K_INITIAL_YIELD =>
 			raise "g:initial";
 		K_AWAIT =>
@@ -33176,8 +33526,7 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 		K_TYPEOF_IS_FUNC or K_TYPEOF_IS_UNDEF =>
 			ov := popv(fr);
 			if(kind[op] == K_TYPEOF_IS_FUNC)
-				pushv(fr, mkbool(ov.tag == JsRead->VFUNC || ov.tag == VNATIVE ||
-					(ov.tag == JsRead->VOBJ && ov.o.nkind == OK_BOUND)));
+				pushv(fr, mkbool(callable(ov)));
 			else
 				pushv(fr, mkbool(ov.tag == JsRead->VUNDEF));
 		K_FOR_OF_START =>
@@ -33226,9 +33575,18 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			if(xv2.tag != JsRead->VOBJ && xv2.tag != JsRead->VFUNC)
 				typethrow("value is not async iterable");
 			mv2 := getprop(xv2, "@@asyncIterator");
-			if(mv2.tag != JsRead->VFUNC && mv2.tag != VNATIVE)
+			fr.ayitsync = 0;
+			if(mv2.tag != JsRead->VUNDEF && mv2.tag != JsRead->VNULL &&
+			   !callable(mv2))
+				typethrow("@@asyncIterator is not a function");
+			if(!callable(mv2)){
 				mv2 = getprop(xv2, "@@iterator");
-			if(mv2.tag != JsRead->VFUNC && mv2.tag != VNATIVE)
+				fr.ayitsync = 1;
+				if(mv2.tag != JsRead->VUNDEF &&
+				   mv2.tag != JsRead->VNULL && !callable(mv2))
+					typethrow("@@iterator is not a function");
+			}
+			if(!callable(mv2))
 				typethrow("value is not async iterable");
 			it2 := callv(g, rr, mv2, xv2, nil);
 			nv2 := getprop(it2, "next");
@@ -33948,7 +34306,8 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			JsRead->VFUNC or VNATIVE => ts = "function";
 			JsRead->VOBJ =>
 				if(o.o.nkind == OK_BOUND ||
-				   o.o.nkind == OK_PROXY)
+				   o.o.nkind == OK_PROXY ||
+				   o.o.nkind == OK_ASYNC)
 					ts = "function";
 				else if(o.o.nkind == OK_SYMBOL)
 					ts = "symbol";
@@ -34015,6 +34374,8 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			fv := popv(fr);
 			if(fv.tag == VNATIVE && !isnatctor(fv.b) &&
 			   fv.b != N_ITER_CTOR)
+				typethrow("not a constructor");
+			if(fv.tag == JsRead->VFUNC && isgen(fv.f))
 				typethrow("not a constructor");
 			if(fv.tag == JsRead->VOBJ &&
 			   fv.o.nkind == OK_BOUND &&
@@ -34256,10 +34617,15 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 					yes = av.tag == JsRead->VOBJ && av.o.nkind == OK_PLAIN && av.o.cls == TD_DURATION;
 				else if(ct.b == N_TD_INSTANT_CTOR)
 					yes = av.tag == JsRead->VOBJ && av.o.nkind == OK_PLAIN && av.o.cls == TD_INSTANT;
-				else if(av.tag == JsRead->VOBJ){
+				else if(av.tag == JsRead->VOBJ ||
+					av.tag == JsRead->VFUNC){
 					tp := getprop(ct, "prototype");
 					if(tp.tag == JsRead->VOBJ){
-						cur := av.o.proto;
+						cur: ref JsRead->Obj;
+						if(av.tag == JsRead->VOBJ)
+							cur = av.o.proto;
+						else
+							cur = vprotoof(av);
 						for(k := 0; cur != nil && k < 32; k++){
 							if(cur == tp.o){
 								yes = 1;
@@ -34443,6 +34809,7 @@ init(nil: ref Draw->Context, argv: list of string)
 	rxend = array[64] of int;
 	rxgstack = array[64] of int;
 	rxgnames = array[64] of string;
+	rxgalts = array[64] of string;
 	rxraw = array[RX_MAX] of string;
 	rxmax = array[RX_MAX] of int;
 	natdel = array[4096] of int;
@@ -35750,6 +36117,43 @@ if(root.tag != JsRead->VFUNC){
 	setplain(funcproto, "toString", mkn(N_TOSTRING, "toString"));
 	setplain(funcproto, "constructor", mkn(N_FUNCTION, "constructor"));
 	setplain(funcproto, "@@hasInstance", mknative(N_FUNC_HASINSTANCE));
+	# async generator intrinsics
+	agfctor = nat("AsyncGeneratorFunction", N_AGF_CTOR);
+	asynitproto = ref JsRead->Obj;
+	asynitproto.nkind = OK_PLAIN;
+	asynitproto.proto = objproto;
+	setplain(asynitproto, "@@asyncIterator",
+		mkn(N_VALUEOF, "[Symbol.asyncIterator]"));
+	pfset(asynitproto, "@@asyncIterator", P_NONENUM, 1);
+	setplain(asynitproto, "@@asyncDispose",
+		mkn(N_ITER_ADISPOSE, "[Symbol.asyncDispose]"));
+	pfset(asynitproto, "@@asyncDispose", P_NONENUM, 1);
+	agfproto = ref JsRead->Obj;
+	agfproto.nkind = OK_PLAIN;
+	agfproto.proto = funcproto;
+	agenproto = ref JsRead->Obj;
+	agenproto.nkind = OK_PLAIN;
+	agenproto.proto = asynitproto;
+	setplain(agfproto, "prototype", mkobj(agenproto));
+	setplain(agfproto, "constructor", agfctor);
+	setplain(agfproto, "@@toStringTag", mkstr("AsyncGeneratorFunction"));
+	agfc := getnatprop(N_AGF_CTOR);
+	setplain(agfc, "prototype", mkobj(agfproto));
+	pfset(agfc, "prototype", P_NONENUM | P_NONWRITE | P_NONCONF, 1);
+	pfset(agfproto, "prototype", P_NONENUM | P_NONWRITE, 1);
+	pfset(agfproto, "constructor", P_NONENUM | P_NONWRITE, 1);
+	pfset(agfproto, "@@toStringTag", P_NONENUM | P_NONWRITE, 1);
+	setplain(agenproto, "next", mkn(N_GEN_NEXT, "next"));
+	setplain(agenproto, "return", mkn(N_GEN_RETURN, "return"));
+	setplain(agenproto, "throw", mkn(N_GEN_THROW, "throw"));
+	setplain(agenproto, "constructor", mkobj(agfproto));
+	setplain(agenproto, "@@toStringTag", mkstr("AsyncGenerator"));
+	pfset(agenproto, "next", P_NONENUM, 1);
+	pfset(agenproto, "return", P_NONENUM, 1);
+	pfset(agenproto, "throw", P_NONENUM, 1);
+	pfset(agenproto, "constructor", P_NONENUM | P_NONWRITE, 1);
+	pfset(agenproto, "@@toStringTag", P_NONENUM | P_NONWRITE, 1);
+
 		symproto = ref JsRead->Obj;
 	symproto.nkind = OK_PLAIN;
 	setplain(symproto, "toString", mkn(N_SYM_TOSTRING, "toString"));

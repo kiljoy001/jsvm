@@ -244,7 +244,8 @@ def run_one(path, opts):
 
     # async tests need the runner-provided $DONE and asyncTest helpers
     async_test = "async" in flags
-    wanted = ["assert.js"]
+    # sta.js defines Test262Error, which assert.js depends on
+    wanted = ["sta.js", "assert.js"]
     if async_test:
         wanted += ["doneprintHandle.js", "asyncHelpers.js"]
     wanted += [x for x in includes if x not in wanted]
