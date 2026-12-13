@@ -1080,13 +1080,27 @@ array_mutator(id: int, recv: JsRead->V, argv: array of JsRead->V): JsRead->V
 		if(cnt <= 0)
 			return recv;
 		if(src < tgt && tgt < src + cnt){
-			for(k = cnt - 1; k >= 0; k--)
-				setindex(recv, mkint(tgt + k),
-					getindex(recv, mkint(src + k)));
+			for(k = cnt - 1; k >= 0; k--){
+				fromKey := sys->sprint("%d", src + k);
+				if(hasprop(recv, fromKey, 0))
+					setindex(recv, mkint(tgt + k),
+						getindex(recv,
+						 mkint(src + k)));
+				else if(delprop(recv,
+					mkint(tgt + k)) == 0)
+					typethrow("cannot delete property");
+			}
 		}else{
-			for(k = 0; k < cnt; k++)
-				setindex(recv, mkint(tgt + k),
-					getindex(recv, mkint(src + k)));
+			for(k = 0; k < cnt; k++){
+				fromKey := sys->sprint("%d", src + k);
+				if(hasprop(recv, fromKey, 0))
+					setindex(recv, mkint(tgt + k),
+						getindex(recv,
+						 mkint(src + k)));
+				else if(delprop(recv,
+					mkint(tgt + k)) == 0)
+					typethrow("cannot delete property");
+			}
 		}
 		return recv;
 	}
@@ -3631,7 +3645,7 @@ getprop(v: JsRead->V, name: string): JsRead->V
 		if(name == "with")
 			return nat(name, N_ARR_WITH);
 		if(name == "toLocaleString")
-			return nat(name, N_ARR_TOLOCALE);
+			return tafn(nat(name, N_ARR_TOLOCALE), name);
 		if(name == "toString")
 			return nat(name, N_ARR_TOSTRING);
 	OK_PROMISE =>
@@ -6004,10 +6018,7 @@ callv(g: ref G, rr: ref JsRead->R, fv: JsRead->V, recv: JsRead->V, argv: array o
 			if(recv.tag != JsRead->VOBJ ||
 			   recv.o.nkind != OK_LIST || recv.o.takind == 0)
 				typethrow("this is not a typed array");
-			if(recv.o.pval.tag == JsRead->VOBJ &&
-			   recv.o.pval.o.nkind == OK_ABUF &&
-			   recv.o.pval.o.tstr == "detached")
-				typethrow("ArrayBuffer is detached");
+			tavalidate(recv);
 			oldtam := tamethod;
 			tamethod = 1;
 			{
@@ -22353,6 +22364,23 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			setplain(dsc, "set", fv);
 		setplain(dsc, "enumerable", mkbool(1));
 		setplain(dsc, "configurable", mkbool(1));
+		if(recv.tag == JsRead->VOBJ &&
+		   recv.o.nkind == OK_PROXY){
+			tr := proxytrap(recv, "defineProperty");
+			if(callable(tr)){
+				three := array[3] of JsRead->V;
+				three[0] = recv.o.pval;
+				three[1] = mkstr(key);
+				three[2] = mkobj(dsc);
+				db := truthy(callv(g, rr, tr,
+					recv.o.gfn, three));
+				if(!db)
+					typethrow("proxy defineProperty returned false");
+				return mkundef();
+			}
+			defpropobj(recv.o.pval.o, key, dsc);
+			return mkundef();
+		}
 		if(recv.tag == JsRead->VOBJ){
 			defpropobj(recv.o, key, dsc);
 			return mkundef();
@@ -22363,20 +22391,48 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(recv.tag != JsRead->VOBJ)
 			return mkundef();
 		key := propekey(argat(argv, 0));
-		q := recv.o;
-		for(d := 0; d < 32 && q != nil; d++){
-			for(i := 0; i < q.nprop; i++)
-				if(q.props[i].name == key){
-					pv := q.props[i].val;
-					if(pv.tag == JsRead->VOBJ &&
-					   pv.o.nkind == OK_ACCESSOR)
+		cur := recv;
+		for(d := 0; d < 64; d++){
+			if(cur.tag != JsRead->VOBJ)
+				return mkundef();
+			if(cur.o.nkind == OK_PROXY){
+				dscv := proxy_desc(cur, key);
+				if(dscv.tag != JsRead->VUNDEF){
+					if(dscv.tag == JsRead->VOBJ){
+						acc := "set";
 						if(id == N_OBJ_LOOKGETTER)
-							return pv.o.gfn;
-						else
-							return pv.o.sfn;
+							acc = "get";
+						pv := getplain(dscv.o, acc);
+						if(pv.tag != JsRead->VUNDEF)
+							return pv;
+					}
 					return mkundef();
 				}
-			q = q.proto;
+				nxt := proxy_getproto(cur);
+				if(nxt.tag != JsRead->VOBJ)
+					return mkundef();
+				cur = nxt;
+				continue;
+			}
+			q := cur.o;
+			if(hasplain(q, key)){
+				pv := getplain(q, key);
+				if(pv.tag == JsRead->VOBJ &&
+				   pv.o.nkind == OK_ACCESSOR){
+					if(id == N_OBJ_LOOKGETTER)
+						return pv.o.gfn;
+					return pv.o.sfn;
+				}
+				return mkundef();
+			}
+			if(q.nullproto != 0)
+				return mkundef();
+			if(q.proto != nil)
+				cur = mkobj(q.proto);
+			else if(objproto != nil)
+				cur = mkobj(objproto);
+			else
+				return mkundef();
 		}
 		return mkundef();
 	}
@@ -23587,15 +23643,40 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 	}
 	if(id == N_TA_FROM || id == N_TA_OF){
 		k := 0;
+		custom := 0;
 		if(recv.tag == VNATIVE && recv.b >= N_TA_INT8 && recv.b <= N_TA_BIGUINT64)
 			k = TA_INT8 + (recv.b - N_TA_INT8);
-		else
-			typethrow("not a typed array constructor");
+		else{
+			if(recv.tag == JsRead->VFUNC){
+				# arrows, methods and generators have no [[Construct]]
+				if((recv.f.flags & 1) == 0)
+					typethrow("not a constructor");
+			}else if(recv.tag == VNATIVE){
+				if(!isnatctor(recv.b))
+					typethrow("not a constructor");
+			}else if(!(recv.tag == JsRead->VOBJ &&
+				(recv.o.nkind == OK_BOUND ||
+				 recv.o.nkind == OK_PROXY)))
+				typethrow("not a typed array constructor");
+			custom = 1;
+		}
 		if(id == N_TA_OF){
 			tmp := newlist();
 			if(argv != nil)
 				for(i := 0; i < len argv; i++)
 					listpush(tmp, argv[i]);
+			if(custom != 0){
+				cone := array[1] of JsRead->V;
+				cone[0] = mkint(tmp.nelem);
+				cres := constructv(g, rr, recv,
+					mkundef(), cone);
+				if(cres.tag != JsRead->VOBJ)
+					typethrow("constructor did not return an object");
+				for(i = 0; i < tmp.nelem; i++)
+					setprop(cres, sys->sprint("%d", i),
+						tmp.elems[i]);
+				return cres;
+			}
 			return mkobj(filltyped(k, tmp));
 		}
 		x := argat(argv, 0);
@@ -23628,6 +23709,18 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				two[1] = mkint(i);
 				tmp.elems[i] = callv(g, rr, mf, argat(argv, 2), two);
 			}
+		if(custom != 0){
+			cone2 := array[1] of JsRead->V;
+			cone2[0] = mkint(tmp.nelem);
+			cres2 := constructv(g, rr, recv,
+				mkundef(), cone2);
+			if(cres2.tag != JsRead->VOBJ)
+				typethrow("constructor did not return an object");
+			for(i = 0; i < tmp.nelem; i++)
+				setprop(cres2, sys->sprint("%d", i),
+					tmp.elems[i]);
+			return cres2;
+		}
 		return mkobj(filltyped(k, tmp));
 	}
 	if(id >= N_DVIEW_CTOR && id <= N_DV_SETBU64){
@@ -26394,6 +26487,18 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(id == N_OBJ_NAMES || id == N_OBJ_KEYITER || id == N_OBJ_VALUES ||
 		   id == N_OBJ_ENTRIES){
 			ks := objkeys(o);
+			if(o.nkind == OK_BOX && o.pval.tag == JsRead->VSTR){
+				all := objkeysall(o);
+				ks = newlist();
+				for(ki := 0; ki < all.nelem; ki++){
+					kn := strval(all.elems[ki]);
+					if(kn == "length" ||
+					   (hasplain(o, kn) &&
+					    (pfget(o, kn) & P_NONENUM) != 0))
+						continue;
+					listpush(ks, all.elems[ki]);
+				}
+			}
 			if(id == N_OBJ_NAMES || id == N_OBJ_KEYITER)
 				return mkobj(ks);
 			no := newlist();
@@ -30782,6 +30887,22 @@ collect_forin(v: JsRead->V, out: ref JsRead->Obj, depth: int)
 			listpush(out, mkstr(sys->sprint("%d", i)));
 		return;
 	}
+	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_BOX &&
+	   v.o.pval.tag == JsRead->VSTR){
+		ss := v.o.pval.s;
+		for(i = 0; i < len ss; i++)
+			listpush(out, mkstr(sys->sprint("%d", i)));
+		for(i = 0; i < v.o.nprop; i++){
+			nm := v.o.props[i].name;
+			if(len nm >= 2 && nm[0:2] == "@@")
+				continue;
+			if((v.o.props[i].flags & 1) == 0)
+				listpush(out, mkstr(nm));
+		}
+		if(v.o.proto != nil && !isbuiltinproto(v.o.proto))
+			collect_forin(mkobj(v.o.proto), out, depth + 1);
+		return;
+	}
 	if(v.tag == JsRead->VOBJ){
 		if(v.o.nkind != OK_PLAIN){
 			if(v.o.proto != nil && !isbuiltinproto(v.o.proto))
@@ -31676,8 +31797,7 @@ tavalidate(v: JsRead->V)
 	if(o.pval.tag == JsRead->VOBJ && o.pval.o.nkind == OK_ABUF){
 		if(o.pval.o.tstr == "detached")
 			typethrow("ArrayBuffer is detached");
-		if(o.nelem != 0 &&
-		   o.off + o.nelem * tabytes(o.takind) > o.pval.o.off)
+		if(o.off + o.nelem * tabytes(o.takind) > o.pval.o.off)
 			typethrow("typed array is out of bounds");
 	}
 }
@@ -32088,6 +32208,19 @@ objkeys(o: ref JsRead->Obj): ref JsRead->Obj
 objkeysall(o: ref JsRead->Obj): ref JsRead->Obj
 {
 	i: int;
+	if(o.nkind == OK_BOX && o.pval.tag == JsRead->VSTR){
+		ks := newlist();
+		for(i = 0; i < len o.pval.s; i++)
+			listpush(ks, mkstr(sys->sprint("%d", i)));
+		for(i = 0; i < o.nprop; i++){
+			nm := o.props[i].name;
+			if(len nm >= 2 && nm[0:2] == "@@")
+				continue;
+			listpush(ks, mkstr(nm));
+		}
+		listpush(ks, mkstr("length"));
+		return ks;
+	}
 	if(o.isns != 0)
 		return nskeys(o, 1);
 	if(o.nkind == OK_PROXY){
@@ -33378,6 +33511,37 @@ reenter(fr: ref Frame, fv: JsRead->V, argv: array of JsRead->V, recv: JsRead->V)
 	return 1;
 }
 
+# a fresh function object for each evaluation of a function expression
+clonefunc(f: ref JsRead->Func): ref JsRead->Func
+{
+	nf := ref JsRead->Func;
+	nf.name = f.name;
+	nf.flags = f.flags;
+	nf.jsmode = f.jsmode;
+	nf.nargs = f.nargs;
+	nf.nvars = f.nvars;
+	nf.ndef = f.ndef;
+	nf.nstack = f.nstack;
+	nf.nclose = f.nclose;
+	nf.ncpool = f.ncpool;
+	nf.bclen = f.bclen;
+	nf.locals = f.locals;
+	nf.closures = f.closures;
+	nf.code = f.code;
+	nf.cp = f.cp;
+	nf.filename = f.filename;
+	nf.rr = f.rr;
+	nf.nprop = f.nprop;
+	if(f.nprop > 0){
+		np := array[f.nprop] of JsRead->Prop;
+		for(i := 0; i < f.nprop; i++)
+			np[i] = f.props[i];
+		nf.props = np;
+	}else
+		nf.props = array[0] of JsRead->Prop;
+	return nf;
+}
+
 closurize(fr: ref Frame, fv: JsRead->V): JsRead->V
 {
 	if(fv.tag != JsRead->VFUNC || fv.f.nclose <= 0)
@@ -33492,6 +33656,8 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			if(idx >= len fr.f.cp)
 				vmabort("js: cpool index");
 			fv := closurize(fr, fr.f.cp[idx]);
+			if(fv.tag == JsRead->VFUNC)
+				fv.f = clonefunc(fv.f);
 			pushv(fr, fv);
 		K_DEFINE_VAR =>
 			nm := resolveatom(rr, op32(fr.f.code, fr.pc));
@@ -34021,6 +34187,8 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			cflags := int fr.f.code[fr.pc + 4];
 			fr.pc += 5;
 			ct := closurize(fr, popv(fr));
+			if(ct.tag == JsRead->VFUNC)
+				ct.f = clonefunc(ct.f);
 			parent := popv(fr);
 			po := ref JsRead->Obj;
 			po.nkind = OK_PLAIN;
@@ -34048,6 +34216,8 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			cflags := int fr.f.code[fr.pc + 4];
 			fr.pc += 5;
 			ct := closurize(fr, popv(fr));
+			if(ct.tag == JsRead->VFUNC)
+				ct.f = clonefunc(ct.f);
 			parent := popv(fr);
 			nmv := topv(fr);
 			cname := "";
