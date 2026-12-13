@@ -3023,6 +3023,10 @@ getprop(v: JsRead->V, name: string): JsRead->V
 		if(name == "propertyIsEnumerable")
 			return nat(name, N_PROPENUM);
 		if(name == "prototype"){
+			# an own prototype property is returned as-is, even when
+			# it was assigned a primitive value
+			if(hasfprop(v.f, "prototype"))
+				return getfprop(v.f, "prototype");
 			po := ref JsRead->Obj;
 			po.nkind = OK_PLAIN;
 			if(isgen(v.f) && isasync(v.f) && agenproto != nil)
@@ -28122,11 +28126,11 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				return ov;
 			}
 			if(o.nkind == OK_LIST){
+				# an explicit [[Prototype]] (a derived
+				# constructor's prototype) wins
+				if(o.proto != nil)
+					return mkobj(o.proto);
 				if(o.takind != 0){
-					# an explicit [[Prototype]] (a derived
-					# constructor's prototype) wins
-					if(o.proto != nil)
-						return mkobj(o.proto);
 					k := o.takind - TA_INT8;
 					if(k >= 0 && k < 11 &&
 					   taprotos[k] != nil)
@@ -35162,6 +35166,11 @@ constructv(g: ref G, rr: ref JsRead->R, fv: JsRead->V, recv: JsRead->V,
 	rv2 := callv(g, rr, fv, mkobj(th), argv);
 	constructing = 0;
 	newtargetv = oldnt;
+	if(rv2.tag == JsRead->VOBJ && th.proto != nil &&
+	   fv.tag == VNATIVE && fv.b == N_ARRAY_CTOR &&
+	   rv2.o.nkind == OK_LIST && rv2.o.takind == 0 &&
+	   rv2.o.proto == nil)
+		rv2.o.proto = th.proto;
 	if(rv2.tag == JsRead->VOBJ || rv2.tag == JsRead->VFUNC)
 		return rv2;
 	return mkobj(th);
