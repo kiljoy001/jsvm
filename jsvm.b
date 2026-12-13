@@ -364,6 +364,7 @@ regexproto: ref JsRead->Obj;
 symproto: ref JsRead->Obj;
 dvproto: ref JsRead->Obj;
 iterproto: ref JsRead->Obj;
+arriterproto: ref JsRead->Obj;
 rxsip: ref JsRead->Obj;
 taproto: ref JsRead->Obj;
 taprotos: array of ref JsRead->Obj;
@@ -18419,6 +18420,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			}else
 				io.boxed = recv.s;
 			io.off = 0;
+			if(arriterproto != nil)
+				io.proto = arriterproto;
 			return mkobj(io);
 		}
 		typethrow("value is not iterable");
@@ -23749,6 +23752,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			io.nelem = o.nelem;
 			io.etype = mode;
 			io.off = 0;
+			if(arriterproto != nil)
+				io.proto = arriterproto;
 			return mkobj(io);
 		}
 	}
@@ -24670,10 +24675,17 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		nlim: int;
 		nlim = 0;
 		if(id == N_ITER_CTOR){
-			if(constructing && newtargetv.tag == VNATIVE &&
-			   newtargetv.b == N_ITER_CTOR)
-				typethrow("Iterator is not constructible");
-			return mkundef();
+			# abstract class: only a subclass may call it via super()
+			if(!constructing || newtargetv.tag == JsRead->VUNDEF ||
+			   (newtargetv.tag == VNATIVE &&
+			    newtargetv.b == N_ITER_CTOR))
+				typethrow("Iterator is not callable or constructable");
+			no6 := ref JsRead->Obj;
+			no6.nkind = OK_PLAIN;
+			pv6 := getprop(newtargetv, "prototype");
+			if(pv6.tag == JsRead->VOBJ)
+				no6.proto = pv6.o;
+			return mkobj(no6);
 		}
 		if(id == N_ITER_FROM){
 			x := argat(argv, 0);
@@ -27282,6 +27294,34 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					return mkobj(funcproto);
 				if(ov.tag == JsRead->VUNDEF || ov.tag == JsRead->VNULL)
 					typethrow("cannot convert to object");
+				if(ov.tag == JsRead->VOBJ){
+					if(ov.o.nullproto != 0)
+						return mknull();
+					if(ov.o.proto != nil)
+						return mkobj(ov.o.proto);
+					q3: ref JsRead->Obj;
+					q3 = objproto;
+					case ov.o.nkind {
+					OK_LIST =>
+						if(ov.o.takind != 0 &&
+						   taproto != nil)
+							q3 = taproto;
+						else
+							q3 = arrproto;
+					OK_ITER =>
+						if(iterproto != nil)
+							q3 = iterproto;
+					OK_MAP => q3 = mapproto;
+					OK_SET => q3 = setproto;
+					OK_REGEX => q3 = regexproto;
+					OK_DATE => q3 = dateproto;
+					OK_DVIEW => q3 = dvproto;
+					OK_ABUF => q3 = abufproto;
+					OK_SYMBOL => q3 = symproto;
+					OK_PROMISE => q3 = promiseproto;
+					}
+					return mkobj(q3);
+				}
 				return mkobj(objproto);
 			}
 			if(ov.tag == JsRead->VSTR &&
@@ -37842,6 +37882,13 @@ if(root.tag != JsRead->VFUNC){
 	setplain(rxsip, "@@toStringTag", mkstr("RegExp String Iterator"));
 	pfset(rxsip, "@@toStringTag", P_NONENUM | P_NONWRITE, 1);
 	setplain(rxsip, "@@iterator", mknative(N_VALUEOF));
+	arriterproto = ref JsRead->Obj;
+	arriterproto.nkind = OK_PLAIN;
+	arriterproto.proto = iterproto;
+	setplain(arriterproto, "next", mkn(N_ITER_NEXTF, "next"));
+	setplain(arriterproto, "@@toStringTag", mkstr("Array Iterator"));
+	pfset(arriterproto, "@@toStringTag", P_NONENUM | P_NONWRITE, 1);
+	setplain(arriterproto, "@@iterator", mknative(N_VALUEOF));
 	iterproto = ref JsRead->Obj;
 	iterproto.nkind = OK_PLAIN;
 	setplain(iterproto, "map", mkn(N_ITER_MAP, "map"));
@@ -37866,6 +37913,8 @@ if(root.tag != JsRead->VFUNC){
 		"constructor", "@@iterator"};
 	for(ihi := 0; ihi < len inhide; ihi++)
 		markhidden(iterproto, inhide[ihi]);
+	if(arriterproto != nil)
+		arriterproto.proto = iterproto;
 	setg(g, "Int8Array", mknative(N_TA_INT8));
 	u8p := getnatprop(N_TA_INT8 + 1);
 	setplain(u8p, "fromHex", mkn(N_TA_FROMHEX, "fromHex"));
