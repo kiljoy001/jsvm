@@ -2800,9 +2800,12 @@ getprop(v: JsRead->V, name: string): JsRead->V
 			}
 			return pv;
 		}
-		tmp: JsRead->V;
-		tmp.tag = JsRead->VSTR;
-		return getprop(tmp, name);
+		# String.prototype is not a string: only length is synthesized
+		if(name == "length")
+			return mkint(0);
+		if(objproto != nil)
+			return getprop(mkobj(objproto), name);
+		return mkundef();
 	}
 	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_BOX){
 		pv0 := getplain(v.o, name);
@@ -3459,8 +3462,16 @@ getprop(v: JsRead->V, name: string): JsRead->V
 			}
 			return pv0;
 		}
-		if(name == "@@iterator")
+		if(name == "@@iterator"){
+			if(arrproto != nil &&
+			   hasplain(arrproto, "@@iterator")){
+				iv := getplain(arrproto, "@@iterator");
+				bv := getplain(arrproto, "values");
+				if(!sameval(iv, bv))
+					return iv;
+			}
 			return nat(name, N_ARR_ITER);
+		}
 		if(o.takind != 0){
 			if(name == "constructor")
 				return mknative(N_TA_INT8 + (o.takind - TA_INT8));
@@ -3997,6 +4008,7 @@ getprop(v: JsRead->V, name: string): JsRead->V
 		   name == "toLocaleTimeString")
 			return nat(name, N_DATE_LOCALESTR);
 	OK_PLAIN =>
+		hasown := hasplain(o, name);
 		pv := getplain(o, name);
 		if(pv.tag == JsRead->VOBJ && pv.o.nkind == OK_ACCESSOR){
 			gv := pv.o.gfn;
@@ -4004,7 +4016,7 @@ getprop(v: JsRead->V, name: string): JsRead->V
 				return callv(curg, currr, gv, v, nil);
 			return mkundef();
 		}
-		if(pv.tag == JsRead->VUNDEF){
+		if(pv.tag == JsRead->VUNDEF && !hasown){
 			if(o.nullproto != 0)
 				return mkundef();
 			q := o.proto;
@@ -4041,7 +4053,7 @@ getprop(v: JsRead->V, name: string): JsRead->V
 					return pp;
 			}
 		}
-		if(pv.tag == JsRead->VUNDEF){
+		if(pv.tag == JsRead->VUNDEF && !hasown){
 			if(o.nullproto != 0)
 				return mkundef();
 			if(name == "toString")
@@ -5336,9 +5348,48 @@ symstr(v: JsRead->V): string
 {
 	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_SYMBOL)
 		typethrow("Cannot convert a Symbol to a string");
-	if(v.tag == JsRead->VOBJ || v.tag == JsRead->VFUNC)
-		return strval(toprim(curg, currr, v, "string"));
+	if(v.tag == JsRead->VOBJ || v.tag == JsRead->VFUNC){
+		r := toprim(curg, currr, v, "string");
+		if(r.tag == JsRead->VOBJ && r.o.nkind == OK_SYMBOL)
+			typethrow("Cannot convert a Symbol to a string");
+		return strval(r);
+	}
 	return strval(v);
+}
+
+isregexpv(v: JsRead->V): int
+{
+	if(v.tag != JsRead->VOBJ && v.tag != JsRead->VFUNC)
+		return 0;
+	m := getprop(v, "@@match");
+	if(m.tag != JsRead->VUNDEF)
+		return truthy(m);
+	return v.tag == JsRead->VOBJ && v.o.nkind == OK_REGEX;
+}
+
+# searchString for includes/startsWith/endsWith: a RegExp is rejected
+strarg(v: JsRead->V): string
+{
+	if(isregexpv(v))
+		typethrow("searchString is a RegExp");
+	return symstr(v);
+}
+
+indexoffrom(s: string, sub: string, from: int): int
+{
+	if(from < 0)
+		from = 0;
+	if(from > len s)
+		return -1;
+	if(sub == ""){
+		if(from <= len s)
+			return from;
+		return -1;
+	}
+	for(i := from; i + len sub <= len s; i++)
+		if(s[i:i+len sub] == sub)
+			return i;
+	return -1;
 }
 
 # ToIntegerOrInfinity, invoking valueOf/toString; the default is only for
@@ -9294,8 +9345,10 @@ tdgetprop(v: JsRead->V, name: string): JsRead->V
 	c := o.cls;
 	if(name == "@@toStringTag")
 		return mkstr(tdclsname(c));
-	if(name == "toString" || name == "toJSON")
+	if(name == "toString")
 		return mknative(N_TD_TOSTRING);
+	if(name == "toJSON")
+		return mknative(N_TD_TOJSON);
 	if(name == "valueOf")
 		return mknative(N_TD_VALUEOF);
 	if(name == "equals")
@@ -16118,34 +16171,49 @@ rxreplace(text: string, rv: JsRead->V, repl: JsRead->V, forceglobal: int): strin
 	return out;
 }
 
+# a match anchored exactly at st (the sticky step of String.prototype.split)
+rxmatchatpos(text: string, st: int): int
+{
+	for(pi := 0; pi < rxnparts; pi++){
+		rxlimit = rxpend[pi];
+		e := rxmatchat(text, st, rxpstart[pi]);
+		if(e >= 0)
+			return e;
+	}
+	return -1;
+}
+
 rxsplit(text: string, rv: JsRead->V): ref JsRead->Obj
 {
 	o := rv.o;
 	rxinput = text;
 	rxparse(o.boxed, o.off);
 	no := newlist();
-	cur := 0;
-	for(;;){
-		(st, en) := rxfind(text, cur);
-		if(st < 0)
-			break;
-		listpush(no, mkstr(text[cur:st]));
+	if(len text == 0)
+		return no;
+	p := 0;
+	q := 0;
+	while(q < len text){
+		e := rxmatchatpos(text, q);
+		if(e < 0){
+			q++;
+			continue;
+		}
+		if(e == p){
+			q++;
+			continue;
+		}
+		listpush(no, mkstr(text[p:q]));
 		for(gi := 1; gi < rxng && gi < 64; gi++){
 			if(rxsave[gi] >= 0 && rxend[gi] >= rxsave[gi])
 				listpush(no, mkstr(text[rxsave[gi]:rxend[gi]]));
 			else
 				listpush(no, mkundef());
 		}
-		if(en > st)
-			cur = en;
-		else{
-			if(st < len text)
-				cur = st + 1;
-			else
-				break;
-		}
+		p = e;
+		q = e;
 	}
-	listpush(no, mkstr(text[cur:]));
+	listpush(no, mkstr(text[p:]));
 	return no;
 }
 
@@ -19565,12 +19633,13 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(id == N_TD_PMD_TODATE){
 			if(recv.tag != JsRead->VOBJ || recv.o.cls != TD_PMD)
 				typethrow("not a PlainMonthDay");
-			y := 1972;
 			x := argat(argv, 0);
-			if(x.tag == JsRead->VOBJ){
-				v := getprop(x, "year");
-				if(v.tag != JsRead->VUNDEF) y = tdint(v);
-			}
+			if(x.tag != JsRead->VOBJ && x.tag != JsRead->VFUNC)
+				typethrow("item must be an object");
+			yv := getprop(x, "year");
+			if(yv.tag == JsRead->VUNDEF)
+				typethrow("year is required");
+			y := tdint(yv);
 			if(!tdvalid(y, recv.o.tm, recv.o.td))
 				errthrow(E_RANGE, "invalid date");
 			return tdmkdate(y, recv.o.tm, recv.o.td);
@@ -19585,7 +19654,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(cv.tag == JsRead->VSTR)
 				cal = cv.s;
 			else if(cv.tag == JsRead->VOBJ && cv.o.cls >= TD_PDATE &&
-				cv.o.cls <= TD_ZDT)
+				cv.o.cls <= TD_ZDT && cv.o.cls != TD_DURATION &&
+				cv.o.cls != TD_INSTANT)
 				cal = "iso8601";
 			else
 				typethrow("invalid calendar");
@@ -20663,6 +20733,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(id == N_TD_TOSTRING || id == N_TD_TOJSON){
 			o := tdbrand(recv, "Temporal type");
 			opts := argat(argv, 0);
+			# toJSON ignores its arguments entirely
+			if(id == N_TD_TOJSON)
+				opts = mkundef();
 			if((opts.tag != JsRead->VUNDEF && opts.tag != JsRead->VOBJ &&
 			   opts.tag != JsRead->VFUNC && opts.tag != VNATIVE) ||
 			   (opts.tag == JsRead->VOBJ && opts.o.nkind == OK_SYMBOL))
@@ -21341,9 +21414,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(recv.tag != JsRead->VOBJ || recv.o.cls != TD_INSTANT)
 				typethrow("not an Instant");
 			tv := argat(argv, 0);
-			tz := "UTC";
-			if(tv.tag != JsRead->VUNDEF)
-				tz = tdtzid(tv);
+			if(tv.tag == JsRead->VUNDEF)
+				typethrow("timeZone is required");
+			tz := tdtzid(tv);
 			return tdzdt_new(recv.o.tsec, recv.o.tnsec, tz);
 		}
 		if(id == N_TD_ZDT_GETTZTRANS){
@@ -25060,17 +25133,24 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return mkstr(strmap(sx, 0));
 		if(id == N_STR_LOCALECMP)
 			return mkint(strcmp2(sx, strval(argat(argv, 0))));
-		if(id == N_STR_NORMALIZE)
+		if(id == N_STR_NORMALIZE){
+			nf := argat(argv, 0);
+			if(nf.tag != JsRead->VUNDEF){
+				ns := symstr(nf);
+				if(ns != "NFC" && ns != "NFD" &&
+				   ns != "NFKC" && ns != "NFKD")
+					errthrow(E_RANGE, "invalid normalization form");
+			}
 			return mkstr(sx);
+		}
 		if(id == N_STR_SEARCH){
 			sv := argat(argv, 0);
-			if(rxisrx(sv)){
-				rxparse(sv.o.boxed, sv.o.off);
-				(st, en) := rxfind(sx, 0);
-				if(st < 0) return mkint(-1);
-				return mkint(st);
-			}
-			return mkint(indexof(sx, strval(sv)));
+			if(!rxisrx(sv))
+				sv = mkregex(symstr(sv), "");
+			rxparse(sv.o.boxed, sv.o.off);
+			(st, en) := rxfind(sx, 0);
+			if(st < 0) return mkint(-1);
+			return mkint(st);
 		}
 		if(id == N_STR_MATCH){
 			mv := argat(argv, 0);
@@ -25257,13 +25337,11 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				setplain(d, "input", mkstr(sx));
 				return mkobj(d);
 			}
-			pat := symstr(mv);
-			at := indexof(sx, pat);
-			if(at < 0)
-				return mknull();
-			no := newlist();
-			listpush(no, mkstr(pat));
-			return mkobj(no);
+			# not a RegExp: RegExpCreate(ToString(regexp))
+			nrx := mkregex(symstr(mv), "");
+			mone := array[1] of JsRead->V;
+			mone[0] = nrx;
+			return native(N_STR_MATCH, g, rr, recv, mone);
 		}
 		if(id == N_STR_MATCHALL){
 			mv := argat(argv, 0);
@@ -25281,6 +25359,42 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					one[0] = mkstr(sx);
 					return callv(g, rr, mm, mv, one);
 				}
+				if(rxisrx(mv) &&
+				   (mm.tag == JsRead->VUNDEF ||
+				    mm.tag == JsRead->VNULL))
+					typethrow("@@matchAll is not a function");
+			}
+			if(rxisrx(mv)){
+				# Get(regexp, "flags"), but a patched prototype flags
+				# property must win over the synthesized flag string
+				fl0: JsRead->V;
+				fl0 = mkundef();
+				if(hasplain(mv.o, "flags"))
+					fl0 = getplain(mv.o, "flags");
+				else if(regexproto != nil &&
+					hasplain(regexproto, "flags")){
+					pa0 := getplain(regexproto, "flags");
+					if(pa0.tag == JsRead->VOBJ &&
+					   pa0.o.nkind == OK_ACCESSOR){
+						if(pa0.o.gfn.tag == JsRead->VFUNC)
+							fl0 = callv(g, rr,
+								pa0.o.gfn, mv, nil);
+						else
+							fl0 = getprop(mv, "flags");
+					}else
+						fl0 = pa0;
+				}else
+					fl0 = getprop(mv, "flags");
+				badf := 0;
+				if(fl0.tag == JsRead->VUNDEF)
+					badf = 1;
+				if(fl0.tag == JsRead->VNULL)
+					badf = 1;
+				if(badf != 0)
+					typethrow("matchAll flags is not coercible");
+				fs0 := symstr(fl0);
+				if(indexof(fs0, "g") < 0)
+					typethrow("matchAll requires the global flag");
 			}
 			if(rxisrx(mv) && !rxfastok(mv)){
 				tm0 := rxmatchallg(g, rr, mv, sx, 1);
@@ -25448,7 +25562,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		h := symstr(argat(argv, 0));
 		if(h != "string" && h != "number" && h != "default")
 			typethrow("invalid hint");
-		if(h == "string"){
+		if(h == "string" || h == "default"){
 			tf := getprop(recv, "toString");
 			if(tf.tag == JsRead->VFUNC || tf.tag == VNATIVE){
 				rv := callv(g, rr, tf, recv, nil);
@@ -26824,6 +26938,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		return mkstr(bigtostr(recv.bigv, rd));
 	}
 	if(id == N_STR_ITER){
+		if(recv.tag == JsRead->VUNDEF || recv.tag == JsRead->VNULL)
+			typethrow("cannot convert to object");
 		o5 := ref JsRead->Obj;
 		o5.nkind = OK_ITER;
 		o5.boxed = strval(toprim(g, rr, recv, "string"));
@@ -28002,7 +28118,11 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				return mkstr("");
 			return mkstr(s[i:i+1]);
 		N_STR_INDEXOF =>
-			return mkint(indexof(s, symstr(argat(argv, 0))));
+			sub := symstr(argat(argv, 0));
+			pos := 0;
+			if(argv != nil && len argv >= 2)
+				pos = tointarg(argv[1], 0);
+			return mkint(indexoffrom(s, sub, pos));
 		N_STR_SLICE or N_STR_SUBSTRING =>
 			lo := tointarg(argat(argv, 0), 0);
 			hi := len s;
@@ -28032,13 +28152,37 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return mkstr(s[lo:hi]);
 		N_STR_UPPER => return mkstr(strmap(s, 1));
 		N_STR_LOWER => return mkstr(strmap(s, 0));
-		N_STR_INCLUDES => return mkbool(indexof(s, symstr(argat(argv, 0))) >= 0);
+		N_STR_INCLUDES =>
+			p3 := strarg(argat(argv, 0));
+			pos3 := 0;
+			if(argv != nil && len argv >= 2)
+				pos3 = tointarg(argv[1], 0);
+			if(pos3 < 0)
+				pos3 = 0;
+			if(pos3 > len s)
+				pos3 = len s;
+			return mkbool(indexoffrom(s, p3, pos3) >= 0);
 		N_STR_STARTS =>
-			p := symstr(argat(argv, 0));
-			return mkbool(len p <= len s && s[0:len p] == p);
+			p4 := strarg(argat(argv, 0));
+			pos4 := 0;
+			if(argv != nil && len argv >= 2)
+				pos4 = tointarg(argv[1], 0);
+			if(pos4 < 0)
+				pos4 = 0;
+			if(pos4 > len s)
+				pos4 = len s;
+			return mkbool(len p4 <= len s - pos4 &&
+				s[pos4:pos4+len p4] == p4);
 		N_STR_ENDS =>
-			p := symstr(argat(argv, 0));
-			return mkbool(len p <= len s && s[len s-len p:] == p);
+			p5 := strarg(argat(argv, 0));
+			end5 := len s;
+			if(argv != nil && len argv >= 2)
+				end5 = tointarg(argv[1], len s);
+			if(end5 < 0)
+				end5 = 0;
+			if(end5 > len s)
+				end5 = len s;
+			return mkbool(len p5 <= end5 && s[end5-len p5:end5] == p5);
 		N_STR_REPEAT =>
 			rx := numval(toprim(curg, currr, argat(argv, 0), "number"));
 			if(isnanx(rx))
@@ -28068,6 +28212,20 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				lim = tointarg(argv[1], 2147483647);
 			if(lim < 0)
 				lim = 2147483647;
+			if(sepv.tag == JsRead->VUNDEF){
+				# no separator: the whole string, subject to the limit
+				uo := ref JsRead->Obj;
+				uo.nkind = OK_LIST;
+				if(lim > 0){
+					uo.elems = array[1] of JsRead->V;
+					uo.elems[0] = mkstr(s);
+					uo.nelem = 1;
+				}else{
+					uo.elems = array[0] of JsRead->V;
+					uo.nelem = 0;
+				}
+				return mkobj(uo);
+			}
 			if(rxisrx(sepv)){
 				if(!rxfastok(sepv))
 					return mkobj(rxsplitg(g, rr, sepv, s, lim));
@@ -28076,7 +28234,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					res9.nelem = lim;
 				return mkobj(res9);
 			}
-			sep := strval(sepv);
+			sep := strval(toprim(g, rr, sepv, "string"));
 			o := ref JsRead->Obj;
 			o.nkind = OK_LIST;
 			if(sep == ""){
@@ -30373,7 +30531,8 @@ delprop(ov: JsRead->V, key: JsRead->V): int
 		}
 		return delprop(ov.o.pval, key);
 	}
-	if(ov.tag == JsRead->VOBJ && ov.o.nkind == OK_PLAIN){
+	if(ov.tag == JsRead->VOBJ &&
+	   (ov.o.nkind == OK_PLAIN || ov.o.nkind == OK_STRPROTO)){
 		o := ov.o;
 		n := 0;
 		found := 0;
@@ -31739,6 +31898,14 @@ joinarray(o: ref JsRead->Obj, sep: string): string
 }
 
 # ToPrimitive: objects convert through valueOf, then toString
+# a primitive value (a Symbol is represented as an object but is primitive)
+isprimv(v: JsRead->V): int
+{
+	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_SYMBOL)
+		return 1;
+	return v.tag != JsRead->VOBJ && v.tag != JsRead->VFUNC;
+}
+
 toprim(g: ref G, rr: ref JsRead->R, v: JsRead->V, hint: string): JsRead->V
 {
 	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_BOX)
@@ -31749,9 +31916,11 @@ toprim(g: ref G, rr: ref JsRead->R, v: JsRead->V, hint: string): JsRead->V
 		return v;
 	if(v.tag == JsRead->VOBJ){
 		tp := getprop(v, "@@toPrimitive");
-		if(tp.tag == JsRead->VFUNC || tp.tag == VNATIVE){
+		if(tp.tag != JsRead->VUNDEF && tp.tag != JsRead->VNULL){
+			if(tp.tag != JsRead->VFUNC && tp.tag != VNATIVE)
+				typethrow("@@toPrimitive is not callable");
 			r := callv(g, rr, tp, v, array[1] of {* => mkstr(hint)});
-			if(r.tag == JsRead->VOBJ || r.tag == JsRead->VFUNC)
+			if(!isprimv(r))
 				typethrow("@@toPrimitive must return a primitive value");
 			return r;
 		}
@@ -31760,13 +31929,13 @@ toprim(g: ref G, rr: ref JsRead->R, v: JsRead->V, hint: string): JsRead->V
 		fv := getprop(v, "valueOf");
 		if(fv.tag == JsRead->VFUNC || fv.tag == VNATIVE){
 			r := callv(g, rr, fv, v, nil);
-			if(r.tag != JsRead->VOBJ && r.tag != JsRead->VFUNC)
+			if(isprimv(r))
 				return r;
 		}
 		tv := getprop(v, "toString");
 		if(tv.tag == JsRead->VFUNC || tv.tag == VNATIVE){
 			r := callv(g, rr, tv, v, nil);
-			if(r.tag != JsRead->VOBJ && r.tag != JsRead->VFUNC)
+			if(isprimv(r))
 				return r;
 		}
 		return mkstr(strval(v));
@@ -31780,24 +31949,101 @@ toprim(g: ref G, rr: ref JsRead->R, v: JsRead->V, hint: string): JsRead->V
 		tv0 := getprop(v, "toString");
 		if(tv0.tag == JsRead->VFUNC || tv0.tag == VNATIVE){
 			r := callv(g, rr, tv0, v, nil);
-			if(r.tag != JsRead->VOBJ && r.tag != JsRead->VFUNC)
+			if(isprimv(r))
 				return r;
 		}
 	}
 	fv := getprop(v, "valueOf");
 	if(fv.tag == JsRead->VFUNC || fv.tag == VNATIVE){
 		r := callv(g, rr, fv, v, nil);
-		if(r.tag != JsRead->VOBJ && r.tag != JsRead->VFUNC)
+		if(isprimv(r))
 			return r;
 	}
 	tv := getprop(v, "toString");
 	if(tv.tag == JsRead->VFUNC || tv.tag == VNATIVE){
 		r := callv(g, rr, tv, v, nil);
-		if(r.tag != JsRead->VOBJ && r.tag != JsRead->VFUNC)
+		if(isprimv(r))
 			return r;
 	}
 	typethrow("cannot convert object to primitive value");
 	return mkundef();
+}
+
+isnumtag(v: JsRead->V): int
+{
+	return v.tag == JsRead->VINT || v.tag == JsRead->VREAL;
+}
+
+# The Abstract Equality Comparison Algorithm (==)
+abseq(g: ref G, rr: ref JsRead->R, a: JsRead->V, b: JsRead->V): int
+{
+	if(a.tag == b.tag)
+		return veq(a, b);
+	if((a.tag == JsRead->VUNDEF && b.tag == JsRead->VNULL) ||
+	   (a.tag == JsRead->VNULL && b.tag == JsRead->VUNDEF))
+		return 1;
+	if((a.tag == JsRead->VOBJ && a.o.nkind == OK_SYMBOL) ||
+	   (b.tag == JsRead->VOBJ && b.o.nkind == OK_SYMBOL)){
+		# a Symbol equals only the same Symbol; objects are coerced
+		if(a.tag == JsRead->VOBJ && a.o.nkind == OK_SYMBOL){
+			if(b.tag == JsRead->VOBJ &&
+			   b.o.nkind != OK_SYMBOL)
+				return abseq(g, rr, a,
+					toprim(g, rr, b, "default"));
+			return 0;
+		}
+		if(a.tag == JsRead->VOBJ && a.o.nkind != OK_SYMBOL)
+			return abseq(g, rr,
+				toprim(g, rr, a, "default"), b);
+		return 0;
+	}
+	if(isnumtag(a) && isnumtag(b))
+		return numval(a) == numval(b);
+	if(isnumtag(a) && b.tag == JsRead->VSTR){
+		x := numval(a);
+		y := strnum(b.s);
+		return !isnanx(x) && !isnanx(y) && x == y;
+	}
+	if(a.tag == JsRead->VSTR && isnumtag(b)){
+		x := strnum(a.s);
+		y := numval(b);
+		return !isnanx(x) && !isnanx(y) && x == y;
+	}
+	if(a.tag == JsRead->VBIG && (isnumtag(b) || b.tag == JsRead->VBOOL)){
+		if(b.tag == JsRead->VREAL && (isnanx(b.r) || isinfx(b.r) ||
+		   (mt != nil && b.r != mt->floor(b.r))))
+			return 0;
+		return a.bigv == tobig(b);
+	}
+	if(b.tag == JsRead->VBIG && (isnumtag(a) || a.tag == JsRead->VBOOL)){
+		if(a.tag == JsRead->VREAL && (isnanx(a.r) || isinfx(a.r) ||
+		   (mt != nil && a.r != mt->floor(a.r))))
+			return 0;
+		return tobig(a) == b.bigv;
+	}
+	if(a.tag == JsRead->VBIG && b.tag == JsRead->VSTR){
+		bv := strbigv(b.s);
+		if(bv.tag == JsRead->VUNDEF)
+			return 0;
+		return a.bigv == bv.bigv;
+	}
+	if(a.tag == JsRead->VSTR && b.tag == JsRead->VBIG){
+		avb := strbigv(a.s);
+		if(avb.tag == JsRead->VUNDEF)
+			return 0;
+		return avb.bigv == b.bigv;
+	}
+	if(a.tag == JsRead->VBOOL)
+		return abseq(g, rr, mkint(a.b), b);
+	if(b.tag == JsRead->VBOOL)
+		return abseq(g, rr, a, mkint(b.b));
+	if((a.tag == JsRead->VOBJ || a.tag == JsRead->VFUNC) &&
+	   b.tag != JsRead->VOBJ && b.tag != JsRead->VFUNC)
+		return abseq(g, rr, toprim(g, rr, a, "default"), b);
+	if((b.tag == JsRead->VOBJ || b.tag == JsRead->VFUNC) &&
+	   a.tag != JsRead->VOBJ && a.tag != JsRead->VFUNC)
+		return abseq(g, rr, a, toprim(g, rr, b, "default"));
+	return 0;
 }
 
 arith(g: ref G, rr: ref JsRead->R, k: int, a: JsRead->V, b: JsRead->V): JsRead->V
@@ -31812,7 +32058,7 @@ arith(g: ref G, rr: ref JsRead->R, k: int, a: JsRead->V, b: JsRead->V): JsRead->
 		b = toprim(g, rr, b, hint);
 	if(k == K_ADD && (a.tag == JsRead->VSTR || b.tag == JsRead->VSTR)){
 		v.tag = JsRead->VSTR;
-		v.s = strval(a) + strval(b);
+		v.s = symstr(a) + symstr(b);
 		return v;
 	}
 	if(a.tag == JsRead->VBIG || b.tag == JsRead->VBIG){
@@ -32397,20 +32643,8 @@ mkgen(g: ref G, rr: ref JsRead->R, f: ref JsRead->Func,
 	o.nkind = OK_GEN;
 	o.off = idx;
 	o.refkind = 0;
-	if(agenproto != nil && isgen(f) && isasync(f)){
+	if(agenproto != nil && isgen(f) && isasync(f))
 		o.tstr = "async";
-		# OrdinaryCreateFromConstructor: use the function's prototype
-		# when it is an object, else %AsyncGeneratorPrototype%
-		pvg := getfprop(f, "prototype");
-		if(pvg.tag != JsRead->VOBJ){
-			igp := ref JsRead->Obj;
-			igp.nkind = OK_PLAIN;
-			igp.proto = agenproto;
-			pvg = mkobj(igp);
-			setfprop(f, "prototype", pvg);
-		}
-		o.proto = pvg.o;
-	}
 	gv := mkobj(o);
 	fr.genv = gv;
 	{
@@ -32427,6 +32661,16 @@ mkgen(g: ref G, rr: ref JsRead->R, f: ref JsRead->Func,
 		o.refkind = 3;
 		gens[idx] = nil;
 		raise e;
+	}
+	# OrdinaryCreateFromConstructor happens after parameter evaluation:
+	# use the function's prototype when it is an object, else the intrinsic
+	if(agenproto != nil && isgen(f) && isasync(f)){
+		pvg := getfprop(f, "prototype");
+		# a Symbol is not an Object for OrdinaryCreateFromConstructor
+		if(pvg.tag == JsRead->VOBJ && pvg.o.nkind != OK_SYMBOL)
+			o.proto = pvg.o;
+		else
+			o.proto = agenproto;
 	}
 	return gv;
 }
@@ -33266,9 +33510,9 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 					typethrow("attempt to set a readonly property");
 			}
 		K_TO_PROPKEY =>
-			ov := topv(fr);
-			if(ov.tag != JsRead->VSTR && ov.tag != JsRead->VOBJ)
-				fr.stk[fr.sp-1] = mkstr(strval(ov));
+			# ToPropertyKey: objects go through ToPrimitive, whose
+			# abrupt completions must propagate
+			fr.stk[fr.sp-1] = mkstr(propekey(topv(fr)));
 		K_IS_UNDEF_OR_NULL =>
 			ov := popv(fr);
 			pushv(fr, mkbool(ov.tag == JsRead->VUNDEF || ov.tag == JsRead->VNULL));
@@ -33531,7 +33775,21 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				pushv(fr, mkbool(ov.tag == JsRead->VUNDEF));
 		K_FOR_OF_START =>
 			xv := popv(fr);
-			if(xv.tag == JsRead->VOBJ && (xv.o.nkind == OK_LIST)){
+			# a patched Array.prototype[@@iterator] must be honoured
+			fastit := 1;
+			if(arrproto != nil && hasplain(arrproto, "@@iterator")){
+				iv0 := getplain(arrproto, "@@iterator");
+				bv0 := getplain(arrproto, "values");
+				if(!sameval(iv0, bv0))
+					fastit = 0;
+			}
+			if(strproto != nil && hasplain(strproto, "@@iterator")){
+				iv1 := getplain(strproto, "@@iterator");
+				if(!(iv1.tag == VNATIVE && iv1.b == N_STR_ITER))
+					fastit = 0;
+			}
+			if(fastit != 0 && xv.tag == JsRead->VOBJ &&
+			   (xv.o.nkind == OK_LIST)){
 				io := ref JsRead->Obj;
 				io.nkind = OK_ITER;
 				io.elems = xv.o.elems;
@@ -33541,7 +33799,7 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				pushv(fr, mkobj(io));
 				pushv(fr, mknative(N_ITER_NEXTF));
 				pushv(fr, mkundef());
-			}else if(xv.tag == JsRead->VSTR){
+			}else if(fastit != 0 && xv.tag == JsRead->VSTR){
 				io := ref JsRead->Obj;
 				io.nkind = OK_ITER;
 				io.boxed = xv.s;
@@ -34272,15 +34530,11 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 		K_EQ or K_NEQ or K_SEQ or K_SNE =>
 			bv := popv(fr);
 			av := popv(fr);
-			eq := veq(av, bv);
-			if(kind[op] == K_EQ || kind[op] == K_NEQ){
-				if(av.tag == JsRead->VBIG && (bv.tag == JsRead->VINT ||
-				   bv.tag == JsRead->VREAL || bv.tag == JsRead->VBOOL))
-					eq = av.bigv == tobig(bv);
-				else if(bv.tag == JsRead->VBIG && (av.tag == JsRead->VINT ||
-					av.tag == JsRead->VREAL || av.tag == JsRead->VBOOL))
-					eq = tobig(av) == bv.bigv;
-			}
+			eq: int;
+			if(kind[op] == K_SEQ || kind[op] == K_SNE)
+				eq = veq(av, bv);
+			else
+				eq = abseq(g, rr, av, bv);
 			if(kind[op] == K_NEQ || kind[op] == K_SNE)
 				eq = !eq;
 			pushv(fr, mkbool(eq));
@@ -36026,6 +36280,8 @@ if(root.tag != JsRead->VFUNC){
 	setplain(strproto, "includes", mkn(N_STR_INCLUDES, "includes"));
 	setplain(strproto, "startsWith", mkn(N_STR_STARTS, "startsWith"));
 	setplain(strproto, "endsWith", mkn(N_STR_ENDS, "endsWith"));
+	setplain(strproto, "localeCompare", mkn(N_STR_LOCALECMP, "localeCompare"));
+	markhidden(strproto, "localeCompare");
 	setplain(strproto, "toUpperCase", mkn(N_STR_UPPER, "toUpperCase"));
 	setplain(strproto, "toLowerCase", mkn(N_STR_LOWER, "toLowerCase"));
 	setplain(strproto, "trim", mkn(N_TRIM, "trim"));
@@ -36511,7 +36767,14 @@ if(root.tag != JsRead->VFUNC){
 	} exception e {
 	* =>
 		if(throwval.tag != JsRead->VUNDEF){
-			sys->print("test: uncaught %s\n", strval(throwval));
+			umsg := "";
+			{
+				umsg = strval(toprim(g, rr, throwval, "string"));
+			} exception e2 {
+			* =>
+				umsg = strval(throwval);
+			}
+			sys->print("test: uncaught %s\n", umsg);
 			throwval.tag = JsRead->VUNDEF;
 		}else
 			sys->print("test: failed at %s pc %d\n",
