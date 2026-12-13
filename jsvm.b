@@ -5286,6 +5286,94 @@ isdda(v: JsRead->V): int
 	return 0;
 }
 
+# a canonical array index property name as a real, or -1
+arrnamer(kn: string): real
+{
+	if(len kn == 0 || len kn > 16)
+		return -1.0;
+	if(len kn > 1 && kn[0] == '0')
+		return -1.0;
+	r := 0.0;
+	for(i := 0; i < len kn; i++){
+		c := int kn[i];
+		if(c < '0' || c > '9')
+			return -1.0;
+		r = r * 10.0 + real (c - '0');
+	}
+	return r;
+}
+
+# Array.prototype.includes over a generic array-like: the length is read
+# once, then each index in turn (holes read as undefined); lengths beyond
+# the int range are scanned through the object's own indexed properties
+includes_gen(recv: JsRead->V, target: JsRead->V,
+             fromv: JsRead->V): JsRead->V
+{
+	o := recv.o;
+	lenr := numval(toprim(curg, currr,
+		getprop(recv, "length"), "number"));
+	if(isnanx(lenr) || lenr <= 0.0)
+		return mkbool(0);
+	if(lenr > 9007199254740991.0)
+		lenr = 9007199254740991.0;
+	if(lenr < 2147483647.0 && lenr > -2147483647.0)
+		lenr = real trealint(lenr);
+	startr := 0.0;
+	if(fromv.tag != JsRead->VUNDEF){
+		startr = numval(toprim(curg, currr, fromv, "number"));
+		if(isnanx(startr))
+			startr = 0.0;
+		else{
+			if(startr < 2147483647.0 &&
+			   startr > -2147483647.0)
+				startr = real trealint(startr);
+			if(startr < 0.0)
+				startr = lenr + startr;
+			if(startr < 0.0)
+				startr = 0.0;
+		}
+	}
+	if(startr >= lenr)
+		return mkbool(0);
+	if(lenr > 2147483647.0){
+		ks0 := objkeysall(o);
+		cnt0 := 0;
+		for(ki0 := 0; ki0 < ks0.nelem; ki0++){
+			kn0 := strval(ks0.elems[ki0]);
+			ivr := arrnamer(kn0);
+			if(ivr < 0.0)
+				continue;
+			if(ivr < startr || ivr >= lenr)
+				continue;
+			cnt0++;
+			if(samezero(getplain(o, kn0), target))
+				return mkbool(1);
+		}
+		# a hole reads as undefined
+		if(isholeobj(target) != 0 && (lenr - startr) > real cnt0)
+			return mkbool(1);
+		return mkbool(0);
+	}
+	k := trealint(startr);
+	while(real k < lenr){
+		if(samezero(getprop(recv, sys->sprint("%d", k)),
+		   target))
+			return mkbool(1);
+		k++;
+	}
+	return mkbool(0);
+}
+
+# SameValueZero against undefined: only undefined and NaN are holes
+isholeobj(v: JsRead->V): int
+{
+	if(v.tag == JsRead->VUNDEF)
+		return 1;
+	if(v.tag == JsRead->VREAL && isnanx(v.r))
+		return 1;
+	return 0;
+}
+
 # GetMethod: null/undefined mean absent, anything else must be callable
 getmeth(v: JsRead->V): int
 {
@@ -26766,8 +26854,23 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			else if(arrayreadok(id) && (recv.tag == JsRead->VSTR ||
 			   recv.tag == JsRead->VOBJ ||
 			   recv.tag == JsRead->VFUNC ||
-			   recv.tag == VNATIVE))
-				recv = mkobj(materialize(recv));
+			   recv.tag == VNATIVE)){
+				# array-likes with enormous lengths are not
+				# materialised when only a sparse read is needed
+				bigok := 0;
+				if(id == N_ARR_INCLUDES &&
+				   (recv.tag == JsRead->VOBJ ||
+				    recv.tag == JsRead->VFUNC)){
+					lr9 := numval(toprim(g, rr,
+						getprop(recv, "length"),
+						"number"));
+					if(!isnanx(lr9) &&
+					   lr9 > 2147483647.0)
+						bigok = 1;
+				}
+				if(bigok == 0)
+					recv = mkobj(materialize(recv));
+			}
 			else
 				typethrow("Array method called on non-array");
 		}
@@ -28019,11 +28122,11 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				return ov;
 			}
 			if(o.nkind == OK_LIST){
-				# an explicit [[Prototype]] (a derived constructor's
-				# prototype) wins over the intrinsic one
-				if(o.proto != nil)
-					return mkobj(o.proto);
 				if(o.takind != 0){
+					# an explicit [[Prototype]] (a derived
+					# constructor's prototype) wins
+					if(o.proto != nil)
+						return mkobj(o.proto);
 					k := o.takind - TA_INT8;
 					if(k >= 0 && k < 11 &&
 					   taprotos[k] != nil)
@@ -29763,6 +29866,14 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 	if(id >= N_ARR_PUSH && id <= N_ARR_INCLUDES){
 		if(recv.tag == JsRead->VUNDEF || recv.tag == JsRead->VNULL)
 			typethrow("Array.prototype method called on null or undefined");
+		if(id == N_ARR_INCLUDES && recv.tag == JsRead->VOBJ &&
+		   recv.o.nkind != OK_LIST){
+			fromv0 := mkundef();
+			if(argv != nil && len argv >= 2)
+				fromv0 = argv[1];
+			return includes_gen(recv, argat(argv, 0), fromv0);
+		}
+
 		if((id == N_ARR_PUSH || id == N_ARR_POP ||
 		    id == N_ARR_SHIFT || id == N_ARR_UNSHIFT ||
 		    id == N_ARR_SPLICE) && recv.tag == JsRead->VSTR)
