@@ -8775,6 +8775,23 @@ tdadddur2(a: ref Dur, b: ref Dur, sg: int): ref Dur
 
 tdchkdur(r: ref Dur)
 {
+	# every non-zero field must have the same sign
+	vals0 := array[10] of big;
+	vals0[0]=r.y; vals0[1]=r.mo; vals0[2]=r.w; vals0[3]=r.d;
+	vals0[4]=r.h; vals0[5]=r.mi; vals0[6]=r.s; vals0[7]=r.ms;
+	vals0[8]=r.us; vals0[9]=r.ns;
+	sgn0 := 0;
+	for(vi0 := 0; vi0 < 10; vi0++){
+		if(vals0[vi0] == big 0)
+			continue;
+		vs0 := 1;
+		if(vals0[vi0] < big 0)
+			vs0 = -1;
+		if(sgn0 == 0)
+			sgn0 = vs0;
+		else if(sgn0 != vs0)
+			errthrow(E_RANGE, "mixed-sign duration");
+	}
 	secs: big = r.d * big 86400 + r.h * big 3600 +
 		r.mi * big 60 + r.s;
 	secs += r.ms / big 1000;
@@ -19681,6 +19698,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				hv = getprop(x, "weeks"); if(hv.tag != JsRead->VUNDEF) r.w = tdfieldbig(hv, 4294967296.0);
 				hv = getprop(x, "years"); if(hv.tag != JsRead->VUNDEF) r.y = tdfieldbig(hv, 4294967296.0);
 			}
+			tdchkdur(r);
 			return tdmkdur(r);
 		}
 		if(id == N_TD_EQUALS){
