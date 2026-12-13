@@ -58,7 +58,8 @@ N_OBJECT_CTOR, N_ARRAY_CTOR, N_ARR_ISARRAY, N_ISNAN,
 N_ERROR, N_TYPEERROR, N_RANGEERROR, N_REFERROR, N_SYNTAXERROR,
 N_EVALERROR, N_URIERROR, N_TOSTRING, N_VALUEOF, N_BOOLEAN, N_EVAL,
 N_STR_FROMCHAR, N_NUM_ISNAN, N_NUM_ISFINITE, N_OBJ_DEFPROP,
-N_GEN_NEXT, N_GEN_RETURN, N_GEN_THROW, N_ARR_ITER, N_ITER_NEXTF,
+N_GEN_NEXT, N_GEN_RETURN, N_GEN_THROW, N_GENF_PROTO, N_GENF_CTOR,
+N_ARR_ITER, N_ITER_NEXTF,
 N_SYMBOL, N_FUNC_CALL, N_FUNC_APPLY, N_FUNC_BIND, N_FUNCTION,
 N_HASOWN, N_PROPENUM,
 N_ARR_EVERY, N_ARR_SOME, N_ARR_REDUCE, N_ARR_REDUCER, N_ARR_LASTINDEX,
@@ -365,6 +366,10 @@ symproto: ref JsRead->Obj;
 dvproto: ref JsRead->Obj;
 iterproto: ref JsRead->Obj;
 arriterproto: ref JsRead->Obj;
+striterproto: ref JsRead->Obj;
+wfvp: ref JsRead->Obj;
+genproto: ref JsRead->Obj;
+genfnproto: ref JsRead->Obj;
 rxsip: ref JsRead->Obj;
 taproto: ref JsRead->Obj;
 taprotos: array of ref JsRead->Obj;
@@ -2057,6 +2062,14 @@ wksym(key: string): JsRead->V
 	return mkobj(o);
 }
 
+# property keys handed to proxy traps: "@@name" becomes a symbol value
+trapkey(name: string): JsRead->V
+{
+	if(len name >= 2 && name[0:2] == "@@")
+		return wksym(name);
+	return mkstr(name);
+}
+
 propekey(v: JsRead->V): string
 {
 	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_SYMBOL)
@@ -2890,7 +2903,7 @@ getprop(v: JsRead->V, name: string): JsRead->V
 		if(tr.tag == JsRead->VFUNC || tr.tag == VNATIVE){
 			three := array[3] of JsRead->V;
 			three[0] = v.o.pval;
-			three[1] = mkstr(name);
+			three[1] = trapkey(name);
 			three[2] = v;
 			rv := callv(curg, currr, tr, v.o.gfn, three);
 			tv := v.o.pval;
@@ -2916,7 +2929,7 @@ getprop(v: JsRead->V, name: string): JsRead->V
 			   tr2.tag == VNATIVE){
 				three2 := array[3] of JsRead->V;
 				three2[0] = v.o.pval.o.pval;
-				three2[1] = mkstr(name);
+				three2[1] = trapkey(name);
 				three2[2] = v;
 				return callv(curg, currr, tr2,
 					v.o.pval.o.gfn, three2);
@@ -4015,7 +4028,7 @@ getprop(v: JsRead->V, name: string): JsRead->V
 		if(name == "next")
 			return nat(name, N_ITER_NEXTF);
 		# only iterator helpers and Iterator.concat carry a return method
-		if(name == "return" && (o.etype == 40 ||
+		if(name == "return" && (o.etype == 40 || o.etype == 41 ||
 		   (o.etype >= 10 && o.etype <= 14)))
 			return nat(name, N_ITER_RETURN);
 		if(name == "@@iterator")
@@ -4297,7 +4310,7 @@ setprop(v: JsRead->V, name: string, val: JsRead->V)
 		if(tr.tag == JsRead->VFUNC || tr.tag == VNATIVE){
 			four := array[4] of JsRead->V;
 			four[0] = v.o.pval;
-			four[1] = mkstr(name);
+			four[1] = trapkey(name);
 			four[2] = val;
 			four[3] = v;
 			sb := truthy(callv(curg, currr, tr, v.o.gfn,
@@ -18444,6 +18457,90 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(o.refkind != 0)
 			return mkresult(mkundef(), 1);
 		o.refkind = 1;
+		if(o.etype == 21){
+			rv21 := getprop(o.pval, "return");
+			if(rv21.tag == JsRead->VUNDEF ||
+			   rv21.tag == JsRead->VNULL)
+				return mkresult(mkundef(), 1);
+			if(rv21.tag != JsRead->VFUNC &&
+			   rv21.tag != VNATIVE)
+				typethrow("return is not a function");
+			rres21 := callv(g, rr, rv21, o.pval, nil);
+			if(rres21.tag != JsRead->VOBJ &&
+			   rres21.tag != JsRead->VFUNC)
+				typethrow("iterator return must return an object");
+			return rres21;
+		}
+		if(o.etype == 14){
+			# flatMap: close the mapper's inner iterator first, then
+			# the underlying one
+			if(o.sfn.tag == JsRead->VOBJ ||
+			   o.sfn.tag == JsRead->VFUNC){
+				if(o.sfn.tag == JsRead->VOBJ &&
+				   o.sfn.o.nkind == OK_ITER){
+					iterclose(o.sfn);
+				}else{
+					rv14 := getprop(o.sfn, "return");
+					if(rv14.tag == JsRead->VFUNC ||
+					   rv14.tag == VNATIVE)
+						callv(g, rr, rv14, o.sfn, nil);
+					else if(rv14.tag != JsRead->VUNDEF &&
+					   rv14.tag != JsRead->VNULL)
+						typethrow("return is not a function");
+				}
+				iterclose(o.pval);
+				return mkresult(mkundef(), 1);
+			}
+		}
+		if(o.etype == 40 && o.pval.tag == JsRead->VOBJ &&
+		   o.pval.o.nkind == OK_LIST &&
+		   len o.pval.o.elems >= 6){
+			# Iterator.zip: IteratorCloseAll over the open iterators
+			# in reverse List order; the first abrupt close wins
+			zst := o.pval.o;
+			zits := zst.elems[2].o;
+			havexv := 0;
+			xval: JsRead->V;
+			xval = mkundef();
+			for(zi := zits.nelem - 1; zi >= 0; zi--){
+				zit := zits.elems[zi];
+				{
+					iterclose(zit);
+				} exception zex {
+				"*" =>
+					if(havexv == 0){
+						havexv = 1;
+						xval = throwval;
+					}
+				}
+			}
+			if(havexv != 0){
+				throwval = xval;
+				raise "js: throw";
+			}
+			return mkresult(mkundef(), 1);
+		}
+		if(o.etype == 41 && o.pval.tag == JsRead->VOBJ){
+			stc2 := o.pval.o;
+			cur := stc2.elems[3];
+			stc2.elems[4] = mkint(1);
+			stc2.elems[3] = mkundef();
+			if(cur.tag == JsRead->VOBJ ||
+			   cur.tag == JsRead->VFUNC){
+				rv41 := getprop(cur, "return");
+				if(rv41.tag == JsRead->VUNDEF ||
+				   rv41.tag == JsRead->VNULL)
+					return mkresult(mkundef(), 1);
+				if(rv41.tag != JsRead->VFUNC &&
+				   rv41.tag != VNATIVE)
+					typethrow("return is not a function");
+				rres := callv(g, rr, rv41, cur, nil);
+				if(rres.tag != JsRead->VOBJ)
+					typethrow("iterator return must return an object");
+				return rres;
+			}
+			return mkresult(mkundef(), 1);
+		}
 		if(o.sfn.tag == JsRead->VOBJ &&
 		   o.sfn.o.nkind == OK_ITER &&
 		   o.sfn.o.refkind == 0){
@@ -18493,6 +18590,37 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		o := recv.o;
 		val := mkundef();
 		done := 1;
+		if(o.etype == 41){
+			stc := o.pval.o;
+			items := stc.elems[0].o;
+			methods := stc.elems[1].o;
+			for(;;){
+				if(int numval(stc.elems[4]) != 0)
+					return mkresult(mkundef(), 1);
+				idx := int numval(stc.elems[2]);
+				if(stc.elems[3].tag == JsRead->VUNDEF){
+					if(idx >= items.nelem){
+						stc.elems[4] = mkint(1);
+						return mkresult(mkundef(), 1);
+					}
+					itm := items.elems[idx];
+					mth := methods.elems[idx];
+					stc.elems[2] = mkint(idx + 1);
+					itv: JsRead->V;
+					itv = callv(g, rr, mth, itm, nil);
+					if(itv.tag != JsRead->VOBJ &&
+					   itv.tag != JsRead->VFUNC)
+						typethrow(
+						 "iterator method did not return an object");
+					stc.elems[3] = itv;
+				}
+				r41: (JsRead->V, int);
+				r41 = iterstep(stc.elems[3]);
+				if(r41.t1 == 0)
+					return mkresult(r41.t0, 0);
+				stc.elems[3] = mkundef();
+			}
+		}
 		if(o.etype == 40){
 			st := o.pval.o;
 			mode := int numval(st.elems[0]);
@@ -18556,8 +18684,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			o.off++;
 			return mkresult(ch, 0);
 		}
-		if(o.etype == 20){
-			nv3 := getprop(o.pval, "next");
+		if(o.etype == 20 || o.etype == 21){
+			nv3 := o.gfn;
 			if(nv3.tag != JsRead->VFUNC &&
 			   nv3.tag != VNATIVE)
 				typethrow("not a function");
@@ -18787,8 +18915,25 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		pv2 := getprop(ct, "prototype");
 		if(pv2.tag != JsRead->VOBJ)
 			typethrow("prototype is not an object");
-		if(ov.tag == JsRead->VFUNC)
+		if(ov.tag == JsRead->VFUNC){
+			# OrdinaryHasInstance walks functions' prototype chains too
+			fq: ref JsRead->Obj;
+			fq = funcproto;
+			if(isgen(ov.f) && !isasync(ov.f) &&
+			   genfnproto != nil)
+				fq = genfnproto;
+			else{
+				sv2 := getfprop(ov.f, "@@super");
+				if(sv2.tag == JsRead->VOBJ)
+					fq = sv2.o;
+			}
+			for(d2 := 0; d2 < 64 && fq != nil; d2++){
+				if(fq == pv2.o)
+					return mkbool(1);
+				fq = fq.proto;
+			}
 			return mkbool(0);
+		}
 		q2 := ov.o.proto;
 		for(d2 := 0; d2 < 64 && q2 != nil; d2++){
 			if(q2 == pv2.o)
@@ -18796,6 +18941,26 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			q2 = q2.proto;
 		}
 		return mkbool(0);
+	}
+	if(id == N_GENF_CTOR){
+		src := "(function anonymous(";
+		n := 0;
+		if(argv != nil)
+			n = len argv;
+		for(i := 0; i + 1 < n; i++){
+			if(i > 0)
+				src += ",";
+			src += strval(toprim(curg, currr, argv[i], "string"));
+		}
+		src += "\n){\n";
+		if(n > 0)
+			src += strval(toprim(curg, currr, argv[n-1], "string"));
+		src += "\n})";
+		rv := doeval(g, rr, src, 0, mkundef());
+		if(rv.tag != JsRead->VFUNC)
+			typethrow("GeneratorFunction did not return a function");
+		rv.f.flags = rv.f.flags | (1 << 4);
+		return rv;
 	}
 	if(id == N_AGF_CTOR){
 		src := "(function anonymous(";
@@ -18901,6 +19066,11 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					return mkstr("[object " + tt.s + "]");
 				if(!hasplain(recv.o, "@@err"))
 					tag = "Object";
+			OK_ITER =>
+				tti := getprop(recv, "@@toStringTag");
+				if(tti.tag == JsRead->VSTR)
+					return mkstr("[object " + tti.s + "]");
+				tag = "Object";
 			OK_DATE => tag = "Date";
 			OK_SYMBOL => tag = "Symbol";
 			OK_DVIEW => tag = "DataView";
@@ -24691,6 +24861,21 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			x := argat(argv, 0);
 			if(x.tag == JsRead->VUNDEF || x.tag == JsRead->VNULL)
 				typethrow("Iterator.from: argument is not iterable");
+			# only strings are boxed; other primitives are rejected
+			if(x.tag == JsRead->VSTR){
+				bx := ref JsRead->Obj;
+				bx.nkind = OK_BOX;
+				bx.pval = x;
+				if(strproto != nil)
+					bx.proto = strproto;
+				x = mkobj(bx);
+			}else if(x.tag == JsRead->VOBJ &&
+			   x.o.nkind == OK_SYMBOL)
+				typethrow("Iterator.from: argument is not iterable");
+			else if(x.tag != JsRead->VOBJ &&
+			   x.tag != JsRead->VFUNC &&
+			   x.tag != VNATIVE)
+				typethrow("Iterator.from: argument is not iterable");
 			iv := getprop(x, "@@iterator");
 			if(iv.tag == JsRead->VFUNC || iv.tag == VNATIVE){
 				it := callv(g, rr, iv, x, nil);
@@ -24716,49 +24901,76 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				io4 := ref JsRead->Obj;
 				io4.nkind = OK_ITER;
 				io4.pval = it;
-				io4.etype = 20;
+				io4.etype = 21;
 				io4.gfn = nx;
-				if(iterproto != nil)
+				if(wfvp != nil)
+					io4.proto = wfvp;
+				else if(iterproto != nil)
 					io4.proto = iterproto;
 				return mkobj(io4);
 			}
 			if(iv.tag != JsRead->VUNDEF && iv.tag != JsRead->VNULL)
 				typethrow("@@iterator is not a function");
 			if(x.tag == JsRead->VOBJ || x.tag == JsRead->VFUNC){
+				# GetIteratorDirect reads next once and does not
+				# require it to be callable
 				nx := getprop(x, "next");
-				if(nx.tag == JsRead->VFUNC ||
-				   nx.tag == VNATIVE){
-					io5 := ref JsRead->Obj;
-					io5.nkind = OK_ITER;
-					io5.pval = x;
-					io5.etype = 20;
-					io5.gfn = nx;
-					if(iterproto != nil)
-						io5.proto = iterproto;
-					return mkobj(io5);
+				if(x.tag == JsRead->VOBJ){
+					if(x.o.nkind == OK_ITER)
+						return x;
+					pr5 := x.o.proto;
+					while(pr5 != nil){
+						if(pr5 == iterproto)
+							return x;
+						pr5 = pr5.proto;
+					}
 				}
+				io5 := ref JsRead->Obj;
+				io5.nkind = OK_ITER;
+				io5.pval = x;
+				io5.etype = 21;
+				io5.gfn = nx;
+				if(wfvp != nil)
+					io5.proto = wfvp;
+				else if(iterproto != nil)
+					io5.proto = iterproto;
+				return mkobj(io5);
 			}
 			typethrow("Iterator.from: argument is not iterable");
 		}
 		if(id == N_ITER_CONCAT){
-			out := newlist();
+			# validate eagerly, create the inner iterators lazily
+			items := newlist();
+			methods := newlist();
 			if(argv != nil)
 				for(i := 0; i < len argv; i++){
 					x := argv[i];
+					if(x.tag != JsRead->VOBJ &&
+					   x.tag != JsRead->VFUNC)
+						typethrow("iterable is not an object");
 					iv := getprop(x, "@@iterator");
-					if(iv.tag != JsRead->VFUNC && iv.tag != VNATIVE)
-						continue;
-					it := callv(g, rr, iv, x, nil);
-					got := itercollect(it, 1000000);
-					for(j := 0; j < got.nelem; j++)
-						listpush(out, got.elems[j]);
+					if(iv.tag != JsRead->VFUNC &&
+					   iv.tag != VNATIVE)
+						typethrow("iterator method is not callable");
+					listpush(items, x);
+					listpush(methods, iv);
 				}
+			st := ref JsRead->Obj;
+			st.nkind = OK_LIST;
+			st.elems = array[5] of JsRead->V;
+			st.elems[0] = mkobj(items);
+			st.elems[1] = mkobj(methods);
+			st.elems[2] = mkint(0);
+			st.elems[3] = mkundef();
+			st.elems[4] = mkint(0);
+			st.nelem = 5;
 			io := ref JsRead->Obj;
 			io.nkind = OK_ITER;
-			io.pval = mkobj(out);
-			io.elems = out.elems;
-			io.nelem = out.nelem;
-			io.etype = 0;
+			io.pval = mkobj(st);
+			io.etype = 41;
+			io.off = 0;
+			if(iterproto != nil)
+				io.proto = iterproto;
 			return mkobj(io);
 		}
 		if(id == N_ITER_ZIP || id == N_ITER_ZIPKEYED){
@@ -24896,8 +25108,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			nv2 := mkundef();
 			if(recv.tag == JsRead->VOBJ)
 				nv2 = getprop(recv, "next");
-			if(recv.tag == JsRead->VOBJ &&
-			   (nv2.tag == JsRead->VFUNC || nv2.tag == VNATIVE)){
+			if(recv.tag == JsRead->VOBJ){
+				# GetIteratorDirect reads next once and does not
+				# require it to be callable; calling next later
+				# throws the TypeError
 				io2 := ref JsRead->Obj;
 				io2.nkind = OK_ITER;
 				io2.pval = recv;
@@ -27281,6 +27495,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				   ov.b <= N_TA_BIGUINT64)
 					return mknative(N_TYPEDARRAY_CTOR);
 				if(ov.tag == JsRead->VFUNC){
+					if(isgen(ov.f) && !isasync(ov.f) &&
+					   genfnproto != nil)
+						return mkobj(genfnproto);
 					svg2 := getfprop(ov.f, "@@super");
 					if(svg2.tag == JsRead->VFUNC ||
 					   svg2.tag == VNATIVE)
@@ -28600,6 +28817,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		o5.boxed = strval(toprim(g, rr, recv, "string"));
 		o5.etype = 30;
 		o5.off = 0;
+		if(striterproto != nil)
+			o5.proto = striterproto;
 		return mkobj(o5);
 	}
 	if(id == N_NUM_TOFIXED || id == N_NUM_TOEXP || id == N_NUM_TOPREC){
@@ -31764,6 +31983,14 @@ vprotoof(v: JsRead->V): ref JsRead->Obj
 	if(v.tag == JsRead->VFUNC && isgen(v.f) && isasync(v.f) &&
 	   agfproto != nil)
 		return agfproto;
+	if(v.tag == JsRead->VFUNC && isgen(v.f) && !isasync(v.f) &&
+	   genfnproto != nil)
+		return genfnproto;
+	if(v.tag == JsRead->VFUNC){
+		sv := getfprop(v.f, "@@super");
+		if(sv.tag == JsRead->VOBJ)
+			return sv.o;
+	}
 	return funcproto;
 }
 
@@ -31778,7 +32005,7 @@ isnatctor(id: int): int
 	   id == N_DVIEW_CTOR || id == N_TYPEDARRAY_CTOR ||
 	   id == N_BIGINT_CTOR || id == N_SYMBOL || id == N_PROXY_CTOR ||
 	   id == N_DS_CTOR || id == N_ADS_CTOR || id == N_SUPERR_CTOR ||
-	   id == N_AGF_CTOR)
+	   id == N_AGF_CTOR || id == N_GENF_CTOR)
 		return 1;
 	if(id >= N_TA_INT8 && id <= N_TA_BIGUINT64)
 		return 1;
@@ -31827,7 +32054,11 @@ iterstep(src: JsRead->V): (JsRead->V, int)
 	res := callv(curg, currr, nv, tgt, nil);
 	if(res.tag != JsRead->VOBJ)
 		typethrow("iterator result is not an object");
-	return (getprop(res, "value"), truthy(getprop(res, "done")));
+	# done is read first: the value getter is not touched when done
+	donev := getprop(res, "done");
+	if(truthy(donev))
+		return (mkundef(), 1);
+	return (getprop(res, "value"), 0);
 }
 
 # IteratorClose: propagate every error (used on normal early completion)
@@ -33035,7 +33266,7 @@ hasprop(v: JsRead->V, name: string, depth: int): int
 		if(tr.tag == JsRead->VFUNC || tr.tag == VNATIVE){
 			two := array[2] of JsRead->V;
 			two[0] = v.o.pval;
-			two[1] = mkstr(name);
+			two[1] = trapkey(name);
 			hb := truthy(callv(curg, currr, tr, v.o.gfn, two));
 			if(!hb){
 				tv := v.o.pval;
@@ -34309,6 +34540,9 @@ symdesc(o: ref JsRead->Obj): (string, int)
 			return (b[k+1:], 1);
 		return ("", 0);
 	}
+	# well-known symbols are keyed "@@name" and described "Symbol.name"
+	if(len b >= 2 && b[0:2] == "@@")
+		return ("Symbol." + b[2:], 1);
 	return (b, 1);
 }
 
@@ -34635,6 +34869,22 @@ mkgen(g: ref G, rr: ref JsRead->R, f: ref JsRead->Func,
 			o.proto = pvg.o;
 		else
 			o.proto = agenproto;
+	}else if(genproto != nil && isgen(f)){
+		# each generator function gets its own prototype object whose
+		# [[Prototype]] is %GeneratorPrototype%
+		pvg2: JsRead->V;
+		if(!hasfprop(f, "prototype")){
+			igp2 := ref JsRead->Obj;
+			igp2.nkind = OK_PLAIN;
+			igp2.proto = genproto;
+			pvg2 = mkobj(igp2);
+			setfprop(f, "prototype", pvg2);
+		}else
+			pvg2 = getfprop(f, "prototype");
+		if(pvg2.tag == JsRead->VOBJ && pvg2.o.nkind != OK_SYMBOL)
+			o.proto = pvg2.o;
+		else
+			o.proto = genproto;
 	}
 	return gv;
 }
@@ -37882,6 +38132,17 @@ if(root.tag != JsRead->VFUNC){
 	setplain(rxsip, "@@toStringTag", mkstr("RegExp String Iterator"));
 	pfset(rxsip, "@@toStringTag", P_NONENUM | P_NONWRITE, 1);
 	setplain(rxsip, "@@iterator", mknative(N_VALUEOF));
+	wfvp = ref JsRead->Obj;
+	wfvp.nkind = OK_PLAIN;
+	setplain(wfvp, "next", mkn(N_ITER_NEXTF, "next"));
+	setplain(wfvp, "return", mkn(N_ITER_RETURN, "return"));
+	setplain(wfvp, "@@iterator", mknative(N_VALUEOF));
+	striterproto = ref JsRead->Obj;
+	striterproto.nkind = OK_PLAIN;
+	setplain(striterproto, "next", mkn(N_ITER_NEXTF, "next"));
+	setplain(striterproto, "@@toStringTag", mkstr("String Iterator"));
+	pfset(striterproto, "@@toStringTag", P_NONENUM | P_NONWRITE, 1);
+	setplain(striterproto, "@@iterator", mknative(N_VALUEOF));
 	arriterproto = ref JsRead->Obj;
 	arriterproto.nkind = OK_PLAIN;
 	arriterproto.proto = iterproto;
@@ -37915,6 +38176,35 @@ if(root.tag != JsRead->VFUNC){
 		markhidden(iterproto, inhide[ihi]);
 	if(arriterproto != nil)
 		arriterproto.proto = iterproto;
+	if(striterproto != nil)
+		striterproto.proto = iterproto;
+	if(wfvp != nil)
+		wfvp.proto = iterproto;
+	genproto = ref JsRead->Obj;
+	genproto.nkind = OK_PLAIN;
+	genproto.proto = iterproto;
+	setplain(genproto, "next", mkn(N_GEN_NEXT, "next"));
+	setplain(genproto, "return", mkn(N_GEN_RETURN, "return"));
+	setplain(genproto, "throw", mkn(N_GEN_THROW, "throw"));
+	setplain(genproto, "@@iterator", mknative(N_VALUEOF));
+	setplain(genproto, "@@toStringTag", mkstr("Generator"));
+	pfset(genproto, "@@toStringTag", P_NONENUM | P_NONWRITE, 1);
+	# %GeneratorFunction.prototype%: itself a function object whose
+	# prototype property is %GeneratorPrototype%
+	genfp := mkn(N_GENF_PROTO, "");
+	if(genfp.tag == VNATIVE && funcproto != nil)
+		getnatprop(N_GENF_PROTO).proto = funcproto;
+	genfnproto = getnatprop(N_GENF_PROTO);
+	genctor := nat("GeneratorFunction", N_GENF_CTOR);
+	if(funcproto != nil)
+		getnatprop(N_GENF_CTOR).proto = funcproto;
+	setplain(getnatprop(N_GENF_CTOR), "prototype", mkobj(genfnproto));
+	setplain(genfnproto, "prototype", mkobj(genproto));
+	setplain(genfnproto, "constructor", genctor);
+	setplain(genproto, "constructor", genfp);
+	setg(g, "GeneratorFunction", genctor);
+	if(rxsip != nil)
+		rxsip.proto = iterproto;
 	setg(g, "Int8Array", mknative(N_TA_INT8));
 	u8p := getnatprop(N_TA_INT8 + 1);
 	setplain(u8p, "fromHex", mkn(N_TA_FROMHEX, "fromHex"));
