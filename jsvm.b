@@ -8587,16 +8587,17 @@ tdreaddur(v: JsRead->V): ref Dur
 	   !hasplain(v.o, "seconds") && !hasplain(v.o, "milliseconds") &&
 	   !hasplain(v.o, "microseconds") && !hasplain(v.o, "nanoseconds"))
 		typethrow("invalid duration-like");
-	r.y = tdobjbig(v, "years");
-	r.mo = tdobjbig(v, "months");
-	r.w = tdobjbig(v, "weeks");
+	# fields are read in alphabetical order
 	r.d = tdobjbig2(v, "days");
 	r.h = tdobjbig2(v, "hours");
-	r.mi = tdobjbig2(v, "minutes");
-	r.s = tdobjbig2(v, "seconds");
-	r.ms = tdobjbig2(v, "milliseconds");
 	r.us = tdobjbig2(v, "microseconds");
+	r.ms = tdobjbig2(v, "milliseconds");
+	r.mi = tdobjbig2(v, "minutes");
+	r.mo = tdobjbig(v, "months");
 	r.ns = tdobjbig2(v, "nanoseconds");
+	r.s = tdobjbig2(v, "seconds");
+	r.w = tdobjbig(v, "weeks");
+	r.y = tdobjbig(v, "years");
 	sgn := 0;
 	vals := array[10] of big;
 	vals[0]=r.y; vals[1]=r.mo; vals[2]=r.w;
@@ -19047,6 +19048,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(dopts.tag == JsRead->VOBJ &&
 			   dopts.o.nkind == OK_SYMBOL)
 				typethrow("options must be an object");
+			rel4x := mkundef();
+			if(dopts.tag == JsRead->VOBJ)
+				rel4x = getprop(dopts, "relativeTo");
 			if(dopts.tag == JsRead->VSTR)
 				dunit = dopts.s;
 			else if(dopts.tag == JsRead->VOBJ){
@@ -19067,9 +19071,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				   dr.mo == big 0 && dr.w == big 0)
 					return mkreal(tdtotunits(dr,
 						tdunitns(dunit)));
-				rel4 := mkundef();
-				if(dopts.tag == JsRead->VOBJ)
-					rel4 = getprop(dopts, "relativeTo");
+				rel4 := rel4x;
 				if(rel4.tag == JsRead->VUNDEF)
 					errthrow(E_RANGE, "relativeTo is required");
 				if(rel4.tag == JsRead->VOBJ)
@@ -19149,8 +19151,14 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				typethrow("options is required");
 			ropts2 = tdroundarg(ropts2);
 			tdroundopts(ropts2);
-			rsmall := tdnormunit(tdoptstr(ropts2, "smallestUnit", ""));
+			# options are read in alphabetical order
 			rlarg0 := tdnormunit(tdoptstr(ropts2, "largestUnit", ""));
+			relv := mkundef();
+			if(ropts2.tag == JsRead->VOBJ)
+				relv = getprop(ropts2, "relativeTo");
+			rinc := tdoptinc(ropts2);
+			rmode := tdoptstr(ropts2, "roundingMode", "halfExpand");
+			rsmall := tdnormunit(tdoptstr(ropts2, "smallestUnit", ""));
 			if(rsmall == "" && rlarg0 == "")
 				errthrow(E_RANGE, "smallestUnit or largestUnit required");
 			if(rsmall == "")
@@ -19177,12 +19185,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			rlr := tdunitrank(rl);
 			if(rlr == 0 || rsr > rlr)
 				errthrow(E_RANGE, "invalid largestUnit");
-			rinc := tdoptinc(ropts2);
 			rinc = tdcheckinc(rinc, rsmall);
-			rmode := tdoptstr(ropts2, "roundingMode", "halfExpand");
-			relv := mkundef();
-			if(ropts2.tag == JsRead->VOBJ)
-				relv = getprop(ropts2, "relativeTo");
 			if(relv.tag != JsRead->VUNDEF){
 				if(relv.tag == JsRead->VOBJ)
 					tdchecktz(getprop(relv, "timeZone"));
@@ -19666,16 +19669,17 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				typethrow("with requires an object");
 			r := tdreaddur(recv);
 			if(x.tag == JsRead->VOBJ){
-				hv := getprop(x, "years"); if(hv.tag != JsRead->VUNDEF) r.y = tdfieldbig(hv, 4294967296.0);
-				hv = getprop(x, "months"); if(hv.tag != JsRead->VUNDEF) r.mo = tdfieldbig(hv, 4294967296.0);
-				hv = getprop(x, "weeks"); if(hv.tag != JsRead->VUNDEF) r.w = tdfieldbig(hv, 4294967296.0);
-				hv = getprop(x, "days"); if(hv.tag != JsRead->VUNDEF) r.d = tdintbig(hv);
+				# fields are read in alphabetical order
+				hv := getprop(x, "days"); if(hv.tag != JsRead->VUNDEF) r.d = tdintbig(hv);
 				hv = getprop(x, "hours"); if(hv.tag != JsRead->VUNDEF) r.h = tdintbig(hv);
-				hv = getprop(x, "minutes"); if(hv.tag != JsRead->VUNDEF) r.mi = tdintbig(hv);
-				hv = getprop(x, "seconds"); if(hv.tag != JsRead->VUNDEF) r.s = tdintbig(hv);
-				hv = getprop(x, "milliseconds"); if(hv.tag != JsRead->VUNDEF) r.ms = tdintbig(hv);
 				hv = getprop(x, "microseconds"); if(hv.tag != JsRead->VUNDEF) r.us = tdintbig(hv);
+				hv = getprop(x, "milliseconds"); if(hv.tag != JsRead->VUNDEF) r.ms = tdintbig(hv);
+				hv = getprop(x, "minutes"); if(hv.tag != JsRead->VUNDEF) r.mi = tdintbig(hv);
+				hv = getprop(x, "months"); if(hv.tag != JsRead->VUNDEF) r.mo = tdfieldbig(hv, 4294967296.0);
 				hv = getprop(x, "nanoseconds"); if(hv.tag != JsRead->VUNDEF) r.ns = tdintbig(hv);
+				hv = getprop(x, "seconds"); if(hv.tag != JsRead->VUNDEF) r.s = tdintbig(hv);
+				hv = getprop(x, "weeks"); if(hv.tag != JsRead->VUNDEF) r.w = tdfieldbig(hv, 4294967296.0);
+				hv = getprop(x, "years"); if(hv.tag != JsRead->VUNDEF) r.y = tdfieldbig(hv, 4294967296.0);
 			}
 			return tdmkdur(r);
 		}
@@ -20081,10 +20085,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			}
 			if((recv.tag == VNATIVE && recv.b == N_TD_DURATION_CTOR) ||
 			   (a.tag == JsRead->VOBJ && a.o.cls == TD_DURATION)){
-				if(argv != nil && len argv >= 3)
-					tdobjopts(argv[2]);
 				da := tdreaddur(a);
 				db := tdreaddur(b);
+				if(argv != nil && len argv >= 3)
+					tdobjopts(argv[2]);
 				na: big;
 				nb: big;
 				rel := mkundef();
