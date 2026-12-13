@@ -2182,6 +2182,14 @@ defpropobj(o: ref JsRead->Obj, key: string, desc: ref JsRead->Obj): int
 		typethrow("Setter must be a function");
 	if((hasget || hasset) && (hasval || hasw))
 		typethrow("Invalid property descriptor");
+	if(o.nkind == OK_LIST && o.takind == 0 && key == "length" &&
+	   o.tstr == "@@args"){
+		# arguments objects keep the declared length in a plain slot
+		hv := dhas(desc, "value");
+		if(hv)
+			setplain(o, "@@lenredef", dget(desc, "value"));
+		return 1;
+	}
 	if(o.nkind == OK_LIST && o.takind == 0 && key == "length"){
 		lfl := pfget(o, "@@length") | P_NONENUM | P_NONCONF;
 		if(hasget || hasset)
@@ -3662,9 +3670,10 @@ getprop(v: JsRead->V, name: string): JsRead->V
 			   o.pval.o.tstr == "detached")
 				return mkint(0);
 			if(o.tstr == "@@args"){
-				# a redefined length (defineProperty) lives in nelem
-				if(o.nelem > o.off)
-					return mkint(o.nelem);
+				# only an explicit length definition replaces the
+				# live argument count
+				if(hasplain(o, "@@lenredef"))
+					return getplain(o, "@@lenredef");
 				return mkint(o.off);
 			}
 			if(o.takind != 0)
@@ -14427,6 +14436,19 @@ rxislower(c: int): int
 {
 	if(c >= 'A' && c <= 'Z')
 		return c + 32;
+	# Unicode simple case folding special cases
+	if(c == 16r17F)		# long s
+		return 's';
+	if(c == 16r212A)	# kelvin sign
+		return 'k';
+	if(c == 16r212B)	# angstrom sign
+		return 16rE5;
+	if(c == 16rB5)		# micro sign
+		return 16r3BC;
+	if(c == 16r3C2)		# final sigma
+		return 16r3C3;
+	if(c == 16r1E9E)	# capital sharp s
+		return 16rDF;
 	return c;
 }
 
@@ -15910,8 +15932,15 @@ rxatom(text: string, pos: int, ai: int): int
 	if(k == 0){
 		if(rxch[ai] == -1)
 			return 0;
-		if(((rxaflags[ai] & 2)) != 0)
-			return rxislower(c) == rxislower(rxch[ai]);
+		if(((rxaflags[ai] & 2)) != 0){
+			cp0 := c;
+			if(c >= 128){
+				(cpx, adv0) := rxcp(text, pos);
+				cp0 = cpx;
+				rxadv = adv0;
+			}
+			return rxislower(cp0) == rxislower(rxch[ai]);
+		}
 		return c == rxch[ai];
 	}
 	if(k == 7){
@@ -15923,6 +15952,23 @@ rxatom(text: string, pos: int, ai: int): int
 			hit7 = 1;
 		if(hit7 == 0)
 			hit7 = rxinrange(ai, cp);
+		# under ignoreCase the property set is canonicalised as well
+		if(hit7 == 0 && (rxaflags[ai] & 2) != 0){
+			altc := cp;
+			if(cp >= 'a' && cp <= 'z')
+				altc = cp - 32;
+			else if(cp >= 'A' && cp <= 'Z')
+				altc = cp + 32;
+			else
+				altc = rxislower(cp);
+			if(altc != cp){
+				if(altc < 128 && altc < len bs7 &&
+				   bs7[altc] == '1')
+					hit7 = 1;
+				if(hit7 == 0)
+					hit7 = rxinrange(ai, altc);
+			}
+		}
 		if(rxneg[ai])
 			hit7 = !hit7;
 		return hit7;
@@ -24545,6 +24591,18 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				if(nx.tag != JsRead->VFUNC &&
 				   nx.tag != VNATIVE)
 					typethrow("iterator has no next method");
+				# an object that already inherits Iterator.prototype
+				# is returned as-is
+				if(it.tag == JsRead->VOBJ){
+					if(it.o.nkind == OK_ITER)
+						return it;
+					pr := it.o.proto;
+					while(pr != nil){
+						if(pr == iterproto)
+							return it;
+						pr = pr.proto;
+					}
+				}
 				io4 := ref JsRead->Obj;
 				io4.nkind = OK_ITER;
 				io4.pval = it;
