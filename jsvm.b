@@ -941,6 +941,48 @@ arrmutcheck(recv: JsRead->V)
 		typethrow("length is not writable");
 }
 
+# index-existence / Set / DeletePropertyOrThrow helpers for arrays
+arrhasidx(o: ref JsRead->Obj, i: int): int
+{
+	if(i < 0)
+		return 0;
+	if(hasplain(o, holekey(i)))
+		return 0;
+	if(hasplain(o, elemkey(i)))
+		return 1;
+	return i < o.nelem;
+}
+
+arrsetthrow(o: ref JsRead->Obj, i: int, v: JsRead->V)
+{
+	ek := elemkey(i);
+	if(hasplain(o, ek) && (pfget(o, ek) & P_NONWRITE) != 0)
+		typethrow("Cannot assign to read only property");
+	if(o.frozen == 1)
+		typethrow("object is not extensible");
+	if(i < o.nelem){
+		o.elems[i] = v;
+		if(hasplain(o, holekey(i)))
+			delprop(mkobj(o), mkstr(holekey(i)));
+		tasynco(o);
+	}
+}
+
+arrdelthrow(o: ref JsRead->Obj, i: int)
+{
+	ek := elemkey(i);
+	if(hasplain(o, ek) && (pfget(o, ek) & P_NONCONF) != 0)
+		typethrow("Cannot delete property");
+	if(o.frozen == 1)
+		typethrow("object is not extensible");
+	if(hasplain(o, ek))
+		delprop(mkobj(o), mkstr(ek));
+	if(i < o.nelem){
+		o.elems[i] = mkundef();
+		setplain(o, holekey(i), mkbool(1));
+	}
+}
+
 # Array mutators on generic array-like objects (plain objects)
 ismut(id: int): int
 {
@@ -15995,6 +16037,42 @@ rxmatchat(text: string, pos: int, ai: int): int
 			}
 			nogrp8 = 0;
 		}
+		if(mn == 1 && mx == 1 && rxlazy[ai] == 0){
+			# plain alternation: try every variant with the rest of
+			# the pattern before giving up
+			sv9: array of int;
+			ev9: array of int;
+			sv9 = array[64] of int;
+			ev9 = array[64] of int;
+			for(ai9 := 0; ai9 < nalt8; ai9++){
+				rxn = saveN8;
+				saveG9 := rxnogroup;
+				rxnogroup = nogrp8;
+				rxng = abase8[ai9];
+				rxparse_seq(alts8[ai9]);
+				rxng = saveN8g;
+				rxnogroup = saveG9;
+				aen9 := rxn;
+				rxlimit = aen9;
+				e9 := rxmatchat(text, pos, saveN8);
+				rxlimit = saveL8;
+				rxn = saveN8;
+				if(e9 < 0)
+					continue;
+				for(zz := 0; zz < 64; zz++){
+					sv9[zz] = rxsave[zz];
+					ev9[zz] = rxend[zz];
+				}
+				r9 := rxmatchat(text, e9, ai + 1);
+				if(r9 >= 0)
+					return r9;
+				for(zz = 0; zz < 64; zz++){
+					rxsave[zz] = sv9[zz];
+					rxend[zz] = ev9[zz];
+				}
+			}
+			return -1;
+		}
 		cap8 := len text - pos + 1;
 		if(cap8 < 0)
 			cap8 = 0;
@@ -18732,6 +18810,29 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 	if(id == N_REGEX_CTOR){
 		src := "";
 		fl := "";
+		# RegExp(pattern) as a function: a RegExp-like pattern whose
+		# constructor is this constructor is returned unchanged, so the
+		# constructor property is observed (and may throw)
+		if(!constructing && argv != nil && len argv >= 1 &&
+		   (argv[0].tag == JsRead->VOBJ ||
+		    argv[0].tag == JsRead->VFUNC)){
+			pat := argv[0];
+			irx := 0;
+			if(rxisregexpv(pat) != 0)
+				irx = 1;
+			else {
+				mm := getprop(pat, "@@match");
+				if(mm.tag != JsRead->VUNDEF &&
+				   mm.tag != JsRead->VNULL && truthy(mm))
+					irx = 1;
+			}
+			if(irx != 0 && (len argv < 2 ||
+			   argv[1].tag == JsRead->VUNDEF)){
+				cv := getprop(pat, "constructor");
+				if(cv.tag == VNATIVE && cv.b == N_REGEX_CTOR)
+					return pat;
+			}
+		}
 		if(argv != nil && len argv >= 1 &&
 		   rxisregexpv(argv[0]) != 0){
 			# a RegExp pattern contributes its source; its flags
@@ -19541,10 +19642,13 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					lo.tm);
 			lo.th = o.th; lo.tmi = o.tmi; lo.ts = o.ts;
 			lo.tms = o.tms; lo.tus = o.tus; lo.tns = o.tns;
+			anyz := 0;
 			if(x.tag == JsRead->VOBJ){
-				v := getprop(x, "year"); if(v.tag != JsRead->VUNDEF) lo.ty = tdint(v);
+				v := getprop(x, "year"); if(v.tag != JsRead->VUNDEF){ anyz = 1; lo.ty = tdint(v); }
 				ezv := getprop(x, "era");
 				ezy := getprop(x, "eraYear");
+				if(ezv.tag != JsRead->VUNDEF || ezy.tag != JsRead->VUNDEF)
+					anyz = 1;
 				if((ezv.tag != JsRead->VUNDEF) !=
 				   (ezy.tag != JsRead->VUNDEF))
 					typethrow("era and eraYear must be provided together");
@@ -19555,7 +19659,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					typethrow("calendar does not support eras");
 				if(ezv.tag == JsRead->VSTR && ezy.tag != JsRead->VUNDEF)
 					lo.ty = tderatocal(ezv.s, tdint(ezy), calz);
-				v = getprop(x, "month"); if(v.tag != JsRead->VUNDEF) lo.tm = tdint(v);
+				if(tdmonthcode(x) > 0)
+					anyz = 1;
+				v = getprop(x, "month"); if(v.tag != JsRead->VUNDEF){ anyz = 1; lo.tm = tdint(v); }
 				else if(tdmonthcode(x) > 0) lo.tm = tdcodeof(calz, lo.ty, x);
 				if(getprop(x, "month").tag != JsRead->VUNDEF &&
 				   tdmonthcode(x) > 0 &&
@@ -19576,15 +19682,17 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					}
 					lo.tm = nmz;
 				}
-				v = getprop(x, "day"); if(v.tag != JsRead->VUNDEF) lo.td = tdint(v);
-				v = getprop(x, "hour"); if(v.tag != JsRead->VUNDEF) lo.th = tdint(v);
-				v = getprop(x, "minute"); if(v.tag != JsRead->VUNDEF) lo.tmi = tdint(v);
-				v = getprop(x, "second"); if(v.tag != JsRead->VUNDEF) lo.ts = tdint(v);
-				v = getprop(x, "millisecond"); if(v.tag != JsRead->VUNDEF) lo.tms = tdint(v);
-				v = getprop(x, "microsecond"); if(v.tag != JsRead->VUNDEF) lo.tus = tdint(v);
-				v = getprop(x, "nanosecond"); if(v.tag != JsRead->VUNDEF) lo.tns = tdint(v);
+				v = getprop(x, "day"); if(v.tag != JsRead->VUNDEF){ anyz = 1; lo.td = tdint(v); }
+				v = getprop(x, "hour"); if(v.tag != JsRead->VUNDEF){ anyz = 1; lo.th = tdint(v); }
+				v = getprop(x, "minute"); if(v.tag != JsRead->VUNDEF){ anyz = 1; lo.tmi = tdint(v); }
+				v = getprop(x, "second"); if(v.tag != JsRead->VUNDEF){ anyz = 1; lo.ts = tdint(v); }
+				v = getprop(x, "millisecond"); if(v.tag != JsRead->VUNDEF){ anyz = 1; lo.tms = tdint(v); }
+				v = getprop(x, "microsecond"); if(v.tag != JsRead->VUNDEF){ anyz = 1; lo.tus = tdint(v); }
+				v = getprop(x, "nanosecond"); if(v.tag != JsRead->VUNDEF){ anyz = 1; lo.tns = tdint(v); }
+				if(anyz == 0)
+					typethrow("object must contain at least one supported property");
 			}
-			if(tdcalreal(calz) == 1){
+						if(tdcalreal(calz) == 1){
 				mnc := tdcalmonthsy(calz, lo.ty);
 				if(lo.tm > mnc){
 					if(tdreject != 0)
@@ -25688,27 +25796,45 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			}
 			v := getindex(recv, mkint(0));
 			arrmutcheck(recv);
-			for(i := 0; i + 1 < o.nelem; i++)
-				o.elems[i] = o.elems[i+1];
+			for(i := 1; i < o.nelem; i++){
+				if(arrhasidx(o, i))
+					arrsetthrow(o, i - 1,
+						getindex(recv, mkint(i)));
+				else
+					arrdelthrow(o, i - 1);
+			}
+			arrdelthrow(o, o.nelem - 1);
+			ne := array[o.nelem - 1] of JsRead->V;
+			for(i = 0; i < o.nelem - 1; i++)
+				ne[i] = o.elems[i];
+			o.elems = ne;
 			o.nelem--;
+			drop_elemprops(o, o.nelem);
 			return v;
 		}
 		n := 0;
 		if(argv != nil)
 			n = len argv;
-		nn := newlist();
-		for(i := 0; i < n; i++)
-			listpush(nn, argv[i]);
-		nn2 := newlist();
-		for(i = 0; i < n; i++){
-			if(arrprotoprop(recv, i, nn.elems[i]) == 0)
-				listpush(nn2, nn.elems[i]);
+		# grow the backing array, then shift elements up
+		ne := array[o.nelem + n] of JsRead->V;
+		for(i := 0; i < o.nelem; i++)
+			ne[i] = o.elems[i];
+		for(i = o.nelem; i < o.nelem + n; i++)
+			ne[i] = mkundef();
+		o.elems = ne;
+		o.nelem = o.nelem + n;
+		for(k := o.nelem - n; k >= 1; k--){
+			fromk := k - 1;
+			tok := k + n - 1;
+			if(arrhasidx(o, fromk))
+				arrsetthrow(o, tok,
+					getindex(recv, mkint(fromk)));
+			else
+				arrdelthrow(o, tok);
 		}
-		for(i = 0; i < o.nelem; i++)
-			listpush(nn2, o.elems[i]);
-		arrmutcheck(recv);
-		o.elems = nn2.elems;
-		o.nelem = nn2.nelem;
+		for(j := 0; j < n; j++)
+			arrsetthrow(o, j, argv[j]);
+		tasynco(o);
 		return mkint(o.nelem);
 	}
 	if(id >= N_DATE_SETYEAR && id <= N_DATE_SETMS){
@@ -29125,11 +29251,13 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(cmp.tag != JsRead->VUNDEF && !callable(cmp))
 				typethrow("comparator is not a function");
 			j: int;
+			len0 := o.nelem;
 			sv := newlist();
-			for(i = 0; i < o.nelem; i++){
-				if(hasplain(o, holekey(i)))
+			# read every present element exactly once (getters run here)
+			for(i = 0; i < len0; i++){
+				if(!arrhasidx(o, i))
 					continue;
-				v0 := o.elems[i];
+				v0 := getindex(recv, mkint(i));
 				if(v0.tag == JsRead->VUNDEF)
 					continue;
 				listpush(sv, v0);
@@ -29158,8 +29286,16 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				}
 				sv.elems[j+1] = v;
 			}
-			for(i = 0; i < o.nelem; i++){
+			# a getter may have shortened the array: writes extend it again
+			ensure_len(o, len0);
+			for(i = 0; i < len0; i++){
 				if(i < sv.nelem){
+					ek := elemkey(i);
+					if(hasplain(o, ek) &&
+					   (pfget(o, ek) &
+					    (P_NONCONF | P_NONWRITE)) ==
+					   (P_NONCONF | P_NONWRITE))
+						typethrow("Cannot redefine property");
 					o.elems[i] = sv.elems[i];
 					delprop(mkobj(o), mkstr(holekey(i)));
 				}else{
@@ -29171,11 +29307,29 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return orig;
 		N_ARR_REVERSE =>
 			j: int;
-			for(i = 0; i < o.nelem / 2; i++){
+			mid := o.nelem / 2;
+			for(i = 0; i < mid; i++){
 				j = o.nelem - 1 - i;
-				v := o.elems[i];
-				o.elems[i] = o.elems[j];
-				o.elems[j] = v;
+				loHas := arrhasidx(o, i);
+				upHas := arrhasidx(o, j);
+				loV: JsRead->V;
+				upV: JsRead->V;
+				loV = mkundef();
+				upV = mkundef();
+				if(loHas)
+					loV = getindex(recv, mkint(i));
+				if(upHas)
+					upV = getindex(recv, mkint(j));
+				if(loHas && upHas){
+					arrsetthrow(o, i, upV);
+					arrsetthrow(o, j, loV);
+				}else if(!loHas && upHas){
+					arrsetthrow(o, i, upV);
+					arrdelthrow(o, j);
+				}else if(loHas && !upHas){
+					arrdelthrow(o, i);
+					arrsetthrow(o, j, loV);
+				}
 			}
 			tasynco(o);
 			return recv;
@@ -37508,6 +37662,36 @@ if(root.tag != JsRead->VFUNC){
 	spa.nkind = OK_ACCESSOR;
 	spa.gfn = mkn(N_SPECIES_GET, "get [Symbol.species]");
 	setplain(prc, "@@species", mkobj(spa));
+	# @@species accessors for the remaining built-in constructors
+	natlen[N_SPECIES_GET] = 0;
+	for(spj := 0; spj < 7; spj++){
+		scv: ref JsRead->Obj;
+		if(spj == 0)
+			scv = getnatprop(N_ARRAY_CTOR);
+		else if(spj == 1)
+			scv = getnatprop(N_REGEX_CTOR);
+		else if(spj == 2)
+			scv = getnatprop(N_ABUF_CTOR);
+		else if(spj == 3)
+			scv = getnatprop(N_SAB_CTOR);
+		else if(spj == 4)
+			scv = getnatprop(N_DVIEW_CTOR);
+		else if(spj == 5)
+			scv = getnatprop(N_TYPEDARRAY_CTOR);
+		else
+			scv = getnatprop(N_TA_INT8);
+		spv2 := ref JsRead->Obj;
+		spv2.nkind = OK_ACCESSOR;
+		spv2.gfn = mkn(N_SPECIES_GET, "get [Symbol.species]");
+		setplain(scv, "@@species", mkobj(spv2));
+	}
+	for(spk := N_TA_INT8 + 1; spk <= N_TA_BIGUINT64; spk++){
+		scv2 := getnatprop(spk);
+		spv3 := ref JsRead->Obj;
+		spv3.nkind = OK_ACCESSOR;
+		spv3.gfn = mkn(N_SPECIES_GET, "get [Symbol.species]");
+		setplain(scv2, "@@species", mkobj(spv3));
+	}
 	mapproto = ref JsRead->Obj;
 	mapproto.nkind = OK_PLAIN;
 	setplain(mapproto, "constructor", mkn(N_MAP_CTOR, "constructor"));
