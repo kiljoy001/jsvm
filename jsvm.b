@@ -11804,6 +11804,193 @@ tdzdt_new(sec: big, nsec: int, zone: string): JsRead->V
 	return mkobj(o);
 }
 
+# PrepareTemporalFields for a ZonedDateTime property bag, in spec order.
+# Returns the local datetime, the time zone string, the offset string and
+# whether an offset field was present.
+tdbagofs: string;
+
+tdzdtbag(x: JsRead->V, opts: JsRead->V):
+	(ref JsRead->Obj, string, string, int)
+{
+	cal := tdcalinput(x);
+	if(cal != "" && cal != "iso8601"){
+		# non-ISO calendars keep the calendar-aware field reader; the
+		# overflow option has to be in effect while fields are clamped
+		tdobjopts(opts);
+		tdoptstr(opts, "disambiguation", "compatible");
+		tdbagofs = tdoptstr(opts, "offset", "reject");
+		ovf0x := tdoptstr(opts, "overflow", "constrain");
+		tdreject = 0;
+		if(ovf0x == "reject")
+			tdreject = 1;
+		o := tdaspdt(x);
+		tzv0 := getprop(x, "timeZone");
+		if(tzv0.tag == JsRead->VUNDEF)
+			typethrow("timeZone is required");
+		zone0 := tdtzid(tzv0);
+		offstr0 := "";
+		hasoff0 := 0;
+		ov0 := getprop(x, "offset");
+		if(ov0.tag != JsRead->VUNDEF){
+			offstr0 = tdstrv(ov0, "offset");
+			hasoff0 = 1;
+			(o0, ok0) := tdparse_offset(offstr0);
+			if(ok0 == 0)
+				errthrow(E_RANGE, "invalid offset string");
+		}
+		return (o, zone0, offstr0, hasoff0);
+	}
+	dv9 := getprop(x, "day");
+	day := 1;
+	hasday := dv9.tag != JsRead->VUNDEF;
+	if(hasday != 0)
+		day = tdintv(dv9);
+	hour := tdobjint(x, "hour", 0);
+	us := tdobjint(x, "microsecond", 0);
+	ms := tdobjint(x, "millisecond", 0);
+	mi := tdobjint(x, "minute", 0);
+	month := 0;
+	hasmonth := 0;
+	mv := getprop(x, "month");
+	if(mv.tag != JsRead->VUNDEF){
+		month = tdintv(mv);
+		hasmonth = 1;
+	}
+	mcode := -1;
+	mleap := 0;
+	mcv := getprop(x, "monthCode");
+	if(mcv.tag != JsRead->VUNDEF){
+		mcs := tdstrv(mcv, "monthCode");
+		mcode = 0;
+		okm := 0;
+		if(len mcs == 3 || (len mcs == 4 && mcs[3] == 'L')){
+			if(mcs[0] == 'M' && mcs[1] >= '0' && mcs[1] <= '9' &&
+			   mcs[2] >= '0' && mcs[2] <= '9'){
+				mcode = (int mcs[1] - '0') * 10 +
+					int mcs[2] - '0';
+				okm = 1;
+				if(len mcs == 4)
+					mleap = 1;
+			}
+		}
+		if(okm == 0)
+			errthrow(E_RANGE, "invalid monthCode");
+	}
+	ns := tdobjint(x, "nanosecond", 0);
+	offstr := "";
+	hasoff := 0;
+	ov := getprop(x, "offset");
+	if(ov.tag != JsRead->VUNDEF){
+		offstr = tdstrv(ov, "offset");
+		hasoff = 1;
+		(o9, ok9) := tdparse_offset(offstr);
+		if(ok9 == 0)
+			errthrow(E_RANGE, "invalid offset string");
+	}
+	sec := tdobjint(x, "second", 0);
+	tzv := getprop(x, "timeZone");
+	if(tzv.tag == JsRead->VUNDEF)
+		typethrow("timeZone is required");
+	zone := tdtzid(tzv);
+	yv := getprop(x, "year");
+	if(yv.tag == JsRead->VUNDEF)
+		typethrow("year is required");
+	year := tdintv(yv);
+	# options are read and cast before any algorithmic validation
+	tdobjopts(opts);
+	tdoptstr(opts, "disambiguation", "compatible");
+	tdbagofs = tdoptstr(opts, "offset", "reject");
+	ovf99 := tdoptstr(opts, "overflow", "constrain");
+	tdreject = 0;
+	if(ovf99 == "reject")
+		tdreject = 1;
+	# required fields are checked before suitability: TypeError for a bag
+	# that does not describe a date at all
+	if(hasmonth == 0 && mcode < 0)
+		typethrow("month is required");
+	if(hasday == 0)
+		typethrow("day is required");
+	# suitability checks (after every field has been read)
+	if(hasmonth != 0 && mcode >= 0 && mcode != month)
+		errthrow(E_RANGE, "month and monthCode conflict");
+	if(mcode >= 0){
+		if(mcode < 1 || mcode > 12 ||
+		   (mleap != 0 && mcode != 2 &&
+		    !(mcode == 5 && tdcalreal(cal) == 1)))
+			errthrow(E_RANGE, "invalid monthCode for calendar");
+		if(hasmonth == 0)
+			month = mcode;
+	}
+	if(hasmonth != 0 && month < 1)
+		errthrow(E_RANGE, "invalid month");
+	if(day < 1)
+		errthrow(E_RANGE, "invalid day");
+	if(tdreject != 0){
+		if(month < 1 || month > 12 || day < 1 || day > 31 ||
+		   hour < 0 || hour > 23 || mi < 0 || mi > 59 ||
+		   sec < 0 || sec > 59 || ms < 0 || ms > 999 ||
+		   us < 0 || us > 999 || ns < 0 || ns > 999)
+			errthrow(E_RANGE, "invalid datetime field");
+	}
+	if(hour < 0) hour = 0;
+	if(hour > 24) hour = 24;
+	if(mi < 0) mi = 0;
+	if(mi > 59) mi = 59;
+	if(sec < 0) sec = 0;
+	if(sec > 59) sec = 59;
+	if(ms < 0) ms = 0;
+	if(ms > 999) ms = 999;
+	if(us < 0) us = 0;
+	if(us > 999) us = 999;
+	if(ns < 0) ns = 0;
+	if(ns > 999) ns = 999;
+	(y3, m3, d3) := tdclampdate(year, month, day);
+	if(tdreject != 0 && (month != m3 || day != d3 ||
+	   !tdvalid(year, month, day)))
+		errthrow(E_RANGE, "invalid date");
+	o := tdnew(TD_DATETIME);
+	o.ty = y3; o.tm = m3; o.td = d3;
+	o.th = hour; o.tmi = mi; o.ts = sec;
+	o.tms = ms; o.tus = us; o.tns = ns;
+	if(cal != "" && cal != "iso8601")
+		o.boxed = cal;
+	if(hour == 24){
+		if(mi != 0 || sec != 0 || ms != 0 || us != 0 || ns != 0)
+			errthrow(E_RANGE, "invalid time");
+		o.th = 0;
+		z9 := daysfrom(o.ty, o.tm, o.td) + 1;
+		(zy9, zm9, zd9) := civilfrom(z9);
+		o.ty = zy9; o.tm = zm9; o.td = zd9;
+	}
+	return (o, zone, offstr, hasoff);
+}
+
+tdintv(v: JsRead->V): int
+{
+	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_SYMBOL)
+		typethrow("cannot convert a Symbol to a number");
+	if(v.tag == JsRead->VBIG)
+		typethrow("cannot convert a BigInt to a number");
+	z := numval(toprim(curg, currr, v, "number"));
+	if(isnanx(z) || isinfx(z))
+		errthrow(E_RANGE, "invalid field");
+	if(z >= 2147483647.0 || z <= -2147483648.0)
+		errthrow(E_RANGE, "field out of range");
+	if(z != real tdtrunc(z))
+		errthrow(E_RANGE, "non-integer field");
+	return tdtrunc(z);
+}
+
+tdstrv(v: JsRead->V, name: string): string
+{
+	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_SYMBOL)
+		typethrow(name + " cannot convert to a string");
+	p := toprim(curg, currr, v, "string");
+	if(p.tag != JsRead->VSTR)
+		typethrow(name + " must be a string");
+	return p.s;
+}
+
 tdaspdt(v: JsRead->V): ref JsRead->Obj
 {
 	if(tdis(v, TD_DATETIME))
@@ -17306,16 +17493,11 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			zone := "";
 			ofsopt := "reject";
 			istr := x.tag == JsRead->VSTR;
-			if(!istr){
+			if(tdis(x, TD_ZDT)){
 				tdobjopts(opts);
 				tdoptstr(opts, "disambiguation", "compatible");
-				ofsopt = tdoptstr(opts, "offset", "reject");
-				ovf := tdoptstr(opts, "overflow", "constrain");
-				tdreject = 0;
-				if(ovf == "reject")
-					tdreject = 1;
-			}
-			if(tdis(x, TD_ZDT)){
+				tdoptstr(opts, "offset", "reject");
+				tdoptstr(opts, "overflow", "constrain");
 				o := tdnew(TD_ZDT);
 				o.tsec = x.o.tsec; o.tnsec = x.o.tnsec;
 				o.tstr = x.o.tstr;
@@ -17408,39 +17590,18 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				return zv0;
 			}
 			if(x.tag == JsRead->VOBJ){
-				ev := getprop(x, "epochNanoseconds");
-				if(ev.tag == JsRead->VBIG){
-					ccz1 := tdcalinput(x);
-					zv := getprop(x, "timeZone");
-					ztz := tdtzid(zv);
-					(zsec, znsec) := v2ep(ev);
-					tdvalidsec(zsec);
-					zv1 := tdzdt_new(zsec, znsec, ztz);
-					if(ccz1 != "")
-						zv1.o.boxed = ccz1;
-					return zv1;
-				}
-				o := tdaspdt(x);
-				ccz2 := tdcalinput(x);
-				zv := getprop(x, "timeZone");
-				zone = tdtzid(zv);
+				(bag9, zone9, offstr9, hasoff9) :=
+					tdzdtbag(x, opts);
+				ofsopt = tdbagofs;
+				zone = zone9;
+				o := bag9;
+				ccz2 := tdcalv(o);
 				(lsec, lnsec) := tdmkep(daysfrom(o.ty, o.tm,
 					o.td), o.th, o.tmi, o.ts, o.tms,
 					o.tus, o.tns, 0);
 				(vsec, voff) := tzutc(zone, lsec);
-				offv := getprop(x, "offset");
-				if(offv.tag != JsRead->VUNDEF){
-					offs := "";
-					if(offv.tag == JsRead->VSTR)
-						offs = offv.s;
-					else if((offv.tag == JsRead->VOBJ &&
-					    offv.o.nkind != OK_SYMBOL) ||
-					    offv.tag == JsRead->VFUNC ||
-					    offv.tag == VNATIVE)
-						offs = strval(toprim(curg,
-							currr, offv, "string"));
-					else
-						typethrow("offset must be a string");
+				if(hasoff9 != 0){
+					offs := offstr9;
 					(offsec, offok) := tdparse_offset(offs);
 					if(offok == 0)
 						errthrow(E_RANGE, "invalid offset string");
