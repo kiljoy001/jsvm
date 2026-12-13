@@ -14111,8 +14111,157 @@ rxvariants(pat: string): (array of string, int)
 	return (out, no);
 }
 
+# length of a valid {n}/{n,}/{n,m} quantifier starting at i, else 0
+rxqlen(pat: string, i: int): int
+{
+	if(i >= len pat || pat[i] != '{')
+		return 0;
+	j := i + 1;
+	nd := 0;
+	while(j < len pat && pat[j] >= '0' && pat[j] <= '9'){
+		j++;
+		nd++;
+	}
+	if(nd == 0)
+		return 0;
+	if(j < len pat && pat[j] == ',')
+		j++;
+	while(j < len pat && pat[j] >= '0' && pat[j] <= '9')
+		j++;
+	if(j < len pat && pat[j] == '}')
+		return j + 1 - i;
+	return 0;
+}
+
+# early syntax validation: balanced groups/classes, legal quantifier use
+rxchecksyntax(pat: string, flags: int)
+{
+	i := 0;
+	prev := 0;	# 0 = nothing to repeat, 1 = atom, 2 = quantifier
+	depth := 0;
+	while(i < len pat){
+		c := pat[i];
+		if(c == '\\'){
+			if(i + 1 >= len pat)
+				errthrow(E_SYNTAX, "trailing backslash");
+			i += 2;
+			prev = 1;
+			continue;
+		}
+		if(c == '['){
+			j := i + 1;
+			if(j < len pat && (pat[j] == '^'))
+				j++;
+			if(j < len pat && pat[j] == ']' &&
+			   (flags & (16 | 128)) == 0){
+				# an empty class is a valid never-matching class
+				# in non-unicode mode
+				i = j + 1;
+				prev = 1;
+				continue;
+			}
+			closed := 0;
+			while(j < len pat){
+				if(pat[j] == '\\'){
+					j += 2;
+					continue;
+				}
+				if(pat[j] == ']'){
+					closed = 1;
+					j++;
+					break;
+				}
+				j++;
+			}
+			if(closed == 0)
+				errthrow(E_SYNTAX, "unterminated character class");
+			i = j;
+			prev = 1;
+			continue;
+		}
+		if(c == '('){
+			depth++;
+			i++;
+			if(i < len pat && pat[i] == '?'){
+				i++;
+				if(i < len pat && (pat[i] == ':' ||
+				   pat[i] == '=' || pat[i] == '!')){
+					i++;
+				}else if(i < len pat && pat[i] == '<'){
+					i++;
+					if(i < len pat && (pat[i] == '=' ||
+					   pat[i] == '!')){
+						i++;
+					}else{
+						while(i < len pat && pat[i] != '>')
+							i++;
+						if(i < len pat)
+							i++;
+					}
+				}
+			}
+			prev = 0;
+			continue;
+		}
+		if(c == ')'){
+			if(depth == 0)
+				errthrow(E_SYNTAX,
+					"unmatched closing parenthesis");
+			depth--;
+			i++;
+			prev = 1;
+			continue;
+		}
+		if(c == '|'){
+			i++;
+			prev = 0;
+			continue;
+		}
+		if(c == '^' || c == '$'){
+			i++;
+			prev = 1;
+			continue;
+		}
+		if(c == '*' || c == '+' || c == '?'){
+			if(prev != 1)
+				errthrow(E_SYNTAX, "nothing to repeat");
+			i++;
+			if(i < len pat && pat[i] == '?')
+				i++;
+			prev = 2;
+			continue;
+		}
+		if(c == '{'){
+			q := rxqlen(pat, i);
+			if(q == 0){
+				i++;
+				prev = 1;
+				continue;
+			}
+			if(prev == 0){
+				# a leading {...} is a literal in non-unicode mode
+				i++;
+				prev = 1;
+				continue;
+			}
+			if(prev != 1)
+				errthrow(E_SYNTAX, "nothing to repeat");
+			i += q;
+			if(i < len pat && pat[i] == '?')
+				i++;
+			prev = 2;
+			continue;
+		}
+		i++;
+		prev = 1;
+	}
+	if(depth != 0)
+		errthrow(E_SYNTAX, "unterminated group");
+}
+
 rxparse(pat: string, flags: int): int
 {
+	rxchecksyntax(pat, flags);
 	rxn = 0;
 	rxng = 1;
 	rxgsn = 0;
