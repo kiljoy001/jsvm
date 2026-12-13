@@ -8778,6 +8778,18 @@ tfdurfp(x: big): big
 
 # Duration.prototype.add/subtract: no calendar units, balance only down from the
 # largest unit present in either operand.
+tddurwide(r: ref Dur): ref JsRead->Big
+{
+	tn := wbmulbig(wbfrombig(r.d), big 86400000000000);
+	tn = wbadd(tn, wbmulbig(wbfrombig(r.h), big 3600000000000), 0);
+	tn = wbadd(tn, wbmulbig(wbfrombig(r.mi), big 60000000000), 0);
+	tn = wbadd(tn, wbmulbig(wbfrombig(r.s), big 1000000000), 0);
+	tn = wbadd(tn, wbmulbig(wbfrombig(r.ms), big 1000000), 0);
+	tn = wbadd(tn, wbmulbig(wbfrombig(r.us), big 1000), 0);
+	tn = wbadd(tn, wbfrombig(r.ns), 0);
+	return tn;
+}
+
 tdadddur2(a: ref Dur, b: ref Dur, sg: int): ref Dur
 {
 	if(a.ovf != 0 || b.ovf != 0){
@@ -9579,6 +9591,78 @@ tdcmcode(caln: string, cy: int, cm: int): string
 	return "M" + tdpad(cm, 2);
 }
 
+# derive one duration unit from the wide nanosecond total of an overflow
+# duration: id is N_TD_G_DAYS .. N_TD_G_NANOSECONDS
+tdovfgetfield(o: ref JsRead->Obj, id: int): real
+{
+	rank := 0;
+	if(len o.tstr > 4)
+		rank = int o.tstr[4] - '0';
+	w := wbmk(0, o.tarr[10], o.tarr[11]);
+	qsec: big;
+	rem9: big;
+	(qw, rw) := wbdivd(w, big 1000000000);
+	qsec = wbtrunc(qw);
+	rem9 = rw;
+	unit := 0;
+	case id {
+	N_TD_G_DAYS => unit = 0;
+	N_TD_G_HOURS => unit = 1;
+	N_TD_G_MINUTES => unit = 2;
+	N_TD_G_SECONDS => unit = 3;
+	N_TD_G_MILLISECONDS => unit = 4;
+	N_TD_G_MICROSECONDS => unit = 5;
+	N_TD_G_NANOSECONDS => unit = 6;
+	* => unit = 0;
+	}
+	if(unit < rank)
+		return 0.0;
+	if(rank == 0){
+		if(unit == 0)
+			return real (qsec / big 86400);
+		qsec = qsec % big 86400;
+		rank = 1;
+	}
+	if(rank == 1){
+		if(unit == 1)
+			return real (qsec / big 3600);
+		qsec = qsec % big 3600;
+		rank = 2;
+	}
+	if(rank == 2){
+		if(unit == 2)
+			return real (qsec / big 60);
+		qsec = qsec % big 60;
+		rank = 3;
+	}
+	if(rank == 3){
+		if(unit == 3)
+			return real qsec;
+	}else if(rank == 4){
+		if(unit == 4){
+			(q4, r4) := wbdivd(w, big 1000000);
+			return wb2real(q4);
+		}
+		rem9 = rem9 % big 1000000;
+	}else if(rank == 5){
+		if(unit == 5){
+			(q5, r5) := wbdivd(w, big 1000);
+			return wb2real(q5);
+		}
+		rem9 = rem9 % big 1000;
+	}else if(rank == 6){
+		if(unit == 6)
+			return wb2real(w);
+	}
+	if(unit == 4)
+		return real (rem9 / big 1000000);
+	if(unit == 5)
+		return real ((rem9 / big 1000) % big 1000);
+	if(unit == 6)
+		return real (rem9 % big 1000);
+	return 0.0;
+}
+
 tdgetfield(v: JsRead->V, id: int): JsRead->V
 {
 	if(v.tag != JsRead->VOBJ || v.o.nkind != OK_PLAIN)
@@ -9695,6 +9779,15 @@ tdgetfield(v: JsRead->V, id: int): JsRead->V
 		return mkint(o.tus);
 	if(id == N_TD_G_NS)
 		return mkint(o.tns);
+	if(o.cls == TD_DURATION && o.tarr != nil &&
+	   o.tstr != "" && o.tstr[0] == 'o' &&
+	   (id == N_TD_G_DAYS || id == N_TD_G_HOURS ||
+	    id == N_TD_G_MINUTES || id == N_TD_G_SECONDS ||
+	    id == N_TD_G_MILLISECONDS ||
+	    id == N_TD_G_MICROSECONDS ||
+	    id == N_TD_G_NANOSECONDS)){
+		return mkreal(tdovfgetfield(o, id));
+	}
 	if(id == N_TD_G_YEARS){
 		if(o.tarr != nil)
 			return mknum(real o.tarr[0]);
@@ -11413,6 +11506,26 @@ wbdiv9(g: ref JsRead->Big): (ref JsRead->Big, big)
 	}
 	q := wbmk(g.neg, qlo, qhi);
 	return (q, rem);
+}
+
+
+# divide by a scalar that divides 1e18 (1e3/1e6/1e9): quotient + remainder
+wbdivd(g: ref JsRead->Big, d: big): (ref JsRead->Big, big)
+{
+	B := big 1000000000000000000;
+	lo := g.limbs[0];
+	hi := g.limbs[1];
+	qhi := hi / d;
+	rhi := hi % d;
+	qlo := rhi * (B / d) + lo / d;
+	rem := lo % d;
+	return (wbmk(g.neg, qlo, qhi), rem);
+}
+
+wb2real(g: ref JsRead->Big): real
+{
+	# exact decimal string round-trips through the JS number parser
+	return strnum(wbstr(g));
 }
 
 wbtrunc(g: ref JsRead->Big): big
@@ -19412,6 +19525,31 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			dur := tdunitrank(dunit);
 			if(dur == 0)
 				errthrow(E_RANGE, "invalid unit");
+			if(dr.ovf != 0 && dr.wn != nil && dur <= 4){
+				un := tdunitns(dunit);
+				if(un == big 1 || un == big 1000 ||
+				   un == big 1000000 || un == big 1000000000){
+					(qt, rt) := wbdivd(dr.wn, un);
+					totr := wb2real(qt);
+					if(dr.wn.neg != 0)
+						totr = totr - real rt / real un;
+					else
+						totr = totr + real rt / real un;
+					return mkreal(totr);
+				}
+				(qs, rs9) := wbdivd(dr.wn, big 1000000000);
+				secr := wb2real(qs);
+				if(dr.wn.neg != 0)
+					secr = secr - real rs9 / 1.0e9;
+				else
+					secr = secr + real rs9 / 1.0e9;
+				if(dunit == "minute")
+					return mkreal(secr / 60.0);
+				if(dunit == "hour")
+					return mkreal(secr / 3600.0);
+				if(dunit == "day")
+					return mkreal(secr / 86400.0);
+			}
 			if(dur >= 7 || dr.y != big 0 || dr.mo != big 0 || dr.w != big 0){
 				if(dur == 7 && dr.y == big 0 &&
 				   dr.mo == big 0 && dr.w == big 0)
@@ -19554,6 +19692,25 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				end := tdaddpdt(start, r2, 1);
 				end.tstr = start.tstr;
 				return tddiffdt(start, end, rl, rsmall, rinc, rmode);
+			}
+			wtbig := 0;
+			if(r2.y == big 0 && r2.mo == big 0 &&
+			   r2.w == big 0 && rsr < 7 && rlr < 7 &&
+			   rinc == 1 && rsmall == "nanosecond"){
+				wt0 := tddurwide(r2);
+				if(wt0.limbs[1] != big 0 ||
+				   wt0.limbs[0] > big 9000000000000000000)
+					wtbig = 1;
+			}
+			if(wtbig != 0){
+				wt := tddurwide(r2);
+				rw := ref Dur;
+				rw.ovf = 1;
+				rw.wn = wt;
+				rw.rank = 7 - rlr;
+				rw.y = big 0; rw.mo = big 0;
+				rw.w = big 0; rw.d = big 0;
+				return tdmkdur(rw);
 			}
 			rn := tddurns(r2);
 			rn = tdroundto(rn, tdunitns(rsmall) * big rinc, rmode);
