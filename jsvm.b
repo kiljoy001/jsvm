@@ -31088,6 +31088,8 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			}
 			if(ov.tag == JsRead->VINT)
 				pushv(fr, mkint(ov.b + d));
+			else if(ov.tag == JsRead->VBIG)
+				pushv(fr, mkbig(ov.bigv + big d));
 			else
 				pushv(fr, mkreal(numval(ov) + dr));
 		K_POST_INC or K_POST_DEC =>
@@ -31101,6 +31103,8 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			}
 			if(ov.tag == JsRead->VINT)
 				nv = mkint(ov.b + d);
+			else if(ov.tag == JsRead->VBIG)
+				nv = mkbig(ov.bigv + big d);
 			else
 				nv = mkreal(numval(ov) + dr);
 			pushv(fr, ov);
@@ -31455,7 +31459,12 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 		K_INC_LOC =>
 			li := int fr.f.code[fr.pc];
 			fr.pc++;
-			locset(fr, li, mkint(int numval(locget(fr, li)) + 1));
+			lv0 := locget(fr, li);
+			if(lv0.tag == JsRead->VBIG)
+				locset(fr, li, mkbig(lv0.bigv + big 1));
+			else
+				locset(fr, li,
+					mkint(int numval(lv0) + 1));
 		K_SET_NAME_COMPUTED =>
 			nv := fr.stk[fr.sp-2];
 			fv2 := fr.stk[fr.sp-1];
@@ -32271,7 +32280,12 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 		K_DEC_LOC =>
 			idx := int fr.f.code[fr.pc];
 			fr.pc++;
-			locset(fr, idx, mkint(int numval(locget(fr, idx)) - 1));
+			lv1 := locget(fr, idx);
+			if(lv1.tag == JsRead->VBIG)
+				locset(fr, idx, mkbig(lv1.bigv - big 1));
+			else
+				locset(fr, idx,
+					mkint(int numval(lv1) - 1));
 		K_TYPEOF =>
 			o := popv(fr);
 			ts := "object";
