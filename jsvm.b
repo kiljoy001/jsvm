@@ -28639,6 +28639,8 @@ tadec1(b: ref JsRead->Obj, off: int, k: int): JsRead->V
 		u = u - big 65536;
 	else if(k == TA_INT32 && u >= big 16r80000000)
 		u = u - big 16r100000000;
+	if(k == TA_UINT32 && u >= big 2147483648)
+		return mkreal(real u);
 	return mkint(int u);
 }
 
@@ -28657,7 +28659,10 @@ taenc1(b: ref JsRead->Obj, off: int, k: int, val: JsRead->V)
 		return;
 	}
 	v := tacoerce(k, val);
-	dvset(b, off, tabytes(k), 1, big (int numval(v)));
+	bv := big (int numval(v));
+	if(k == TA_UINT32)
+		bv = bv & big 16rFFFFFFFF;
+	dvset(b, off, tabytes(k), 1, bv);
 }
 
 tasynco(o: ref JsRead->Obj)
@@ -29841,6 +29846,10 @@ tacoerce(k: int, v: JsRead->V): JsRead->V
 			n0++;
 		return mkint(n0);
 	}
+	if(x > 2147483647.0 || x < -2147483647.0){
+		bx := real2big(x) & big 16rFFFFFFFF;
+		x = real (int bx);
+	}
 	n := truncr(x);
 	if(k == TA_INT8){
 		n = n & 16rFF;
@@ -29858,6 +29867,8 @@ tacoerce(k: int, v: JsRead->V): JsRead->V
 		u := (big n) & big 16rFFFFFFFF;
 		if(k == TA_INT32 && u >= big 16r80000000)
 			u -= big 16r100000000;
+		if(k == TA_UINT32 && u >= big 2147483648)
+			return mkreal(real u);
 		n = int u;
 	}
 	return mkint(n);
