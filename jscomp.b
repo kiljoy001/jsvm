@@ -1869,6 +1869,7 @@ CC: adt {
 	pkinds:	array of int;
 	np:	int;
 	ntmp:	int;
+	iseval:	int;
 	aliasFrom: array of string;
 	aliasTo: array of string;
 	nalias: int;
@@ -2546,7 +2547,7 @@ ctrlpop(c: ref CC)
 
 emitdynset(c: ref CC, name: string)
 {
-	if(c.direct == 0)
+	if(c.iseval == 0)
 		return;
 	emitopatom(c, "get_var", atomid(rc, "__dyndef"));
 	pushstr(c, name);
@@ -2622,7 +2623,7 @@ gen(c: ref CC, n: ref Node)
 			loadName(c, n.s);
 			emitop(c, "call2");
 			emitop(c, "drop");
-		}else if(c.blockdepth == 0)
+		}else if(c.blockdepth == 0 && c.strict == 0)
 			emitdynset(c, n.s);
 	NK_CLASSDECL =>
 		genExpr(c, n.a);
@@ -4546,6 +4547,7 @@ compile(r: ref JsRead->R, src: string, mode: int,
 	c := ccnew(nil);
 	c.strict = st;
 	c.direct = mode;
+	c.iseval = 1;
 	if(st == 0){
 		forceRename = 1;
 		annexPrepare(prog);
@@ -4567,6 +4569,19 @@ compile(r: ref JsRead->R, src: string, mode: int,
 	for(i := 0; i < c.nlex; i++){
 		emitopatom(c, "get_var", atomid(rc, "__tdz"));
 		putloc(c, addvar(c, c.lexnames[i]));
+	}
+	if(mode == 0 && st == 0){
+		# global function bindings are all-or-nothing: fail before
+		# defining any of them if one is not configurable
+		for(gi := 0; gi < prog.n; gi++){
+			gk := prog.kids[gi];
+			if(gk == nil || gk.k != NK_FUNCDECL)
+				continue;
+			emitopatom(c, "get_var", atomid(rc, "__gfnchk"));
+			pushstr(c, gk.s);
+			emitop(c, "call1");
+			emitop(c, "drop");
+		}
 	}
 	# eval completion value lives in a scratch local
 	retv := addvar(c, " <ret>");

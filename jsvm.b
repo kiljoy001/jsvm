@@ -190,7 +190,7 @@ N_DV_GETB8, N_DV_SETB8, N_DV_GETB16, N_DV_SETB16, N_DV_GETB32, N_DV_SETB32,
 N_DV_GETB64, N_DV_SETB64, N_DV_GETF16, N_DV_SETF16,
 N_DV_GETBI64, N_DV_SETBI64, N_DV_GETBU64, N_DV_SETBU64,
 N_DIRECTEVAL, N_DYNGET, N_DYNSET, N_DYNDEF, N_FUNC_HASINSTANCE,
-N_PATREST, N_DYNVAR, N_DYNTYPEOF,
+N_PATREST, N_DYNVAR, N_DYNTYPEOF, N_GFNCHK,
 N_PROPCOUNT, N_OBJ_DEFGETTER, N_OBJ_DEFSETTER, N_OBJ_LOOKGETTER,
 N_OBJ_LOOKSETTER, N_OBJ_PROTOACC, N_ENCODEURI, N_ENCODECOMP, N_DECODEURI,
 N_DECODECOMP, N_GISFINITE, N_GISNAN, N_CREATEREALM,
@@ -978,7 +978,8 @@ array_mutator(id: int, recv: JsRead->V, argv: array of JsRead->V): JsRead->V
 		}
 		gv = getindex(recv, mkint(n - 1));
 		arrmutcheck(recv);
-		delprop(recv, mkstr(sys->sprint("%d", n - 1)));
+		if(delprop(recv, mkstr(sys->sprint("%d", n - 1))) == 0)
+			typethrow("Cannot delete property");
 		setprop(recv, "length", mkint(n - 1));
 		return gv;
 	}
@@ -994,11 +995,12 @@ array_mutator(id: int, recv: JsRead->V, argv: array of JsRead->V): JsRead->V
 			if(tapresent(recv, ik))
 				setindex(recv, mkint(i - 1),
 					getindex(recv, mkint(i)));
-			else
-				delprop(recv,
-					mkstr(sys->sprint("%d", i - 1)));
+			else if(delprop(recv,
+				mkstr(sys->sprint("%d", i - 1))) == 0)
+				typethrow("Cannot delete property");
 		}
-		delprop(recv, mkstr(sys->sprint("%d", n - 1)));
+		if(delprop(recv, mkstr(sys->sprint("%d", n - 1))) == 0)
+			typethrow("Cannot delete property");
 		setprop(recv, "length", mkint(n - 1));
 		return gv;
 	}
@@ -2296,6 +2298,8 @@ defpropobj(o: ref JsRead->Obj, key: string, desc: ref JsRead->Obj): int
 					v = oldval;
 				else if(oldacc)
 					v = mkundef();
+				else
+					v = oldval;
 			}
 			if(oldacc && (hasval || hasw))
 				flags = flags | P_NONWRITE;
@@ -17947,8 +17951,12 @@ doeval(g: ref G, rr: ref JsRead->R, src: string, mode: int,
 		dynstrict = f.jsmode & 1;
 		if(curfr != nil)
 			newtargetv = curfr.newt;
-	}else
+	}else{
+		# indirect eval still declares vars in the calling var environment
+		evalparent = curfr;
+		dynstrict = f.jsmode & 1;
 		newtargetv = mkundef();
+	}
 	{
 		rv := run(g, rr, f, nil, recv, nil);
 		evalparent = oldp;
@@ -17968,10 +17976,13 @@ dynfind(fr: ref Frame, name: string): int
 {
 	if(fr == nil)
 		return -1;
+	# block scopes may allocate several locals with the same name; the
+	# innermost (last allocated) one is the active binding
+	best := -1;
 	for(i := 0; i < len fr.f.locals; i++)
 		if(fr.f.locals[i].name == name)
-			return i;
-	return -1;
+			best = i;
+	return best;
 }
 
 native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsRead->V): JsRead->V
@@ -22942,7 +22953,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(curgobj != nil && hasplain(curgobj, nm))
 				return mkbool((pfget(curgobj, nm) &
 					P_NONENUM) == 0);
-			return mkbool(find(curg, nm) >= 0);
+			gi2 := find(curg, nm);
+			if(gi2 < 0)
+				return mkbool(0);
+			return mkbool(gi2 >= gbase);
 		}
 		if(recv.tag == JsRead->VOBJ &&
 		   recv.o.nkind == OK_PROXY){
@@ -23267,6 +23281,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				lo = tointarg(argv[1], 0);
 			if(argv != nil && len argv >= 3)
 				hi = tointarg(argv[2], o.nelem);
+			if(o.takind != 0)
+				v = tacoerce(o.takind, v);
+			# validation happens after every coercion: a resize
+			# triggered above can leave the view out of bounds
 			tavalidate(recv);
 			if(lo < 0)
 				lo += o.nelem;
@@ -23280,8 +23298,6 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				   o.pval.o.tstr == "detached")
 					typethrow("ArrayBuffer is detached");
 			}
-			if(o.takind != 0)
-				v = tacoerce(o.takind, v);
 			for(i = lo; i < hi; i++)
 				o.elems[i] = v;
 			tasynco(o);
@@ -24994,6 +25010,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			hi += o.nelem;
 		if(lo < 0)
 			lo = 0;
+		if(lo > o.nelem)
+			lo = o.nelem;
 		if(hi > o.nelem)
 			hi = o.nelem;
 		if(hi < lo)
@@ -25023,6 +25041,59 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			}
 		}
 		tavalidate_force(recv);
+		if(id == N_TA_SUBARRAY){
+			# TypedArraySpeciesCreate(O, «buffer, byteOffset, length»)
+			ctor := getprop(recv, "constructor");
+			sp: JsRead->V;
+			if(ctor.tag == JsRead->VUNDEF ||
+			   ctor.tag == JsRead->VNULL)
+				sp = mknative(N_TA_INT8 +
+					(o.takind - TA_INT8));
+			else if(ctor.tag != JsRead->VOBJ &&
+			   ctor.tag != JsRead->VFUNC &&
+			   ctor.tag != VNATIVE)
+				typethrow("constructor is not an object");
+			else
+				sp = getprop(ctor, "@@species");
+			if(sp.tag == JsRead->VUNDEF ||
+			   sp.tag == JsRead->VNULL)
+				sp = mknative(N_TA_INT8 +
+					(o.takind - TA_INT8));
+			if(sp.tag != JsRead->VFUNC &&
+			   sp.tag != VNATIVE &&
+			   !(sp.tag == JsRead->VOBJ &&
+			     (sp.o.nkind == OK_BOUND ||
+			      sp.o.nkind == OK_PROXY)))
+				typethrow("species is not a constructor");
+			bb2 := tahasbuf(o);
+			nb2 := tabytes(o.takind);
+			var3: array of JsRead->V;
+			if(bb2 != nil){
+				var3 = array[3] of JsRead->V;
+				var3[0] = o.pval;
+				var3[1] = mkint(o.off + lo * nb2);
+				var3[2] = mkint(hi - lo);
+			}else{
+				var3 = array[1] of JsRead->V;
+				var3[0] = mkint(hi - lo);
+			}
+			res2 := constructv(g, rr, sp, mkundef(),
+				var3);
+			if(res2.tag == JsRead->VOBJ &&
+			   res2.o.nkind == OK_LIST){
+				# the new view may share the source buffer, so fill
+				# it from the source elements and re-encode
+				for(i = 0; i < hi - lo &&
+				   i < res2.o.nelem; i++)
+					res2.o.elems[i] = o.elems[lo+i];
+				tasynco(res2.o);
+			}
+			if(res2.tag != JsRead->VOBJ ||
+			   res2.o.nkind != OK_LIST ||
+			   res2.o.takind == 0)
+				typethrow("species constructor returned a non-typed array");
+			return res2;
+		}
 		no := newtyped(o.takind, hi - lo);
 		bb := tahasbuf(o);
 		nb := tabytes(o.takind);
@@ -25791,12 +25862,13 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		o := recv.o;
 		if(id == N_ARR_FINDLAST || id == N_ARR_FINDLASTIDX){
 			cb := argat(argv, 0);
+			targ := argat(argv, 1);
 			for(i = o.nelem - 1; i >= 0; i--){
 				three := array[3] of JsRead->V;
 				three[0] = o.elems[i];
 				three[1] = mkint(i);
 				three[2] = recv;
-				if(truthy(callv(g, rr, cb, mkundef(), three))){
+				if(truthy(callv(g, rr, cb, targ, three))){
 					if(id == N_ARR_FINDLAST)
 						return o.elems[i];
 					return mkint(i);
@@ -26634,6 +26706,13 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				d.nkind = OK_PLAIN;
 				setplain(d, "value", g.vals[gi]);
 				setplain(d, "writable", mkbool(1));
+				if(gi < gbase){
+					# built-in globals are non-enumerable and
+					# configurable
+					setplain(d, "enumerable", mkbool(0));
+					setplain(d, "configurable", mkbool(1));
+					return mkobj(d);
+				}
 				setplain(d, "enumerable", mkbool(1));
 				cf := 0;
 				for(k := 0; k < len annexgnames; k++)
@@ -27585,20 +27664,38 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		annexgnames = na;
 		return mkundef();
 	}
+	if(id == N_GFNCHK){
+		# CreateGlobalFunctionBinding fails on non-configurable globals
+		nm := "";
+		if(argv != nil && len argv >= 1)
+			nm = propekey(argv[0]);
+		if(find(g, nm) >= 0 &&
+		   (nm == "NaN" || nm == "Infinity" || nm == "undefined"))
+			typethrow("Cannot define global function");
+		if(curgobj != nil && hasplain(curgobj, nm) &&
+		   (pfget(curgobj, nm) & P_NONCONF) != 0)
+			typethrow("Cannot define global function");
+		return mkundef();
+	}
 	if(id == N_DYNTYPEOF){
 		# resolve like __dynget but yield undefined for a missing name
 		nm := "";
 		if(argv != nil && len argv >= 1)
 			nm = propekey(argv[0]);
-		idx := dynfind(evalparent, nm);
-		if(idx >= 0){
-			if(idx < evalparent.f.nargs)
-				return argget(evalparent, idx);
-			return locget(evalparent, idx);
+		rootish := 0;
+		if(evalparent == nil || evalparent.f == rootfunc)
+			rootish = 1;
+		if(rootish == 0 || find(g, nm) < 0){
+			idx := dynfind(evalparent, nm);
+			if(idx >= 0){
+				if(idx < evalparent.f.nargs)
+					return argget(evalparent, idx);
+				return locget(evalparent, idx);
+			}
+			if(evalparent != nil && evalparent.dynenv != nil &&
+			   hasplain(evalparent.dynenv, nm))
+				return getplain(evalparent.dynenv, nm);
 		}
-		if(evalparent != nil && evalparent.dynenv != nil &&
-		   hasplain(evalparent.dynenv, nm))
-			return getplain(evalparent.dynenv, nm);
 		gi := find(g, nm);
 		if(gi >= 0)
 			return g.vals[gi];
@@ -27608,15 +27705,20 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		nm := "";
 		if(argv != nil && len argv >= 1)
 			nm = propekey(argv[0]);
-		idx := dynfind(evalparent, nm);
-		if(idx >= 0){
-			if(idx < evalparent.f.nargs)
-				return argget(evalparent, idx);
-			return locget(evalparent, idx);
+		rootish := 0;
+		if(evalparent == nil || evalparent.f == rootfunc)
+			rootish = 1;
+		if(rootish == 0 || find(g, nm) < 0){
+			idx := dynfind(evalparent, nm);
+			if(idx >= 0){
+				if(idx < evalparent.f.nargs)
+					return argget(evalparent, idx);
+				return locget(evalparent, idx);
+			}
+			if(evalparent != nil && evalparent.dynenv != nil &&
+			   hasplain(evalparent.dynenv, nm))
+				return getplain(evalparent.dynenv, nm);
 		}
-		if(evalparent != nil && evalparent.dynenv != nil &&
-		   hasplain(evalparent.dynenv, nm))
-			return getplain(evalparent.dynenv, nm);
 		gi := find(g, nm);
 		if(gi < 0){
 			throwval = mkerr(E_REF, nm + " is not defined");
@@ -27631,14 +27733,20 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			nm = propekey(argv[0]);
 		if(argv != nil && len argv >= 2)
 			v = argv[1];
-		idx := dynfind(evalparent, nm);
+		idx := -1;
+		rootish := 0;
+		if(evalparent == nil || evalparent.f == rootfunc)
+			rootish = 1;
+		if(rootish == 0 || find(g, nm) < 0)
+			idx = dynfind(evalparent, nm);
 		if(idx >= 0){
 			if(idx < evalparent.f.nargs)
 				argset(evalparent, idx, v);
 			else
 				locset(evalparent, idx, v);
 		}else{
-			if(evalparent != nil && evalparent.dynenv != nil &&
+			if((rootish == 0 || find(g, nm) < 0) &&
+			   evalparent != nil && evalparent.dynenv != nil &&
 			   hasplain(evalparent.dynenv, nm))
 				setplain(evalparent.dynenv, nm, v);
 			else if(id == N_DYNSET && dynstrict != 0 &&
@@ -28890,7 +28998,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					return mkundef();
 				}
 				pv := getindex(recv, mkint(n - 1));
-				delprop(recv, mkstr(sys->sprint("%d", n - 1)));
+				if(delprop(recv,
+				   mkstr(sys->sprint("%d", n - 1))) == 0)
+					typethrow("Cannot delete property");
 				setprop(recv, "length", mkint(n - 1));
 				return pv;
 			}
@@ -28900,11 +29010,16 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			}
 			v := getindex(recv, mkint(o.nelem - 1));
 			arrmutcheck(recv);
+			elk := elemkey(o.nelem - 1);
+			if(hasplain(o, elk) &&
+			   (pfget(o, elk) & P_NONCONF) != 0)
+				typethrow("Cannot delete property");
 			ne := array[o.nelem - 1] of JsRead->V;
 			for(i = 0; i < o.nelem - 1; i++)
 				ne[i] = o.elems[i];
 			o.elems = ne;
 			o.nelem--;
+			drop_elemprops(o, o.nelem);
 			return v;
 		N_ARR_JOIN =>
 			sep := ",";
@@ -28979,7 +29094,11 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return mkundef();
 		N_ARR_MAP =>
 			n = o.nelem;
-			no := arrspeciescreate(orig, n);
+			no: JsRead->V;
+			if(o.takind != 0)
+				no = taspeciescreate(recv, n);
+			else
+				no = arrspeciescreate(orig, n);
 			tavalidate(recv);
 			for(i = 0; i < n; i++){
 				if(!tapresent(recv, sys->sprint("%d", i))){
@@ -29150,9 +29269,11 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					   three)))
 						listpush(kept, three[0]);
 				}
-				no := arrspeciescreate(orig, kept.nelem);
+				no := taspeciescreate(orig, kept.nelem);
 				for(i = 0; i < kept.nelem; i++)
-					setindex(no, mkint(i), kept.elems[i]);
+					no.o.elems[i] = tacoerce(no.o.takind,
+						kept.elems[i]);
+				tasynco(no.o);
 				return no;
 			}
 			no := arrspeciescreate(orig, 0);
@@ -30779,6 +30900,7 @@ curfr: ref Frame;
 evalparent: ref Frame;
 dynstrict: int;
 rootfunc: ref JsRead->Func;
+gbase: int;
 annexgnames: array of string;
 
 pushv(fr: ref Frame, v: JsRead->V)
@@ -31599,8 +31721,16 @@ collect_forin(v: JsRead->V, out: ref JsRead->Obj, depth: int)
 		return;
 	}
 	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_GLOBAL){
-		for(i = 0; i < curg.n; i++)
+		for(i = 0; i < curg.n; i++){
+			if(i < gbase)
+				continue;	# built-in globals are non-enumerable
+			if(curgobj != nil &&
+			   hasplain(curgobj, curg.names[i]) &&
+			   (pfget(curgobj, curg.names[i]) &
+			    P_NONENUM) != 0)
+				continue;
 			listpush(out, mkstr(curg.names[i]));
+		}
 		return;
 	}
 	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_LIST){
@@ -31830,6 +31960,9 @@ delprop(ov: JsRead->V, key: JsRead->V): int
 		gi := find(curg, kn);
 		if(gi < 0)
 			return 1;
+		if(curgobj != nil && hasplain(curgobj, kn) &&
+		   (pfget(curgobj, kn) & P_NONCONF) != 0)
+			return 0;
 		gggen++;
 		for(; gi + 1 < curg.n; gi++){
 			curg.names[gi] = curg.names[gi+1];
@@ -32564,6 +32697,35 @@ taoob(v: JsRead->V): int
 	if(o.pval.o.tstr == "detached")
 		return 1;
 	return o.off + o.nelem * tabytes(o.takind) > o.pval.o.off;
+}
+
+# TypedArraySpeciesCreate: consult constructor/@@species, defaulting to the
+# receiver's own intrinsic constructor
+taspeciescreate(recv: JsRead->V, n: int): JsRead->V
+{
+	o := recv.o;
+	ctor := getprop(recv, "constructor");
+	sp: JsRead->V;
+	if(ctor.tag == JsRead->VUNDEF || ctor.tag == JsRead->VNULL)
+		sp = mknative(N_TA_INT8 + (o.takind - TA_INT8));
+	else if(ctor.tag != JsRead->VOBJ && ctor.tag != JsRead->VFUNC &&
+	   ctor.tag != VNATIVE)
+		typethrow("constructor is not an object");
+	else
+		sp = getprop(ctor, "@@species");
+	if(sp.tag == JsRead->VUNDEF || sp.tag == JsRead->VNULL)
+		sp = mknative(N_TA_INT8 + (o.takind - TA_INT8));
+	if(sp.tag != JsRead->VFUNC && sp.tag != VNATIVE &&
+	   !(sp.tag == JsRead->VOBJ && (sp.o.nkind == OK_BOUND ||
+	    sp.o.nkind == OK_PROXY)))
+		typethrow("species is not a constructor");
+	one := array[1] of JsRead->V;
+	one[0] = mkint(n);
+	res := constructv(curg, currr, sp, mkundef(), one);
+	if(res.tag != JsRead->VOBJ || res.o.nkind != OK_LIST ||
+	   res.o.takind == 0)
+		typethrow("species constructor returned a non-typed array");
+	return res;
 }
 
 # Validate from a native that is itself a %TypedArray% method
@@ -34492,6 +34654,9 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				g.vals[gi] = nv;
 			}else{
 				nm := resolveatom(rr, a);
+				if(curgobj != nil && curgobj.frozen != 0 &&
+				   find(g, nm) < 0)
+					typethrow("Cannot add a global variable");
 				setg(g, nm, nv);
 				gi = find(g, nm);
 				if(gi >= 0 && a >= 0 && a < GCMAX){
@@ -37918,6 +38083,7 @@ if(root.tag != JsRead->VFUNC){
 	setg(g, "__rest", mknative(N_PATREST));
 	setg(g, "__dynvar", mknative(N_DYNVAR));
 	setg(g, "__dyntypeof", mknative(N_DYNTYPEOF));
+	setg(g, "__gfnchk", mknative(N_GFNCHK));
 	no := getnatprop(N_NUMBER);
 	nconst := array[] of {"MAX_VALUE", "MIN_VALUE", "EPSILON",
 		"MAX_SAFE_INTEGER", "MIN_SAFE_INTEGER", "POSITIVE_INFINITY",
@@ -38133,6 +38299,7 @@ if(root.tag != JsRead->VFUNC){
 	{
 		v: JsRead->V;
 		rootfunc = root.f;
+		gbase = g.n;
 		if(rootm != nil){
 			rsi := registerroot(rootm);
 			re := rootenv(rootm);
