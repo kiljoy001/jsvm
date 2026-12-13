@@ -190,7 +190,8 @@ N_DV_GETB8, N_DV_SETB8, N_DV_GETB16, N_DV_SETB16, N_DV_GETB32, N_DV_SETB32,
 N_DV_GETB64, N_DV_SETB64, N_DV_GETF16, N_DV_SETF16,
 N_DV_GETBI64, N_DV_SETBI64, N_DV_GETBU64, N_DV_SETBU64,
 N_DIRECTEVAL, N_DYNGET, N_DYNSET, N_DYNDEF, N_FUNC_HASINSTANCE,
-N_PATREST, N_DYNVAR, N_DYNTYPEOF, N_GFNCHK,
+N_PATREST, N_DYNVAR, N_DYNTYPEOF, N_GFNCHK, N_ITER_DISPOSE,
+N_HTMLDDA,
 N_PROPCOUNT, N_OBJ_DEFGETTER, N_OBJ_DEFSETTER, N_OBJ_LOOKGETTER,
 N_OBJ_LOOKSETTER, N_OBJ_PROTOACC, N_ENCODEURI, N_ENCODECOMP, N_DECODEURI,
 N_DECODECOMP, N_GISFINITE, N_GISNAN, N_CREATEREALM,
@@ -3660,8 +3661,12 @@ getprop(v: JsRead->V, name: string): JsRead->V
 			   o.pval.o.nkind == OK_ABUF &&
 			   o.pval.o.tstr == "detached")
 				return mkint(0);
-			if(o.tstr == "@@args")
+			if(o.tstr == "@@args"){
+				# a redefined length (defineProperty) lives in nelem
+				if(o.nelem > o.off)
+					return mkint(o.nelem);
 				return mkint(o.off);
+			}
 			if(o.takind != 0)
 				return mkint(talen(o));
 			return mkint(o.nelem);
@@ -5112,8 +5117,21 @@ veq(a: JsRead->V, b: JsRead->V): int
 	return 0;
 }
 
+# document.all-like object: callable, typeof undefined, == null
+isdda(v: JsRead->V): int
+{
+	if(v.tag == VNATIVE && v.b == N_HTMLDDA)
+		return 1;
+	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_BOUND &&
+	   v.o.tstr == "@@html")
+		return 1;
+	return 0;
+}
+
 truthy(v: JsRead->V): int
 {
+	if(isdda(v) != 0)
+		return 0;
 	if(v.tag == JsRead->VUNDEF || v.tag == JsRead->VNULL)
 		return 0;
 	if(v.tag == JsRead->VBOOL)
@@ -5682,7 +5700,10 @@ toindex(v: JsRead->V, def: int): int
 		errthrow(E_RANGE, "index out of range");
 	if(isnanx(x))
 		return 0;
-	return truncr(x);
+	iv := truncr(x);
+	if(real iv < -0.0 || iv < 0)
+		errthrow(E_RANGE, "index out of range");
+	return iv;
 }
 
 # ToString that rejects Symbols (string method arguments)
@@ -14205,6 +14226,7 @@ tdastime(v: JsRead->V): ref JsRead->Obj
 
 RX_MAX: con 1024;
 rxkind: array of int;
+rxaflags: array of int;
 rxch: array of int;
 rxneg: array of int;
 rxset: array of string;
@@ -14421,6 +14443,7 @@ rxadd(kind: int, ch: int, neg: int, set: string, mn: int, mx: int)
 	rxlazy[rxn] = 0;
 	rxoff[rxn] = 0;
 	rxcnt[rxn] = 0;
+	rxaflags[rxn] = rxflags;
 	rxn++;
 }
 
@@ -15582,6 +15605,55 @@ rxparse_seq(pat: string): int
 		}
 		if(c == '('){
 			(inner, end) := rxgroup(pat, i);
+			# modifier group (?ims-ims: ... )
+			if(len inner >= 3 && inner[0:1] == "?"){
+				mi := 1;
+				on := 1;
+				newf := rxflags;
+				addm := 0;
+				delm := 0;
+				okm := 1;
+				while(mi < len inner && inner[mi] != ':'){
+					ch := int inner[mi];
+					bit := 0;
+					if(ch == 'i')
+						bit = 2;
+					else if(ch == 'm')
+						bit = 4;
+					else if(ch == 's')
+						bit = 8;
+					else if(ch == '-')
+						bit = -1;
+					else {
+						okm = 0;
+						break;
+					}
+					if(bit == -1)
+						on = 0;
+					else if(on != 0){
+						newf = newf | bit;
+						addm = addm | bit;
+					}else{
+						newf = newf & ~bit;
+						delm = delm | bit;
+					}
+					mi++;
+				}
+				if(okm && mi < len inner && inner[mi] == ':' &&
+				   (addm | delm) != 0){
+					if((addm & delm) != 0)
+						errthrow(E_SYNTAX,
+							"invalid regexp modifier");
+					oldf := rxflags;
+					rxflags = newf;
+					if(rxgsn < 64){
+						rxgstack[rxgsn] = -(oldf + 2);
+						rxgsn++;
+					}
+					i = i + 1 + mi + 1;
+					continue;
+				}
+			}
 			q := 0;
 			if(end < len pat)
 				q = int pat[end];
@@ -15698,8 +15770,12 @@ rxparse_seq(pat: string): int
 		if(c == ')'){
 			if(rxgsn > 0){
 				rxgsn--;
-				rxadd(10, 0, 0, "", 1, 1);
-				rxoff[rxn-1] = rxgstack[rxgsn];
+				if(rxgstack[rxgsn] < 0){
+					rxflags = -(rxgstack[rxgsn] + 2);
+				}else{
+					rxadd(10, 0, 0, "", 1, 1);
+					rxoff[rxn-1] = rxgstack[rxgsn];
+				}
 			}
 			i++;
 			continue;
@@ -15796,9 +15872,9 @@ rxatom(text: string, pos: int, ai: int): int
 {	rxadv = 1;
 	k := rxkind[ai];
 	if(k == 3)
-		return pos == 0 || ((rxflags & 4) != 0 && pos > 0 && text[pos-1] == '\n');
+		return pos == 0 || (((rxaflags[ai] & 4)) != 0 && pos > 0 && text[pos-1] == '\n');
 	if(k == 4)
-		return pos == len text || ((rxflags & 4) != 0 && pos < len text && text[pos] == '\n');
+		return pos == len text || (((rxaflags[ai] & 4)) != 0 && pos < len text && text[pos] == '\n');
 	if(k == 15){
 		raw15 := rxset[ai];
 		l15 := len raw15;
@@ -15827,14 +15903,14 @@ rxatom(text: string, pos: int, ai: int): int
 		return 0;
 	c := int text[pos];
 	if(k == 1){
-		if((rxflags & 8) != 0)
+		if(((rxaflags[ai] & 8)) != 0)
 			return 1;
 		return c != '\n';
 	}
 	if(k == 0){
 		if(rxch[ai] == -1)
 			return 0;
-		if((rxflags & 2) != 0)
+		if(((rxaflags[ai] & 2)) != 0)
 			return rxislower(c) == rxislower(rxch[ai]);
 		return c == rxch[ai];
 	}
@@ -15853,13 +15929,13 @@ rxatom(text: string, pos: int, ai: int): int
 	}
 	if(k == 2){
 		lc := c;
-		if((rxflags & 2) != 0)
+		if(((rxaflags[ai] & 2)) != 0)
 			lc = rxislower(c);
 		hit := 0;
 		bs := rxset[ai];
 		if(lc < 128 && lc < len bs && bs[lc] == '1')
 			hit = 1;
-		if((rxflags & 2) != 0){
+		if(((rxaflags[ai] & 2)) != 0){
 			uc := c;
 			if(c >= 'a' && c <= 'z')
 				uc = c - 32;
@@ -18289,6 +18365,17 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return mkobj(io);
 		}
 		typethrow("value is not iterable");
+	}
+	if(id == N_HTMLDDA)
+		return mknull();
+	if(id == N_ITER_DISPOSE){
+		# %Iterator.prototype%[@@dispose](): call return() if present
+		rv := getprop(recv, "return");
+		if(rv.tag == JsRead->VUNDEF || rv.tag == JsRead->VNULL)
+			return mkundef();
+		if(rv.tag != JsRead->VFUNC && rv.tag != VNATIVE)
+			typethrow("return is not a function");
+		return callv(g, rr, rv, recv, nil);
 	}
 	if(id == N_ITER_RETURN){
 		if(recv.tag != JsRead->VOBJ || recv.o.nkind != OK_ITER)
@@ -23454,33 +23541,42 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(o.takind == 0 &&
 			   (pfget(o, "@@length") & P_NONWRITE) != 0)
 				typethrow("attempt to change a readonly array length");
-			st := tointarg(argat(argv, 0), 0);
+			argc4 := 0;
+			if(argv != nil)
+				argc4 = len argv;
+			st := 0;
+			if(argc4 >= 1)
+				st = tointarg(argv[0], 0);
 			ni := 0;
-			if(argv != nil && len argv > 2)
-				ni = len argv - 2;
+			if(argc4 > 2)
+				ni = argc4 - 2;
 			if(st < 0)
 				st += o.nelem;
 			if(st < 0)
 				st = 0;
 			if(st > o.nelem)
 				st = o.nelem;
-			dc := o.nelem - st;
-			if(argv != nil && len argv >= 2){
+			dc := 0;
+			if(argc4 == 1)
+				dc = o.nelem - st;
+			else if(argc4 >= 2){
 				dc = tointarg(argv[1], 0);
 				if(dc < 0)
 					dc = 0;
 				if(dc > o.nelem - st)
 					dc = o.nelem - st;
 			}
-			rem := newlist();
+			# A is created before the element copies; species errors
+			# propagate here
+			remv := arrspeciescreate(recv, dc);
 			for(i = 0; i < dc; i++){
 				if(tapresent(recv, sys->sprint("%d", st+i)))
-					listpush(rem, getindex(recv,
+					cset(remv, i, getindex(recv,
 						mkint(st+i)));
-				else{
-					setplain(rem, holekey(i), mkbool(1));
-					listpush(rem, mkundef());
-				}
+				else if(remv.tag == JsRead->VOBJ &&
+				   remv.o.nkind == OK_LIST)
+					setplain(remv.o, holekey(i),
+						mkbool(1));
 			}
 			ne := newlist();
 			for(i = 0; i < st; i++)
@@ -23491,7 +23587,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				listpush(ne, o.elems[i]);
 			o.elems = ne.elems;
 			o.nelem = ne.nelem;
-			return mkobj(rem);
+			return remv;
 		}
 		if(id == N_ARR_FLAT || id == N_ARR_FLATMAP){
 			depth := 1;
@@ -24269,6 +24365,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 	}
 	if(id >= N_DVIEW_CTOR && id <= N_DV_SETBU64){
 		if(id == N_DVIEW_CTOR){
+			if(!constructing)
+				typethrow("Constructor DataView requires new");
 			bv := argat(argv, 0);
 			if(bv.tag != JsRead->VOBJ || bv.o.nkind != OK_ABUF)
 				typethrow("DataView requires an ArrayBuffer");
@@ -24347,6 +24445,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		}
 		if(id == N_DV_SET8 || id == N_DV_SETB8){
 			v := int numval(toprim(g, rr, argat(argv, 1), "number"));
+			if(db.tstr == "detached")
+				typethrow("ArrayBuffer is detached");
 			dvset(db, at2, 1, 1, big (v & 16rFF));
 			return mkundef();
 		}
@@ -24359,6 +24459,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		}
 		if(id == N_DV_SET16 || id == N_DV_SETB16){
 			v := int numval(toprim(g, rr, argat(argv, 1), "number"));
+			if(db.tstr == "detached")
+				typethrow("ArrayBuffer is detached");
 			dvset(db, at2, 2, le, big (v & 16rFFFF));
 			return mkundef();
 		}
@@ -24367,6 +24469,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(id == N_DV_SETF16){
 			x16 := numval(toprim(g, rr, argat(argv, 1),
 				"number"));
+			if(db.tstr == "detached")
+				typethrow("ArrayBuffer is detached");
 			dvset(db, at2, 2, le, big (f16enc(x16) & 16rFFFF));
 			return mkundef();
 		}
@@ -24378,6 +24482,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		}
 		if(id == N_DV_SET32 || id == N_DV_SETB32){
 			v := int numval(toprim(g, rr, argat(argv, 1), "number"));
+			if(db.tstr == "detached")
+				typethrow("ArrayBuffer is detached");
 			dvset(db, at2, 4, le, big v & big 16rFFFFFFFF);
 			return mkundef();
 		}
@@ -24385,6 +24491,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return mkreal(bits32(dvget(db, at2, 4, le)));
 		if(id == N_DV_SETF32){
 			x := numval(toprim(g, rr, argat(argv, 1), "number"));
+			if(db.tstr == "detached")
+				typethrow("ArrayBuffer is detached");
 			dvset(db, at2, 4, le, enc32(x) & big 16rFFFFFFFF);
 			return mkundef();
 		}
@@ -24392,6 +24500,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return mkreal(bits64(dvget(db, at2, 8, le)));
 		if(id == N_DV_SETF64){
 			x := numval(toprim(g, rr, argat(argv, 1), "number"));
+			if(db.tstr == "detached")
+				typethrow("ArrayBuffer is detached");
 			dvset(db, at2, 8, le, enc64(x));
 			return mkundef();
 		}
@@ -24405,6 +24515,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(id == N_DV_SETB64 || id == N_DV_SETBI64 ||
 		   id == N_DV_SETBU64){
 			bv := tobigstrict(argat(argv, 1));
+			if(db.tstr == "detached")
+				typethrow("ArrayBuffer is detached");
 			dvset(db, at2, 8, le, bv & big 16rFFFFFFFFFFFFFFFF);
 			return mkundef();
 		}
@@ -24421,22 +24533,42 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		}
 		if(id == N_ITER_FROM){
 			x := argat(argv, 0);
-			if(x.tag == JsRead->VOBJ || x.tag == JsRead->VFUNC){
-				iv := getprop(x, "@@iterator");
-				if(iv.tag == JsRead->VFUNC || iv.tag == VNATIVE)
-					return callv(g, rr, iv, x, nil);
-				if(getprop(x, "next").tag == JsRead->VFUNC ||
-				   getprop(x, "next").tag == VNATIVE){
-					io4 := ref JsRead->Obj;
-					io4.nkind = OK_ITER;
-					io4.pval = x;
-					io4.etype = 20;
-					return mkobj(io4);
-				}
+			if(x.tag == JsRead->VUNDEF || x.tag == JsRead->VNULL)
+				typethrow("Iterator.from: argument is not iterable");
+			iv := getprop(x, "@@iterator");
+			if(iv.tag == JsRead->VFUNC || iv.tag == VNATIVE){
+				it := callv(g, rr, iv, x, nil);
+				if(it.tag != JsRead->VOBJ &&
+				   it.tag != JsRead->VFUNC)
+					typethrow("iterator method did not return an object");
+				nx := getprop(it, "next");
+				if(nx.tag != JsRead->VFUNC &&
+				   nx.tag != VNATIVE)
+					typethrow("iterator has no next method");
+				io4 := ref JsRead->Obj;
+				io4.nkind = OK_ITER;
+				io4.pval = it;
+				io4.etype = 20;
+				io4.gfn = nx;
+				if(iterproto != nil)
+					io4.proto = iterproto;
+				return mkobj(io4);
 			}
-			if(x.tag == JsRead->VSTR){
-				iv := getprop(x, "@@iterator");
-				return callv(g, rr, iv, x, nil);
+			if(iv.tag != JsRead->VUNDEF && iv.tag != JsRead->VNULL)
+				typethrow("@@iterator is not a function");
+			if(x.tag == JsRead->VOBJ || x.tag == JsRead->VFUNC){
+				nx := getprop(x, "next");
+				if(nx.tag == JsRead->VFUNC ||
+				   nx.tag == VNATIVE){
+					io5 := ref JsRead->Obj;
+					io5.nkind = OK_ITER;
+					io5.pval = x;
+					io5.etype = 20;
+					io5.gfn = nx;
+					if(iterproto != nil)
+						io5.proto = iterproto;
+					return mkobj(io5);
+				}
 			}
 			typethrow("Iterator.from: argument is not iterable");
 		}
@@ -26094,7 +26226,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					ef = getprop(el, "toString");
 				if(!callable(ef))
 					typethrow("toLocaleString is not callable");
-				out += strval(callv(g, rr, ef, el, nil));
+				elr := callv(g, rr, ef, el, nil);
+				out += strval(toprim(g, rr, elr, "string"));
 			}
 			return mkstr(out);
 		}
@@ -26911,9 +27044,16 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 						   nativeprops[ov.b] != nil)
 							for(i := 0;
 							    i < nativeprops[ov.b].nprop;
-							    i++)
-								listpush(ks, mkstr(
-								 nativeprops[ov.b].props[i].name));
+							    i++){
+								nm :=
+								 nativeprops[ov.b].props[i].name;
+								# well-known symbol keys are
+								# not string property names
+								if(len nm >= 2 &&
+								   nm[0:2] == "@@")
+									continue;
+								listpush(ks, mkstr(nm));
+							}
 					}
 					return mkobj(ks);
 				}
@@ -29358,6 +29498,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 							"number"));
 						if(isnanx(ln) || ln < 0.0)
 							ln = 0.0;
+						if(ln > 9007199254740991.0 - real n)
+							typethrow("concat length exceeds the integer limit");
 						li := 0;
 						if(ln > 1000000.0)
 							li = 1000000;
@@ -32949,25 +33091,17 @@ arrspeciescheck(origv: JsRead->V)
 # target is not extensible or the property is read-only
 cset(tgt: JsRead->V, k: int, val: JsRead->V)
 {
+	# CreateDataPropertyOrThrow: define a configurable data property
 	if(tgt.tag == JsRead->VOBJ){
-		to2 := tgt.o;
-		nm2 := sys->sprint("%d", k);
-		ex := hasplain(to2, nm2);
-		if(to2.nkind == OK_LIST && k >= 0 && k < to2.nelem)
-			ex = 1;
-		if(!ex && to2.frozen != 0)
-			typethrow("object is not extensible");
-		if(ex && hasplain(to2, nm2) &&
-		   (pfget(to2, nm2) & P_NONWRITE) != 0)
-			typethrow("property is not writable");
-		ek2 := elemkey(k);
-		if(hasplain(to2, ek2) &&
-		   (pfget(to2, ek2) & P_NONWRITE) != 0)
-			typethrow("property is not writable");
-		pv2 := getplain(to2, nm2);
-		if(pv2.tag == JsRead->VOBJ &&
-		   pv2.o.nkind == OK_ACCESSOR)
-			typethrow("property cannot be redefined");
+		dd := ref JsRead->Obj;
+		dd.nkind = OK_PLAIN;
+		setplain(dd, "value", val);
+		setplain(dd, "writable", mkbool(1));
+		setplain(dd, "enumerable", mkbool(1));
+		setplain(dd, "configurable", mkbool(1));
+		if(defpropobj(tgt.o, sys->sprint("%d", k), dd) == 0)
+			typethrow("Cannot define property");
+		return;
 	}
 	setindex(tgt, mkint(k), val);
 }
@@ -33466,6 +33600,10 @@ tasetok(o: ref JsRead->Obj, i: int): int
 	if(o.pval.tag == JsRead->VOBJ && o.pval.o.nkind == OK_ABUF &&
 	   len o.pval.o.elems > 0){
 		bd := o.pval.o;
+		# when the view no longer fits in the buffer at all its
+		# length is treated as zero: no index is valid
+		if(o.off + o.nelem * tabytes(o.takind) > bd.off)
+			return 0;
 		if(o.off + (i + 1) * tabytes(o.takind) > bd.off)
 			return 0;
 	}
@@ -33572,6 +33710,12 @@ abseq(g: ref G, rr: ref JsRead->R, a: JsRead->V, b: JsRead->V): int
 		return veq(a, b);
 	if((a.tag == JsRead->VUNDEF && b.tag == JsRead->VNULL) ||
 	   (a.tag == JsRead->VNULL && b.tag == JsRead->VUNDEF))
+		return 1;
+	if(isdda(a) != 0 &&
+	   (b.tag == JsRead->VNULL || b.tag == JsRead->VUNDEF))
+		return 1;
+	if(isdda(b) != 0 &&
+	   (a.tag == JsRead->VNULL || a.tag == JsRead->VUNDEF))
 		return 1;
 	if((a.tag == JsRead->VOBJ && a.o.nkind == OK_SYMBOL) ||
 	   (b.tag == JsRead->VOBJ && b.o.nkind == OK_SYMBOL)){
@@ -33736,6 +33880,8 @@ arith(g: ref G, rr: ref JsRead->R, k: int, a: JsRead->V, b: JsRead->V): JsRead->
 
 strval(v: JsRead->V): string
 {
+	if(isdda(v) != 0)
+		return "undefined";
 	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_BOX)
 		return strval(v.o.pval);
 	if(v.tag == JsRead->VSTR)
@@ -35442,10 +35588,12 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				typethrow("cannot convert null to object");
 		K_TYPEOF_IS_FUNC or K_TYPEOF_IS_UNDEF =>
 			ov := popv(fr);
+			ish := isdda(ov);
 			if(kind[op] == K_TYPEOF_IS_FUNC)
-				pushv(fr, mkbool(callable(ov)));
+				pushv(fr, mkbool(!ish && callable(ov)));
 			else
-				pushv(fr, mkbool(ov.tag == JsRead->VUNDEF));
+				pushv(fr, mkbool(ish ||
+					ov.tag == JsRead->VUNDEF));
 		K_FOR_OF_START =>
 			xv := popv(fr);
 			# a patched Array.prototype[@@iterator] must be honoured
@@ -36254,6 +36402,10 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 		K_TYPEOF =>
 			o := popv(fr);
 			ts := "object";
+			if(isdda(o) != 0){
+				pushv(fr, mkstr("undefined"));
+				continue;
+			}
 			case o.tag {
 			JsRead->VUNDEF => ts = "undefined";
 			JsRead->VNULL => ts = "object";
@@ -36261,7 +36413,8 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			JsRead->VINT or JsRead->VREAL => ts = "number";
 			JsRead->VBIG => ts = "bigint";
 			JsRead->VSTR => ts = "string";
-			JsRead->VFUNC or VNATIVE => ts = "function";
+			JsRead->VFUNC or VNATIVE =>
+				ts = "function";
 			JsRead->VOBJ =>
 				if(o.o.nkind == OK_BOUND ||
 				   o.o.nkind == OK_PROXY ||
@@ -36748,6 +36901,7 @@ init(nil: ref Draw->Context, argv: list of string)
 	}
 	nativeprops = array[4096] of ref JsRead->Obj;
 	rxkind = array[RX_MAX] of int;
+	rxaflags = array[RX_MAX] of int;
 	rxch = array[RX_MAX] of int;
 	rxneg = array[RX_MAX] of int;
 	rxset = array[RX_MAX] of string;
@@ -37525,6 +37679,8 @@ if(root.tag != JsRead->VFUNC){
 	setplain(iterproto, "find", mkn(N_ITER_FIND, "find"));
 	setplain(iterproto, "constructor", mkn(N_ITER_CTOR, "constructor"));
 	setplain(iterproto, "@@iterator", mknative(N_VALUEOF));
+	setplain(iterproto, "@@dispose", mkn(N_ITER_DISPOSE, "[Symbol.dispose]"));
+	natlen[N_ITER_DISPOSE] = 0;
 	setplain(iterproto, "@@toStringTag", mkstr("Iterator"));
 	pfset(iterproto, "@@toStringTag", P_NONENUM | P_NONWRITE, 1);
 	inhide := array[] of {"map", "filter", "take", "drop", "flatMap",
@@ -37796,6 +37952,11 @@ if(root.tag != JsRead->VFUNC){
 	setplain(d262, "detachArrayBuffer", mkn(N_DETACH, "detachArrayBuffer"));
 	setplain(d262, "evalScript", mkn(N_EVALSCRIPT, "evalScript"));
 	setplain(d262, "createRealm", mkn(N_CREATEREALM, "createRealm"));
+	ddv := ref JsRead->Obj;
+	ddv.nkind = OK_BOUND;
+	ddv.pval = mknative(N_HTMLDDA);
+	ddv.tstr = "@@html";
+	setplain(d262, "IsHTMLDDA", mkobj(ddv));
 	setg(g, "$262", mkobj(d262));
 	uninitv = ref JsRead->Obj;
 	uninitv.nkind = OK_PLAIN;
