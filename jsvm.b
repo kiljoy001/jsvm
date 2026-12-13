@@ -24538,6 +24538,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(ov.tag == JsRead->VOBJ && ov.o.nkind == OK_LIST){
 				ao := ov.o;
 				if(kn == "length"){
+					if(ao.takind != 0)
+						return mkundef();
 					if(ao.tstr == "@@args"){
 						if(hasplain(ao, "@@gone_length"))
 							return mkundef();
@@ -24557,6 +24559,16 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					return mkobj(d);
 				}
 				ai := arrayname(kn);
+				if(ai >= 0 && ao.takind != 0){
+					if(tacanon(kn) <= 0 || ai >= ao.nelem ||
+					   tasetok(ao, ai) == 0)
+						return mkundef();
+					setplain(d, "value", taelem(ao, ai));
+					setplain(d, "writable", mkbool(1));
+					setplain(d, "enumerable", mkbool(1));
+					setplain(d, "configurable", mkbool(1));
+					return mkobj(d);
+				}
 				if(ai >= 0){
 					if(hasplain(ao, holekey(ai)) || ai >= ao.nelem)
 						return mkundef();
@@ -29498,6 +29510,15 @@ hasprop(v: JsRead->V, name: string, depth: int): int
 			   !(v.o.tstr == "@@args" &&
 			     hasplain(v.o, "@@gone_length")))
 				return 1;
+			if(v.o.takind != 0 && tacanon(name) != 0){
+				if(tacanon(name) > 0){
+					ii0 := arrayname(name);
+					if(ii0 >= 0 && ii0 < v.o.nelem &&
+					   tasetok(v.o, ii0) != 0)
+						return 1;
+				}
+				return 0;
+			}
 			i := arrayname(name);
 			if(i >= 0){
 				if(v.o.takind != 0){
