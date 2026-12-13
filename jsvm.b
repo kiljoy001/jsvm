@@ -2023,6 +2023,68 @@ defnsprop(o: ref JsRead->Obj, key: string, desc: ref JsRead->Obj): int
 
 # define one property from a descriptor object; returns 1, throws TypeError
 # on an incompatible redefinition
+# CanonicalNumericIndexString: 1 = canonical valid integer form,
+# -1 = canonical numeric but not an integer (or -0), 0 = not numeric
+tacanon(key: string): int
+{
+	if(key == "-0")
+		return -1;
+	if(key == "NaN" || key == "Infinity" || key == "-Infinity")
+		return -1;
+	if(len key == 0)
+		return 0;
+	if(key[0] == '+')
+		return 0;
+	dot := -1;
+	exp := 0;
+	for(i := 0; i < len key; i++){
+		c := key[i];
+		if(c == '.'){
+			dot = i;
+			continue;
+		}
+		if(c == 'e' || c == 'E'){
+			exp = 1;
+			continue;
+		}
+		if(c >= '0' && c <= '9')
+			continue;
+		if(c == '-' && i == 0)
+			continue;
+		return 0;
+	}
+	if(dot >= 0){
+		# String(number) never keeps a trailing fractional zero and
+		# uses exponent form for magnitudes below 1e-6
+		if(key[len key - 1] == '0')
+			return 0;
+		if(len key - dot - 1 > 0 && key[dot+1] == '0'){
+			z := 0;
+			for(i2 := dot + 1; i2 < len key && key[i2] == '0'; i2++)
+				z++;
+			if(z >= 6)
+				return 0;
+		}
+	}
+	if(exp == 0 && dot < 0 && len key > 1 && key[0] == '0')
+		return 0;
+	if(exp == 0 && dot < 0 && len key > 2 && key[0] == '-' &&
+	   key[1] == '0')
+		return 0;
+	dig := 1;
+	for(i3 := 0; i3 < len key; i3++)
+		if(key[i3] < '0' || key[i3] > '9'){
+			dig = 0;
+			break;
+		}
+	if(dig != 0){
+		if(len key > 21)
+			return 0;
+		return 1;
+	}
+	return -1;
+}
+
 defpropobj(o: ref JsRead->Obj, key: string, desc: ref JsRead->Obj): int
 {
 	hasval := dhas(desc, "value");
@@ -2096,18 +2158,24 @@ defpropobj(o: ref JsRead->Obj, key: string, desc: ref JsRead->Obj): int
 	}
 	if(o.nkind == OK_LIST){
 		ai := arrayname(key);
-		if(ai >= 0 && o.takind != 0){
-			# integer-indexed exotic object
-			if(hasget || hasset)
-				typethrow("Cannot define accessor on typed array");
+		if(o.takind != 0 && tacanon(key) != 0){
+			# integer-indexed exotic object: invalid indices return false
+			if(tacanon(key) < 0 || ai < 0)
+				return 0;
+			if(o.pval.tag == JsRead->VOBJ &&
+			   o.pval.o.nkind == OK_ABUF &&
+			   o.pval.o.tstr == "detached")
+				return 0;
 			if(ai >= o.nelem)
-				typethrow("Invalid typed array index");
+				return 0;
 			if(hasc && !truthy(dget(desc, "configurable")))
-				typethrow("Cannot redefine property");
+				return 0;
 			if(hase && !truthy(dget(desc, "enumerable")))
-				typethrow("Cannot redefine property");
+				return 0;
+			if(hasget || hasset)
+				return 0;
 			if(hasw && !truthy(dget(desc, "writable")))
-				typethrow("Cannot redefine property");
+				return 0;
 			if(hasval){
 				dv9 := tacoerce(o.takind,
 					dget(desc, "value"));
@@ -2120,6 +2188,8 @@ defpropobj(o: ref JsRead->Obj, key: string, desc: ref JsRead->Obj): int
 			}
 			return 1;
 		}
+		if(ai >= 0 && o.takind != 0)
+			return 0;
 		if(ai >= 0){
 			ek := elemkey(ai);
 			hasd := hasplain(o, ek);
@@ -2139,8 +2209,11 @@ defpropobj(o: ref JsRead->Obj, key: string, desc: ref JsRead->Obj): int
 				oldflags = 0;
 				oldval = o.elems[ai];
 			}else{
-				if(o.frozen != 0)
+				if(o.frozen != 0){
+					if(o.takind != 0)
+						return 0;
 					typethrow("Cannot define property");
+				}
 				if(o.takind == 0 &&
 				   (pfget(o, "@@length") & P_NONWRITE) != 0)
 					typethrow("Cannot define property");
@@ -2241,9 +2314,14 @@ defpropobj(o: ref JsRead->Obj, key: string, desc: ref JsRead->Obj): int
 		return 1;
 	}
 	exists := hasplain(o, key);
-	if(!exists && o.frozen != 0)
+	if(!exists && o.frozen != 0){
+		if(o.takind != 0)
+			return 0;
 		typethrow("Cannot define property");
+	}
 	oldflags := pfget(o, key);
+	if(!exists)
+		oldflags = P_NONENUM | P_NONWRITE | P_NONCONF;
 	oldval := getplain(o, key);
 	oldacc := oldval.tag == JsRead->VOBJ && oldval.o.nkind == OK_ACCESSOR;
 	if(exists && (oldflags & P_NONCONF) != 0){
@@ -2465,7 +2543,7 @@ descof(v: JsRead->V): ref JsRead->Obj
 	return o;
 }
 
-defpropsall(tgt: JsRead->V, pv: JsRead->V)
+defpropsall(tgt: JsRead->V, pv: JsRead->V): int
 {
 	if(pv.tag != JsRead->VOBJ)
 		typethrow("Properties must be an object");
@@ -2482,13 +2560,17 @@ defpropsall(tgt: JsRead->V, pv: JsRead->V)
 				dv = callv(curg, currr, gv, pv, nil);
 		}
 		kv := descof(dv);
+		rc := 1;
 		if(tgt.tag == JsRead->VOBJ)
-			defpropobj(tgt.o, nm, kv);
+			rc = defpropobj(tgt.o, nm, kv);
 		else if(tgt.tag == JsRead->VFUNC)
-			defpropfun(tgt.f, nm, kv);
+			rc = defpropfun(tgt.f, nm, kv);
 		else
-			defpropobj(getnatprop(tgt.b), nm, kv);
+			rc = defpropobj(getnatprop(tgt.b), nm, kv);
+		if(rc == 0)
+			return 0;
 	}
+	return 1;
 }
 
 hideall(o: ref JsRead->Obj)
@@ -21597,9 +21679,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(ov.tag == JsRead->VOBJ){
 				if(ov.o.isns != 0)
 					return mkbool(defnsprop(ov.o, kn, dsc));
-				defpropobj(ov.o, kn, dsc);
+				return mkbool(defpropobj(ov.o, kn, dsc));
 			}else if(ov.tag == JsRead->VFUNC)
-				defpropfun(ov.f, kn, dsc);
+				return mkbool(defpropfun(ov.f, kn, dsc));
 			return mkbool(1);
 		}
 		if(id == N_REFLECT_DESC){
@@ -24630,7 +24712,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(ov.tag != JsRead->VOBJ && ov.tag != JsRead->VFUNC &&
 			   ov.tag != VNATIVE)
 				typethrow("Object.defineProperties called on non-object");
-			defpropsall(ov, argat(argv, 1));
+			if(defpropsall(ov, argat(argv, 1)) == 0)
+				typethrow("Cannot define property");
 			return ov;
 		}
 		if(id == N_OBJ_FREEZE || id == N_OBJ_SEAL || id == N_OBJ_PREVENT){
@@ -24734,7 +24817,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					typethrow("Cannot define property");
 				return argv[0];
 			}
-			defpropobj(argv[0].o, key, dsc);
+			if(defpropobj(argv[0].o, key, dsc) == 0)
+				typethrow("Cannot define property");
 			return argv[0];
 		}
 		if(argv[0].tag == JsRead->VFUNC){
@@ -29584,6 +29668,13 @@ concatspread(v: JsRead->V): int
 # CreateDataPropertyOrThrow (used when array algorithms build result elements)
 cdefine(tgt: JsRead->V, k: int, val: JsRead->V)
 {
+	if(tgt.tag == JsRead->VOBJ && tgt.o.nkind == OK_LIST &&
+	   tgt.o.takind != 0){
+		if(k < 0 || k >= tgt.o.nelem || tasetok(tgt.o, k) == 0)
+			typethrow("Invalid typed array index");
+		setindex(tgt, mkint(k), val);
+		return;
+	}
 	if(tgt.tag == JsRead->VOBJ &&
 	   (tgt.o.nkind == OK_PLAIN || tgt.o.nkind == OK_LIST)){
 		d := ref JsRead->Obj;
