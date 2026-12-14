@@ -32577,6 +32577,9 @@ strbigv(s: string): JsRead->V
 	limbs := array[8] of big;
 	nl := 1;
 	limbs[0] = big 0;
+	# a radix prefix must be followed by at least one digit
+	if(i >= len t)
+		errthrow(E_SYNTAX, "Cannot convert string to BigInt");
 	for(; i < len t; i++){
 		c := int t[i];
 		d := -1;
@@ -32653,6 +32656,8 @@ strbig(s: string): big
 		}
 	}
 	n := big 0;
+	if(i >= len t)
+		errthrow(E_SYNTAX, "Cannot convert string to BigInt");
 	for(; i < len t; i++){
 		c := int t[i];
 		d := -1;
