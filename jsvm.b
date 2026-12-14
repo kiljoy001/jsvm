@@ -211,7 +211,9 @@ N_OBJ_GROUPBY, N_DATE_TOJSON, N_NUM_TOSTRING,
 N_NF_RANGE, N_NF_RANGEPARTS, N_PLURAL_SELECTRANGE, N_SEG_CONTAINING,
 N_TA_TOHEX, N_TA_SETFROMHEX, N_TA_FROMHEX, N_TA_TOB64,
 N_TA_SETFROMB64, N_TA_FROMB64, N_REGEX_COMPILE,
-N_REGEX_ESCAPE, N_AGF_CTOR, N_ITER_ADISPOSE: con iota;
+N_REGEX_ESCAPE, N_AGF_CTOR, N_ITER_ADISPOSE,
+N_WEAKREF_CTOR, N_WEAKREF_DEREF, N_FINREG_CTOR, N_FINREG_REGISTER,
+N_FINREG_UNREGISTER, N_FINREG_CLEANUP, N_AGGERR_CTOR: con iota;
 
 # Temporal instance classes (Obj.cls for OK_PLAIN instances)
 TD_NONE, TD_PDATE, TD_PTIME, TD_DATETIME, TD_DURATION, TD_INSTANT,
@@ -324,6 +326,9 @@ adsproto: ref JsRead->Obj;
 superrproto: ref JsRead->Obj;
 wmapproto: ref JsRead->Obj;
 wsetproto: ref JsRead->Obj;
+weakrefproto: ref JsRead->Obj;
+finregproto: ref JsRead->Obj;
+aggerrproto: ref JsRead->Obj;
 errorproto: ref JsRead->Obj;
 errprotos: array of ref JsRead->Obj;
 constructing: int;
@@ -496,15 +501,19 @@ arityof(name: string): int
 	if(name == "Map" || name == "Set" || name == "WeakMap" ||
 	   name == "WeakSet" || name == "Symbol" || name == "Iterator")
 		return 0;
+	if(name == "AggregateError")
+		return 2;
 	if(name == "groupBy" || name == "DisplayNames")
 		return 2;
 	if(name == "adopt")
 		return 2;
 	if(name == "dispose" || name == "disposeAsync" || name == "move" ||
-	   name == "toArray" || name == "toBase64" || name == "toHex")
+	   name == "toArray" || name == "toBase64" || name == "toHex" ||
+	   name == "deref" || name == "cleanupSome")
 		return 0;
 	if(name == "asIntN" || name == "asUintN" || name == "hasOwn" ||
 	   name == "is" || name == "setPrototypeOf" || name == "then" ||
+	   name == "register" ||
 	   name == "[Symbol.replace]" || name == "[Symbol.split]")
 		return 2;
 	if(name == "setInt8" || name == "setUint8" ||
@@ -3374,6 +3383,12 @@ getprop(v: JsRead->V, name: string): JsRead->V
 			return mkobj(wmapproto);
 		if(v.b == N_WEAKSET_CTOR && name == "prototype")
 			return mkobj(wsetproto);
+		if(v.b == N_WEAKREF_CTOR && name == "prototype")
+			return mkobj(weakrefproto);
+		if(v.b == N_FINREG_CTOR && name == "prototype")
+			return mkobj(finregproto);
+		if(v.b == N_AGGERR_CTOR && name == "prototype")
+			return mkobj(aggerrproto);
 		if(v.b == N_SET_CTOR && name == "prototype")
 			return mkobj(setproto);
 		if(v.b == N_WEAKMAP_CTOR && name == "prototype")
@@ -25406,8 +25421,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 						okc = 1;
 				}
 				else if(ntv.tag == VNATIVE){
-					nm := nativeName(ntv.b);
-					if((len nm) > 0 && nm[0] >= 'A' && nm[0] <= 'Z')
+					if(isnatctor(ntv.b))
 						okc = 1;
 				}else if(ntv.tag == JsRead->VOBJ &&
 				         ntv.o.nkind == OK_BOUND &&
@@ -26263,6 +26277,70 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return mkundef();
 		}
 	}
+	if(id == N_WEAKREF_DEREF){
+		hvw := -1;
+		if(recv.tag == JsRead->VOBJ)
+			hvw = hasplain(recv.o, "@@weakref");
+		if(recv.tag != JsRead->VOBJ || !hasplain(recv.o, "@@weakref"))
+			typethrow("WeakRef.prototype.deref called on incompatible receiver");
+		return getplain(recv.o, "@@wtarget");
+	}
+	if(id == N_FINREG_REGISTER){
+		if(recv.tag != JsRead->VOBJ || !hasplain(recv.o, "@@finreg"))
+			typethrow("FinalizationRegistry.prototype.register called on incompatible receiver");
+		tgt := argat(argv, 0);
+		if(!canholdweak(tgt))
+			typethrow("FinalizationRegistry: target must be an object");
+		held := argat(argv, 1);
+		if(sameval(tgt, held))
+			typethrow("FinalizationRegistry: target and holdings must not be the same");
+		tok := argat(argv, 2);
+		if(tok.tag != JsRead->VUNDEF && !canholdweak(tok))
+			typethrow("FinalizationRegistry: unregister token must be an object");
+		ents := getplain(recv.o, "@@fentries");
+		if(ents.tag == JsRead->VOBJ && ents.o.nkind == OK_LIST){
+			ent := newlist();
+			listpush(ent, tgt);
+			listpush(ent, held);
+			listpush(ent, tok);
+			listpush(ents.o, mkobj(ent));
+		}
+		return mkundef();
+	}
+	if(id == N_FINREG_UNREGISTER){
+		if(recv.tag != JsRead->VOBJ || !hasplain(recv.o, "@@finreg"))
+			typethrow("FinalizationRegistry.prototype.unregister called on incompatible receiver");
+		tok := argat(argv, 0);
+		if(!canholdweak(tok))
+			typethrow("FinalizationRegistry: unregister token must be an object");
+		ents := getplain(recv.o, "@@fentries");
+		removed := 0;
+		if(ents.tag == JsRead->VOBJ && ents.o.nkind == OK_LIST){
+			nl := newlist();
+			for(i := 0; i < ents.o.nelem; i++){
+				ent := ents.o.elems[i];
+				hit := 0;
+				if(ent.tag == JsRead->VOBJ &&
+				   ent.o.nkind == OK_LIST && ent.o.nelem >= 3 &&
+				   sameval(ent.o.elems[2], tok))
+					hit = 1;
+				if(hit)
+					removed = 1;
+				else
+					listpush(nl, ent);
+			}
+			setplain(recv.o, "@@fentries", mkobj(nl));
+		}
+		return mkbool(removed);
+	}
+	if(id == N_FINREG_CLEANUP){
+		if(recv.tag != JsRead->VOBJ || !hasplain(recv.o, "@@finreg"))
+			typethrow("FinalizationRegistry.prototype.cleanupSome called on incompatible receiver");
+		cb := argat(argv, 0);
+		if(cb.tag != JsRead->VUNDEF && !callable(cb))
+			typethrow("cleanupSome callback is not callable");
+		return mkundef();
+	}
 	if(id == N_ABUF_CTOR || id == N_ABUF_ISVIEW || id == N_ABUF_SLICE ||
 	   id == N_ABUF_RESIZE || id == N_ABUF_TRANSFER ||
 	   id == N_ABUF_TRANSFERFIXED || id == N_ABUF_TRANSFERIMM ||
@@ -26831,6 +26909,91 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		}
 		no.pval = mkobj(b);
 		return mkobj(no);
+	}
+	if(id == N_WEAKREF_CTOR || id == N_FINREG_CTOR){
+		if(!wasctor)
+			typethrow("Constructor requires 'new'");
+		o := ref JsRead->Obj;
+		o.nkind = OK_PLAIN;
+		if(id == N_WEAKREF_CTOR){
+			tgt := argat(argv, 0);
+			if(!canholdweak(tgt))
+				typethrow("WeakRef: target must be an object or a symbol that is not registered");
+			setplain(o, "@@wtarget", tgt);
+			markhidden(o, "@@wtarget");
+			setplain(o, "@@weakref", mkbool(1));
+			markhidden(o, "@@weakref");
+			o.proto = weakrefproto;
+		}else{
+			cb := argat(argv, 0);
+			if(!callable(cb))
+				typethrow("FinalizationRegistry: cleanup callback is not callable");
+			setplain(o, "@@finreg", mkbool(1));
+			markhidden(o, "@@finreg");
+			setplain(o, "@@fentries", mkobj(newlist()));
+			markhidden(o, "@@fentries");
+			o.proto = finregproto;
+		}
+		spw := subproto();
+		if(spw != nil)
+			o.proto = spw;
+		return mkobj(o);
+	}
+	if(id == N_AGGERR_CTOR){
+		# message first (ToString may throw), then cause, then errors
+		msg := mkundef();
+		if(argv != nil && len argv >= 2 &&
+		   argv[1].tag != JsRead->VUNDEF){
+			mv := toprim(g, rr, argv[1], "string");
+			if(mv.tag == JsRead->VOBJ &&
+			   mv.o.nkind == OK_SYMBOL)
+				typethrow("cannot convert a Symbol to a string");
+			msg = mkstr(strval(mv));
+		}
+		opts := argat(argv, 2);
+		havc := 0;
+		cv: JsRead->V;
+		cv = mkundef();
+		if(opts.tag == JsRead->VOBJ && hasplain(opts.o, "cause")){
+			havc = 1;
+			cv = getplain(opts.o, "cause");
+		}
+		errs := newlist();
+		src := argat(argv, 0);
+		iv := getprop(src, "@@iterator");
+		if(iv.tag == JsRead->VUNDEF || iv.tag == JsRead->VNULL)
+			typethrow("AggregateError: errors is not iterable");
+		if(iv.tag != JsRead->VFUNC && iv.tag != VNATIVE)
+			typethrow("AggregateError: @@iterator is not callable");
+		it := callv(g, rr, iv, src, nil);
+		for(;;){
+			(xv, dd) := iterstep(it);
+			if(dd)
+				break;
+			listpush(errs, xv);
+		}
+		ev := mkerr(E_ERROR, "");
+		if(ev.tag == JsRead->VOBJ){
+			if(aggerrproto != nil)
+				ev.o.proto = aggerrproto;
+			setplain(ev.o, "name", mkstr("AggregateError"));
+			pfset(ev.o, "name", P_NONENUM | P_NONWRITE, 1);
+			if(msg.tag == JsRead->VSTR){
+				setplain(ev.o, "message", msg);
+				pfset(ev.o, "message", P_NONENUM, 1);
+			}else
+				delprop(ev, mkstr("message"));
+			if(havc != 0){
+				setplain(ev.o, "cause", cv);
+				pfset(ev.o, "cause", P_NONENUM, 1);
+			}
+			setplain(ev.o, "errors", mkobj(errs));
+			pfset(ev.o, "errors", P_NONENUM, 1);
+		}
+		spa := subproto();
+		if(spa != nil && ev.tag == JsRead->VOBJ)
+			ev.o.proto = spa;
+		return ev;
 	}
 	if(id == N_MAP_CTOR || id == N_SET_CTOR ||
 	   id == N_WEAKMAP_CTOR || id == N_WEAKSET_CTOR){
@@ -33121,6 +33284,19 @@ vprotoof(v: JsRead->V): ref JsRead->Obj
 	return funcproto;
 }
 
+# CanBeHeldWeakly: an object, or a symbol that is not in the global registry
+canholdweak(v: JsRead->V): int
+{
+	if(v.tag == JsRead->VFUNC)
+		return 1;
+	if(v.tag != JsRead->VOBJ || v.o == nil)
+		return 0;
+	if(v.o.nkind == OK_SYMBOL && len v.o.boxed >= 8 &&
+	   v.o.boxed[0:8] == "@@sym:f:")
+		return 0;
+	return 1;
+}
+
 # IsConstructor for a bytecode function: arrows, methods, generators
 # and async functions have no [[Construct]]. Ordinary functions carry
 # the has_prototype bit; class constructors do not (their prototype is
@@ -33163,6 +33339,7 @@ isnatctor(id: int): int
 	   id == N_DVIEW_CTOR || id == N_TYPEDARRAY_CTOR ||
 	   id == N_BIGINT_CTOR || id == N_SYMBOL || id == N_PROXY_CTOR ||
 	   id == N_ITER_CTOR ||
+	   id == N_WEAKREF_CTOR || id == N_FINREG_CTOR || id == N_AGGERR_CTOR ||
 	   id == N_DS_CTOR || id == N_ADS_CTOR || id == N_SUPERR_CTOR ||
 	   id == N_AGF_CTOR || id == N_GENF_CTOR)
 		return 1;
@@ -39868,6 +40045,39 @@ if(root.tag != JsRead->VFUNC){
 	setplain(wsetproto, "@@toStringTag", mkstr("WeakSet"));
 	pfset(wsetproto, "@@toStringTag", P_NONENUM | P_NONWRITE, 1);
 
+	weakrefproto = ref JsRead->Obj;
+	weakrefproto.nkind = OK_PLAIN;
+	weakrefproto.proto = objproto;
+	setplain(weakrefproto, "constructor", mkn(N_WEAKREF_CTOR, "constructor"));
+	setplain(weakrefproto, "deref", mkn(N_WEAKREF_DEREF, "deref"));
+	setplain(weakrefproto, "@@toStringTag", mkstr("WeakRef"));
+	pfset(weakrefproto, "@@toStringTag", P_NONENUM | P_NONWRITE, 1);
+	natlen[N_WEAKREF_DEREF] = 0;
+	setg(g, "WeakRef", mknative(N_WEAKREF_CTOR));
+	weakrefproto.proto = objproto;
+
+	finregproto = ref JsRead->Obj;
+	finregproto.nkind = OK_PLAIN;
+	finregproto.proto = objproto;
+	setplain(finregproto, "constructor", mkn(N_FINREG_CTOR, "constructor"));
+	setplain(finregproto, "register", mkn(N_FINREG_REGISTER, "register"));
+	setplain(finregproto, "unregister", mkn(N_FINREG_UNREGISTER, "unregister"));
+	setplain(finregproto, "cleanupSome", mkn(N_FINREG_CLEANUP, "cleanupSome"));
+	setplain(finregproto, "@@toStringTag", mkstr("FinalizationRegistry"));
+	pfset(finregproto, "@@toStringTag", P_NONENUM | P_NONWRITE, 1);
+	natlen[N_FINREG_REGISTER] = 2;
+	natlen[N_FINREG_CLEANUP] = 0;
+	setg(g, "FinalizationRegistry", mknative(N_FINREG_CTOR));
+
+	aggerrproto = ref JsRead->Obj;
+	aggerrproto.nkind = OK_PLAIN;
+	if(errorproto != nil)
+		aggerrproto.proto = errorproto;
+	setplain(aggerrproto, "constructor", mkn(N_AGGERR_CTOR, "constructor"));
+	setplain(aggerrproto, "name", mkstr("AggregateError"));
+	setplain(aggerrproto, "message", mkstr(""));
+	setg(g, "AggregateError", mknative(N_AGGERR_CTOR));
+
 	promiseproto = ref JsRead->Obj;
 	promiseproto.nkind = OK_PLAIN;
 	promiseproto.proto = objproto;
@@ -39931,6 +40141,8 @@ if(root.tag != JsRead->VFUNC){
 			mkn(errctor(ek), errname(ek)));
 		errprotos[ek] = ep;
 	}
+	if(aggerrproto != nil)
+		aggerrproto.proto = errorproto;
 	objproto = ref JsRead->Obj;
 	objproto.nkind = OK_PLAIN;
 	setplain(objproto, "hasOwnProperty", mkn(N_HASOWN, "hasOwnProperty"));
@@ -40556,6 +40768,7 @@ if(root.tag != JsRead->VFUNC){
 	hideall(setproto); hideall(promiseproto); hideall(iterproto);
 	hideall(symproto); hideall(taproto); hideall(abufproto);
 	hideall(sabproto); hideall(dvproto);
+	hideall(weakrefproto); hideall(finregproto); hideall(aggerrproto);
 	for(hi := 0; hi < len tdpro; hi++)
 		hideall(tdpro[hi]);
 	for(hi = 0; hi < len intlpro; hi++)
