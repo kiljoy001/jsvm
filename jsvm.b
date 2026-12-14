@@ -19542,7 +19542,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(po.tstr == "@@args")
 				lim9 = po.off;
 			# once reported done, later growth does not resume
-			if(o.etype < 0)
+			if(o.etype == -1)
 				lim9 = 0;
 			else if(po.takind != 0 && po.pval.tag == JsRead->VOBJ &&
 			   po.pval.o.nkind == OK_ABUF){
@@ -25624,6 +25624,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				return proxy_getproto(ov);
 			if(ov.tag == JsRead->VFUNC){
 				sv9 := getfprop(ov.f, "@@super");
+				if(sv9.tag == JsRead->VNULL)
+					return mknull();
 				if(sv9.tag == JsRead->VFUNC ||
 				   sv9.tag == VNATIVE)
 					return sv9;
@@ -28868,8 +28870,22 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				return mkobj(no);
 			}
 			if(id == N_OBJ_PROTO || id == N_OBJ_SETPROTO){
-				if(id == N_OBJ_SETPROTO)
+				if(id == N_OBJ_SETPROTO){
+					# a class constructor's [[Prototype]] is
+					# the stored @@super link
+					pv9 := argat(argv, 1);
+					if(ov.tag != JsRead->VFUNC)
+						return ov;
+					if(pv9.tag == JsRead->VUNDEF)
+						return ov;
+					if(pv9.tag != JsRead->VNULL &&
+					   pv9.tag != JsRead->VOBJ &&
+					   pv9.tag != JsRead->VFUNC &&
+					   pv9.tag != VNATIVE)
+						typethrow("prototype must be an object or null");
+					setfprop(ov.f, "@@super", pv9);
 					return ov;
+				}
 				if(ov.tag == VNATIVE && ov.b >= N_TA_INT8 &&
 				   ov.b <= N_TA_BIGUINT64)
 					return mknative(N_TYPEDARRAY_CTOR);
@@ -28881,6 +28897,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					   asyncfnproto != nil)
 						return mkobj(asyncfnproto);
 					svg2 := getfprop(ov.f, "@@super");
+					if(svg2.tag == JsRead->VNULL)
+						return mknull();
 					if(svg2.tag == JsRead->VFUNC ||
 					   svg2.tag == VNATIVE)
 						return svg2;
@@ -33053,6 +33071,7 @@ Frame: adt {
 	gval:	JsRead->V;
 	genv:	JsRead->V;
 	catchsp:	array of int;
+	chkvar:	int;
 	catchpc:	array of int;
 	dynenv:	ref JsRead->Obj;
 };
@@ -36725,6 +36744,7 @@ reenter(fr: ref Frame, fv: JsRead->V, argv: array of JsRead->V, recv: JsRead->V)
 	fr.pc = 0;
 	fr.sp = 0;
 	fr.ncatch = 0;
+	fr.chkvar = 0;
 	# reuse the frame's arrays when they are big enough: a tail-recursive
 	# loop must not allocate a frame's worth of memory per iteration
 	ns := nf.nstack + 16;
@@ -37082,6 +37102,18 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			nm := resolveatom(rr, op32(fr.f.code, fr.pc));
 			fr.pc += 4;
 			nv := popv(fr);
+			# the front end pushes a check_var bool under the value
+			if(fr.chkvar != 0){
+				fr.chkvar = 0;
+				if(fr.sp > 0 && fr.stk[fr.sp-1].tag == JsRead->VBOOL){
+					bv3 := popv(fr);
+					if(bv3.b == 0){
+						throwval = mkerr(E_REF,
+							nm + " is not defined");
+						raise "js: throw";
+					}
+				}
+			}
 			if(find(g, nm) < 0){
 				throwval = mkerr(E_REF, nm + " is not defined");
 				raise "js: throw";
@@ -37566,8 +37598,15 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				po.nullproto = 1;
 			else if(objproto != nil)
 				po.proto = objproto;
-			if(ct.tag == JsRead->VFUNC)
-				setfprop(ct.f, "@@super", parent);
+			if(ct.tag == JsRead->VFUNC){
+				# `extends null` still has %FunctionPrototype%
+				# as the constructor's own prototype
+				if(parent.tag == JsRead->VNULL &&
+				   funcproto != nil)
+					setfprop(ct.f, "@@super", mkobj(funcproto));
+				else
+					setfprop(ct.f, "@@super", parent);
+			}
 			if(ct.tag == JsRead->VFUNC){
 				setfprop(ct.f, "@@home", mkobj(po));
 				setfprop(ct.f, "prototype", mkobj(po));
@@ -37609,7 +37648,11 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			else if(objproto != nil)
 				po.proto = objproto;
 			if(ct.tag == JsRead->VFUNC){
-				setfprop(ct.f, "@@super", parent);
+				if(parent.tag == JsRead->VNULL &&
+				   funcproto != nil)
+					setfprop(ct.f, "@@super", mkobj(funcproto));
+				else
+					setfprop(ct.f, "@@super", parent);
 				setfprop(ct.f, "@@home", mkobj(po));
 				setfprop(ct.f, "prototype", mkobj(po));
 				if(cname != "")
@@ -37644,6 +37687,7 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			nm := resolveatom(rr, op32(fr.f.code, fr.pc));
 			fr.pc += 4;
 			pushv(fr, mkbool(find(g, nm) >= 0));
+			fr.chkvar = 1;
 		K_INC_LOC =>
 			li := int fr.f.code[fr.pc];
 			fr.pc++;
@@ -37754,7 +37798,7 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				io.nelem = xv.o.nelem;
 				io.off = 0;
 				io.pval = xv;
-				io.etype = 90;	# internal fast enumerator
+				io.etype = -2;	# internal fast enumerator
 				pushv(fr, mkobj(io));
 				pushv(fr, mknative(N_ITER_NEXTF));
 				pushv(fr, mkundef());
@@ -37764,7 +37808,7 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				io.boxed = xv.s;
 				io.off = 0;
 				io.pval = xv;
-				io.etype = 90;	# internal fast enumerator
+				io.etype = -2;	# internal fast enumerator
 				pushv(fr, mkobj(io));
 				pushv(fr, mknative(N_ITER_NEXTF));
 				pushv(fr, mkundef());
@@ -37865,7 +37909,7 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			gen := 1;
 			if(itv.tag == JsRead->VOBJ && itv.o.nkind == OK_ITER){
 				o := itv.o;
-				if(o.etype == 90 &&
+				if(o.etype == -2 &&
 				   o.pval.tag == JsRead->VOBJ &&
 				   o.pval.o.nkind == OK_LIST){
 					gen = 0;
@@ -37874,7 +37918,7 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 						o.off++;
 						done = 0;
 					}
-				}else if(o.etype == 90 &&
+				}else if(o.etype == -2 &&
 				   o.pval.tag == JsRead->VSTR){
 					gen = 0;
 					if(o.off < len o.boxed){
@@ -39156,6 +39200,7 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 		# unwind: a for-of enumerator marker closes its iterator with
 		# a throw completion and keeps unwinding (7.4.6); a catch
 		# offset transfers to its handler
+		fr.chkvar = 0;
 		unwound := 0;
 		while(unwound == 0){
 			if(fr.ncatch == 0)
