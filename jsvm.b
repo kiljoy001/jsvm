@@ -9492,12 +9492,14 @@ tdreaddur(v: JsRead->V): ref Dur
 			r.d=o.tarr[3]; r.h=o.tarr[4]; r.mi=o.tarr[5];
 			r.s=o.tarr[6]; r.ms=o.tarr[7]; r.us=o.tarr[8];
 			r.ns=o.tarr[9];
+			tdsetrank(r);
 			return r;
 		}
 		r.y = big o.ty; r.mo = big o.tm; r.w = big o.td;
 		r.d = big o.th; r.h = big o.tmi; r.mi = big o.ts;
 		r.s = big o.tms; r.ms = big o.tus;
 		r.us = big o.tns; r.ns = o.tbig;
+		tdsetrank(r);
 		return r;
 	}
 	if(v.tag == JsRead->VSTR){
@@ -10861,6 +10863,25 @@ tdmktime(h: int, mi: int, se: int, ms: int, us: int, ns: int): JsRead->V
 	o := tdnew(TD_PTIME);
 	o.th = h; o.tmi = mi; o.ts = se; o.tms = ms; o.tus = us; o.tns = ns;
 	return mkobj(o);
+}
+
+# the smallest unit present in a duration (6 ns .. 1 hour, 0 day or larger)
+tdsetrank(r: ref Dur)
+{
+	if(r.ns != big 0)
+		r.rank = 6;
+	else if(r.us != big 0)
+		r.rank = 5;
+	else if(r.ms != big 0)
+		r.rank = 4;
+	else if(r.s != big 0)
+		r.rank = 3;
+	else if(r.mi != big 0)
+		r.rank = 2;
+	else if(r.h != big 0)
+		r.rank = 1;
+	else
+		r.rank = 0;
 }
 
 tdmkdur(r: ref Dur): JsRead->V
@@ -12441,6 +12462,63 @@ wbdivsmall(g: ref JsRead->Big, m: big): ref JsRead->Big
 	rem := hi % m;
 	lowv := lo / m + rem * (big 1000000000000000000 / m);
 	return wbmk(g.neg, lowv, qhi);
+}
+
+# doubling and halving a wide magnitude
+wbmul2(g: ref JsRead->Big): ref JsRead->Big
+{
+	lo := g.limbs[0];
+	hi := g.limbs[1];
+	lo2 := lo * big 2;
+	carry := lo2 / big 1000000000000000000;
+	return wbmk(0, lo2 % big 1000000000000000000, hi * big 2 + carry);
+}
+
+wbdiv2(g: ref JsRead->Big): ref JsRead->Big
+{
+	lo := g.limbs[0];
+	hi := g.limbs[1];
+	r := hi % big 2;
+	qhi := hi / big 2;
+	qlo := (lo + r * big 1000000000000000000) / big 2;
+	return wbmk(0, qlo, qhi);
+}
+
+wbsubmag(a: ref JsRead->Big, b: ref JsRead->Big): ref JsRead->Big
+{
+	return wbmk(0, a.limbs[0] - b.limbs[0], a.limbs[1] - b.limbs[1]);
+}
+
+# exact division of two magnitudes: returns (quotient, remainder)
+wbdivmod(a: ref JsRead->Big, b: ref JsRead->Big): (ref JsRead->Big, ref JsRead->Big)
+{
+	q := wbmk(0, big 0, big 0);
+	rem := wbmk(0, a.limbs[0], a.limbs[1]);
+	one := wbmk(0, big 1, big 0);
+	if(b.limbs[0] == big 0 && b.limbs[1] == big 0)
+		errthrow(E_RANGE, "Division by zero");
+	if(wbcmpmag(rem, b) < 0)
+		return (q, rem);
+	k := wbmk(0, b.limbs[0], b.limbs[1]);
+	bit := wbmk(0, big 1, big 0);
+	for(;;){
+		k2 := wbmul2(k);
+		if(wbcmpmag(k2, rem) > 0)
+			break;
+		k = k2;
+		bit = wbmul2(bit);
+	}
+	for(;;){
+		if(wbcmpmag(rem, k) >= 0){
+			rem = wbsubmag(rem, k);
+			q = wbadd(q, bit, 0);
+		}
+		if(bit.limbs[1] == big 0 && bit.limbs[0] == big 1)
+			break;
+		k = wbdiv2(k);
+		bit = wbdiv2(bit);
+	}
+	return (q, rem);
 }
 
 wbv(g: ref JsRead->Big): JsRead->V
@@ -35059,15 +35137,25 @@ arith(g: ref G, rr: ref JsRead->R, k: int, a: JsRead->V, b: JsRead->V): JsRead->
 				bg = wbfrombig(b.bigv);
 			return wbv(wbmul(ag, bg));
 		}
-		if(k == K_DIV){
-			if(y == big 0)
-				errthrow(E_RANGE, "Division by zero");
-			return mkbig(x / y);
-		}
-		if(k == K_MOD){
-			if(y == big 0)
-				errthrow(E_RANGE, "Division by zero");
-			return mkbig(x % y);
+		if(k == K_DIV || k == K_MOD){
+			ag := a.g;
+			bg := b.g;
+			if(ag == nil || ag.w == 0)
+				ag = wbfrombig(a.bigv);
+			if(bg == nil || bg.w == 0)
+				bg = wbfrombig(b.bigv);
+			if(ag.limbs[0] == big 0 && ag.limbs[1] == big 0)
+				return wbv(wbmk(0, big 0, big 0));
+			(qg, rg) := wbdivmod(ag, bg);
+			qn := 0;
+			if(ag.neg != bg.neg)
+				qn = 1;
+			if(k == K_DIV){
+				qg.neg = qn;
+				return wbv(wbnorm(qg));
+			}
+			rg.neg = ag.neg;
+			return wbv(wbnorm(rg));
 		}
 	}
 	if(a.tag == JsRead->VINT && b.tag == JsRead->VINT && k != K_DIV){
@@ -36415,10 +36503,17 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			bv := popv(fr);
 			av := popv(fr);
 			if(av.tag == JsRead->VBIG || bv.tag == JsRead->VBIG){
-				y := tobig(bv);
-				if(y == big 0)
+				ag := av.g;
+				bg := bv.g;
+				if(ag == nil || ag.w == 0)
+					ag = wbfrombig(tobig(av));
+				if(bg == nil || bg.w == 0)
+					bg = wbfrombig(tobig(bv));
+				if(bg.limbs[0] == big 0 && bg.limbs[1] == big 0)
 					errthrow(E_RANGE, "Division by zero");
-				pushv(fr, mkbig(tobig(av) % y));
+				(qm, rm) := wbdivmod(ag, bg);
+				rm.neg = ag.neg;
+				pushv(fr, wbv(wbnorm(rm)));
 			}else if(av.tag == JsRead->VINT && bv.tag == JsRead->VINT && bv.b != 0)
 				pushv(fr, mkint(av.b % bv.b));
 			else{
