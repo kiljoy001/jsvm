@@ -1031,6 +1031,336 @@ ds_dispose(o: ref JsRead->Obj, async: int): JsRead->V
 	return mkundef();
 }
 
+afl_await(g: ref G, rr: ref JsRead->R, S: ref JsRead->Obj,
+	v: JsRead->V, cbid: int)
+{
+	onf := bindfn(mknative(cbid), mkobj(S));
+	onr := bindfn(mknative(N_FA_REJ), mkobj(S));
+	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_PROMISE){
+		attach(v, onf, onr, mkundef());
+		return;
+	}
+	pr := newpromise();
+	resolvep(pr, v);
+	attach(pr, onf, onr, mkundef());
+}
+
+afl_fail(S: ref JsRead->Obj, err: JsRead->V)
+{
+	amode := int numval(getplain(S, "@@amode"));
+	dit := int numval(getplain(S, "@@doneiter"));
+	if(dit == 0 && (amode == 1 || amode == 2)){
+		ait := getplain(S, "@@ait");
+		if(ait.tag == JsRead->VOBJ ||
+		   ait.tag == JsRead->VFUNC){
+			{
+				rv := getprop(ait, "return");
+				if(callable(rv) != 0)
+					callv(curg, currr, rv, ait, nil);
+			} exception ex {
+			"js: throw" => ;
+			"*" => ;
+			}
+		}
+	}
+	setplain(S, "@@doneiter", mkint(1));
+	rejectp(getplain(S, "@@p"), err);
+}
+
+afl_finish(S: ref JsRead->Obj)
+{
+	p := getplain(S, "@@p");
+	A := getplain(S, "@@A");
+	curk := int numval(getplain(S, "@@curk"));
+	if(A.tag == JsRead->VUNDEF){
+		resolvep(p, getplain(S, "@@out"));
+		return;
+	}
+	setplain(S, "@@doneiter", mkint(1));
+	setok = 1;
+	setprop(A, "length", mkint(curk));
+	if(setok == 0)
+		typethrow("cannot set length");
+	resolvep(p, A);
+}
+
+afl_store(g: ref G, rr: ref JsRead->R, S: ref JsRead->Obj,
+	val: JsRead->V)
+{
+	curk := int numval(getplain(S, "@@curk"));
+	A := getplain(S, "@@A");
+	if(A.tag == JsRead->VUNDEF){
+		out := getplain(S, "@@out");
+		if(out.tag == JsRead->VOBJ)
+			listpush(out.o, val);
+	}else{
+		key := sys->sprint("%d", curk);
+		dsc := ref JsRead->Obj;
+		dsc.nkind = OK_PLAIN;
+		setplain(dsc, "value", val);
+		setplain(dsc, "writable", mkbool(1));
+		setplain(dsc, "enumerable", mkbool(1));
+		setplain(dsc, "configurable", mkbool(1));
+		if(A.tag == JsRead->VOBJ &&
+		   A.o.nkind == OK_PROXY){
+			defok = 1;
+			proxy_define(A, key, dsc, mkobj(dsc));
+			if(defok == 0)
+				typethrow("cannot define property");
+		}else if(A.tag == JsRead->VOBJ){
+			if(defpropobj(A.o, key, dsc) == 0)
+				typethrow("cannot define property");
+		}else if(A.tag == JsRead->VFUNC){
+			if(defpropfun(A.f, key, dsc) == 0)
+				typethrow("cannot define property");
+		}else
+			typethrow("cannot define property");
+	}
+	curk++;
+	setplain(S, "@@curk", mkint(curk));
+	amode := int numval(getplain(S, "@@amode"));
+	if(amode == 0){
+		ln := int numval(getplain(S, "@@len"));
+		if(curk >= ln){
+			setplain(S, "@@doneiter", mkint(1));
+			afl_finish(S);
+			return;
+		}
+		items := getplain(S, "@@items");
+		nv2 := getprop(items, sys->sprint("%d", curk));
+		afl_await(g, rr, S, nv2, N_FA_VAL);
+		return;
+	}
+	ait := getplain(S, "@@ait");
+	nv := getplain(S, "@@nv");
+	if(amode == 1){
+		res := callv(g, rr, nv, ait, nil);
+		if(isobjv(res) == 0)
+			typethrow("iterator result is not an object");
+		if(truthy(getprop(res, "done"))){
+			setplain(S, "@@doneiter", mkint(1));
+			afl_finish(S);
+			return;
+		}
+		iv := getprop(res, "value");
+		afl_await(g, rr, S, iv, N_FA_VAL);
+		return;
+	}
+	res2 := callv(g, rr, nv, ait, nil);
+	afl_await(g, rr, S, res2, N_FA_ANEXT);
+}
+
+afl_item(g: ref G, rr: ref JsRead->R, S: ref JsRead->Obj,
+	val: JsRead->V)
+{
+	if(truthy(getplain(S, "@@mapping")) != 0){
+		cb := getplain(S, "@@map");
+		tv := getplain(S, "@@this");
+		k := int numval(getplain(S, "@@curk"));
+		two := array[2] of JsRead->V;
+		two[0] = val;
+		two[1] = mkint(k);
+		mv := callv(g, rr, cb, tv, two);
+		afl_await(g, rr, S, mv, N_FA_ASTEP);
+		return;
+	}
+	afl_store(g, rr, S, val);
+}
+
+afl_anext(g: ref G, rr: ref JsRead->R, S: ref JsRead->Obj,
+	res: JsRead->V)
+{
+	if(isobjv(res) == 0)
+		typethrow("iterator result is not an object");
+	if(truthy(getprop(res, "done"))){
+		setplain(S, "@@doneiter", mkint(1));
+		afl_finish(S);
+		return;
+	}
+	val := getprop(res, "value");
+	if(truthy(getplain(S, "@@mapping")) != 0){
+		cb := getplain(S, "@@map");
+		tv := getplain(S, "@@this");
+		k := int numval(getplain(S, "@@curk"));
+		two := array[2] of JsRead->V;
+		two[0] = val;
+		two[1] = mkint(k);
+		mv := callv(g, rr, cb, tv, two);
+		afl_await(g, rr, S, mv, N_FA_ASTEP);
+		return;
+	}
+	afl_store(g, rr, S, val);
+}
+
+afl_start(g: ref G, rr: ref JsRead->R, recv: JsRead->V,
+	argv: array of JsRead->V): JsRead->V
+{
+	p := newpromise();
+	S := ref JsRead->Obj;
+	S.nkind = OK_PLAIN;
+	setplain(S, "@@p", p);
+	setplain(S, "@@curk", mkint(0));
+	setplain(S, "@@mapping", mkbool(0));
+	setplain(S, "@@map", mkundef());
+	setplain(S, "@@this", mkundef());
+	setplain(S, "@@A", mkundef());
+	setplain(S, "@@out", mkundef());
+	setplain(S, "@@amode", mkint(0));
+	setplain(S, "@@doneiter", mkint(0));
+	setplain(S, "@@ait", mkundef());
+	setplain(S, "@@nv", mkundef());
+	setplain(S, "@@items", mkundef());
+	setplain(S, "@@len", mkint(0));
+	{
+		items := argat(argv, 0);
+		mf := argat(argv, 1);
+		if(mf.tag != JsRead->VUNDEF){
+			if(callable(mf) == 0)
+				typethrow("mapfn is not callable");
+			setplain(S, "@@mapping", mkbool(1));
+			setplain(S, "@@map", mf);
+		}
+		tv := argat(argv, 2);
+		setplain(S, "@@this", tv);
+		if(items.tag == JsRead->VUNDEF ||
+		   items.tag == JsRead->VNULL)
+			typethrow("asyncItems is not an object");
+		itbox := items;
+		if(items.tag != JsRead->VOBJ &&
+		   items.tag != JsRead->VFUNC &&
+		   items.tag != VNATIVE)
+			itbox = mkboxprim(items);
+		amode := 0;
+		hasit := 0;
+		av := getprop(itbox, "@@asyncIterator");
+		if(av.tag != JsRead->VUNDEF && av.tag != JsRead->VNULL){
+			if(callable(av) == 0)
+				typethrow("@@asyncIterator is not callable");
+			it := callv(g, rr, av, itbox, nil);
+			if(isobjv(it) == 0)
+				typethrow("iterator is not an object");
+			nv := getprop(it, "next");
+			if(callable(nv) == 0)
+				typethrow("next is not callable");
+			setplain(S, "@@ait", it);
+			setplain(S, "@@nv", nv);
+			setplain(S, "@@amode", mkint(2));
+			amode = 2;
+			hasit = 1;
+		}
+		if(hasit == 0){
+			iv := getprop(itbox, "@@iterator");
+			if(iv.tag != JsRead->VUNDEF &&
+			   iv.tag != JsRead->VNULL){
+				if(callable(iv) == 0)
+					typethrow("@@iterator is not callable");
+				it := callv(g, rr, iv, itbox, nil);
+				if(isobjv(it) == 0)
+					typethrow("iterator is not an object");
+				nv := getprop(it, "next");
+				if(callable(nv) == 0)
+					typethrow("next is not callable");
+				setplain(S, "@@ait", it);
+				setplain(S, "@@nv", nv);
+				setplain(S, "@@amode", mkint(1));
+				amode = 1;
+			}else{
+				lv := getprop(itbox, "length");
+				x := numval(toprim(g, rr, lv, "number"));
+				n := 0;
+				if(isnanx(x) || x <= 0.0)
+					n = 0;
+				else if(isinfx(x) || x > 4294967295.0)
+					errthrow(E_RANGE, "Invalid array length");
+				else
+					n = truncr(x);
+				setplain(S, "@@len", mkint(n));
+				setplain(S, "@@items", itbox);
+				setplain(S, "@@amode", mkint(0));
+			}
+		}
+		ctor := recv;
+		if(isctorv(recv) == 0)
+			ctor = getg(curg, "Array");
+		setplain(S, "@@ctor", ctor);
+		if(!(ctor.tag == VNATIVE && ctor.b == N_ARRAY_CTOR)){
+			rv: JsRead->V;
+			if(amode == 0){
+				av1 := array[1] of JsRead->V;
+				av1[0] = mkint(int numval(getplain(S,
+					"@@len")));
+				rv = constructv(g, rr, ctor, mkundef(), av1);
+			}else
+				rv = constructv(g, rr, ctor, mkundef(),
+					nil);
+			if(isobjv(rv) == 0)
+				typethrow("constructor result is not an object");
+			setplain(S, "@@A", rv);
+		}else
+			setplain(S, "@@out", mkobj(newlist()));
+		if(amode == 2){
+			res2 := callv(g, rr, getplain(S, "@@nv"),
+				getplain(S, "@@ait"), nil);
+			afl_await(g, rr, S, res2, N_FA_ANEXT);
+		}else if(amode == 1){
+			res := callv(g, rr, getplain(S, "@@nv"),
+				getplain(S, "@@ait"), nil);
+			if(isobjv(res) == 0)
+				typethrow("iterator result is not an object");
+			if(truthy(getprop(res, "done"))){
+				setplain(S, "@@doneiter", mkint(1));
+				afl_finish(S);
+			}else{
+				iv := getprop(res, "value");
+				afl_await(g, rr, S, iv, N_FA_VAL);
+			}
+		}else{
+			ln := int numval(getplain(S, "@@len"));
+			if(ln == 0){
+				setplain(S, "@@doneiter", mkint(1));
+				afl_finish(S);
+			}else{
+				iv2 := getprop(itbox, "0");
+				afl_await(g, rr, S, iv2, N_FA_VAL);
+			}
+		}
+	} exception ex {
+	"js: throw" =>
+		ev := throwval;
+		throwval.tag = JsRead->VUNDEF;
+		afl_fail(S, ev);
+	"*" =>
+		raise ex;
+	}
+	return p;
+}
+
+afl_handle(g: ref G, rr: ref JsRead->R, id: int,
+	recv: JsRead->V, argv: array of JsRead->V): JsRead->V
+{
+	if(recv.tag != JsRead->VOBJ)
+		return mkundef();
+	S := recv.o;
+	{
+		if(id == N_FA_VAL)
+			afl_item(g, rr, S, argat(argv, 0));
+		else if(id == N_FA_ASTEP)
+			afl_store(g, rr, S, argat(argv, 0));
+		else if(id == N_FA_ANEXT)
+			afl_anext(g, rr, S, argat(argv, 0));
+		else if(id == N_FA_REJ)
+			afl_fail(S, argat(argv, 0));
+	} exception ex {
+	"js: throw" =>
+		ev2 := throwval;
+		throwval.tag = JsRead->VUNDEF;
+		afl_fail(S, ev2);
+	"*" =>
+		raise ex;
+	}
+	return mkundef();
+}
+
 fa_finish(S: ref JsRead->Obj)
 {
 	outv := getplain(S, "@@out");
@@ -31952,6 +32282,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		return mkbool(0);
 	}
 	if(id == N_SYM_TOSTRING || id == N_SYM_VALUEOF || id == N_SYM_DESC){
+		if(recv.tag == JsRead->VOBJ && recv.o.nkind == OK_BOX &&
+		   recv.o.pval.tag == JsRead->VOBJ &&
+		   recv.o.pval.o.nkind == OK_SYMBOL)
+			recv = recv.o.pval;
 		if(recv.tag != JsRead->VOBJ || recv.o.nkind != OK_SYMBOL)
 			typethrow("not a symbol");
 		if(id == N_SYM_VALUEOF)
@@ -33004,7 +33338,11 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 	}
 	if(id == N_SPECIES_GET)
 		return recv;
-	if(id == N_ARR_FROMASYNC){
+	if(id == N_ARR_FROMASYNC)
+		return afl_start(g, rr, recv, argv);
+	if(id >= N_FA_STEP && id <= N_FA_ASTEP)
+		return afl_handle(g, rr, id, recv, argv);
+	if(0){
 		items := argat(argv, 0);
 		mf := mkundef();
 		if(argv != nil && len argv >= 2 &&
@@ -42827,6 +43165,9 @@ mkboxprim(v: JsRead->V): JsRead->V
 		o.proto = strproto;
 	else if(v.tag == JsRead->VBIG && bigproto != nil)
 		o.proto = bigproto;
+	else if(v.tag == JsRead->VOBJ &&
+	        v.o.nkind == OK_SYMBOL && symproto != nil)
+		o.proto = symproto;
 	return mkobj(o);
 }
 
@@ -46637,7 +46978,9 @@ run(g: ref G, rr: ref JsRead->R, f: ref JsRead->Func, args: array of JsRead->V,
 			recv = mkobj(curgobj);
 		else if(recv.tag == JsRead->VINT || recv.tag == JsRead->VREAL ||
 		   recv.tag == JsRead->VSTR || recv.tag == JsRead->VBOOL ||
-		   recv.tag == JsRead->VBIG)
+		   recv.tag == JsRead->VBIG ||
+		   (recv.tag == JsRead->VOBJ &&
+		    recv.o.nkind == OK_SYMBOL))
 			recv = mkboxprim(recv);
 	}
 	if(isgen(f))
