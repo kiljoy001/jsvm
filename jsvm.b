@@ -12803,26 +12803,43 @@ tdaddpdt(o: ref JsRead->Obj, r: ref Dur, sg: int): ref JsRead->Obj
 	months := sg * int (r.y * big 12 + r.mo);
 	(ny, nm, nd) := tdaddmonths(o.ty, o.tm, o.td, months);
 	day0 := daysfrom(ny, nm, nd) + sg * int (r.w * big 7 + r.d);
-	daylen := big 86400000000000;
-	base := big day0 * daylen +
-		big ((o.th * 3600 + o.tmi * 60 + o.ts)) * big 1000000000 +
-		big (o.tms * 1000000 + o.tus * 1000 + o.tns);
-	delta := ((r.h * big 3600 + r.mi * big 60 + r.s) * big 1000000000 +
-		(r.ms * big 1000000 + r.us * big 1000 + r.ns)) * big sg;
-	tot := base + delta;
-	fd := tot / daylen;
-	rem := tot - fd * daylen;
-	if(rem < big 0){
-		fd--;
-		rem += daylen;
+	# seconds plus a nanosecond remainder: a date near the representable
+	# limit does not fit in int64 nanoseconds
+	bsec := (big day0) * (big 86400);
+	bsec = bsec + (big o.th) * (big 3600);
+	bsec = bsec + (big o.tmi) * (big 60);
+	bsec = bsec + (big o.ts);
+	bns := (big o.tms) * (big 1000000);
+	bns = bns + (big o.tus) * (big 1000);
+	bns = bns + (big o.tns);
+	dsec := r.h * (big 3600);
+	dsec = dsec + r.mi * (big 60);
+	dsec = dsec + r.s;
+	dsec = dsec * (big sg);
+	dns := r.ms * (big 1000000);
+	dns = dns + r.us * (big 1000);
+	dns = dns + r.ns;
+	dns = dns * (big sg);
+	tsec := bsec + dsec;
+	tns := bns + dns;
+	while(tns < big 0){
+		tns = tns + big 1000000000;
+		tsec = tsec - big 1;
 	}
+	while(tns >= big 1000000000){
+		tns = tns - big 1000000000;
+		tsec = tsec + big 1;
+	}
+	fd := tfloorb(tsec, big 86400);
+	remsec := tsec - fd * (big 86400);
+	if(fd > big 2147483647 || fd < -big 2147483647)
+		errthrow(E_RANGE, "datetime out of range");
 	(fy, fm, fdd) := civilfrom(int fd);
-	h := int (rem / big 3600000000000);
-	rem = rem - big h * big 3600000000000;
-	mi := int (rem / big 60000000000);
-	rem = rem - big mi * big 60000000000;
-	se := int (rem / big 1000000000);
-	frac := int (rem - big se * big 1000000000);
+	h := int (remsec / (big 3600));
+	remsec = remsec - (big h) * (big 3600);
+	mi := int (remsec / (big 60));
+	se := int (remsec - (big mi) * (big 60));
+	frac := int tns;
 	o2 := tdnew(TD_DATETIME);
 	o2.ty = fy; o2.tm = fm; o2.td = fdd;
 	o2.th = h; o2.tmi = mi; o2.ts = se;
@@ -19829,26 +19846,43 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				(ny, nm, nd) = tdaddmonths(o.ty, o.tm, o.td, months);
 			}
 			day0 := daysfrom(ny, nm, nd) + sg * int (r.w * big 7 + r.d);
-			daylen := big 86400000000000;
-			base := big day0 * daylen +
-				big ((o.th * 3600 + o.tmi * 60 + o.ts)) * big 1000000000 +
-				big (o.tms * 1000000 + o.tus * 1000 + o.tns);
-			delta := ((r.h * big 3600 + r.mi * big 60 + r.s) * big 1000000000 +
-				(r.ms * big 1000000 + r.us * big 1000 + r.ns)) * big sg;
-			tot := base + delta;
-			fd := tot / daylen;
-			rem := tot - fd * daylen;
-			if(rem < big 0){
-				fd--;
-				rem += daylen;
+			# work in seconds plus a nanosecond remainder: a day count
+			# near the representable limit does not fit in int64 ns
+			bsec := (big day0) * (big 86400);
+			bsec = bsec + (big o.th) * (big 3600);
+			bsec = bsec + (big o.tmi) * (big 60);
+			bsec = bsec + (big o.ts);
+			bns := (big o.tms) * (big 1000000);
+			bns = bns + (big o.tus) * (big 1000);
+			bns = bns + (big o.tns);
+			dsec := r.h * (big 3600);
+			dsec = dsec + r.mi * (big 60);
+			dsec = dsec + r.s;
+			dsec = dsec * (big sg);
+			dns := r.ms * (big 1000000);
+			dns = dns + r.us * (big 1000);
+			dns = dns + r.ns;
+			dns = dns * (big sg);
+			tsec := bsec + dsec;
+			tns := bns + dns;
+			while(tns < big 0){
+				tns = tns + big 1000000000;
+				tsec = tsec - big 1;
 			}
+			while(tns >= big 1000000000){
+				tns = tns - big 1000000000;
+				tsec = tsec + big 1;
+			}
+			fd := tfloorb(tsec, big 86400);
+			remsec := tsec - fd * big 86400;
+			if(fd > big 2147483647 || fd < -big 2147483647)
+				errthrow(E_RANGE, "datetime out of range");
 			(fy, fm, fdd) := civilfrom(int fd);
-			h := int (rem / big 3600000000000);
-			rem = rem - big h * big 3600000000000;
-			mi := int (rem / big 60000000000);
-			rem = rem - big mi * big 60000000000;
-			se := int (rem / big 1000000000);
-			frac := int (rem - big se * big 1000000000);
+			h := int (remsec / big 3600);
+			remsec = remsec - big h * big 3600;
+			mi := int (remsec / big 60);
+			se := int (remsec - big mi * big 60);
+			frac := int tns;
 			if(!tdvalidpdt(fy, fm, fdd, h, mi, se,
 			   frac / 1000000, frac / 1000 % 1000, frac % 1000))
 				errthrow(E_RANGE, "datetime out of range");
@@ -21095,7 +21129,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(!tdvalid(1972, mo, d)){
 				if(tdreject != 0)
 					errthrow(E_RANGE, "invalid month-day");
-				(cmo, cd, czz) := tdclampdate(1972, mo, d);
+				(cy0, cmo, cd) := tdclampdate(1972, mo, d);
 				mo = cmo; d = cd;
 			}
 			o := tdnew(TD_PMD);
@@ -21888,6 +21922,23 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				(ny, nm, nd) = tdaddmonths(o.ty, o.tm, o.td, months);
 			}
 			days := daysfrom(ny, nm, nd) + sg * int (r.w * big 7 + r.d);
+			# the time part is balanced into whole days (floor), which
+			# move the date even when no calendar unit is present
+			iw := wbmulbig(wbfrombig(r.h), big 3600000000000);
+			iw = wbadd(iw, wbmulbig(wbfrombig(r.mi),
+				big 60000000000), 0);
+			iw = wbadd(iw, wbmulbig(wbfrombig(r.s),
+				big 1000000000), 0);
+			iw = wbadd(iw, wbmulbig(wbfrombig(r.ms),
+				big 1000000), 0);
+			iw = wbadd(iw, wbmulbig(wbfrombig(r.us),
+				big 1000), 0);
+			iw = wbadd(iw, wbfrombig(r.ns), 0);
+			(its, itn) := wb2ep(iw);
+			tdays := tfloorb(its, big 86400);
+			if(tdays >= big 2147483647 || tdays <= -big 2147483647)
+				errthrow(E_RANGE, "date out of range");
+			days = days + sg * int tdays;
 			(fy, fm, fd) := civilfrom(days);
 			if(!tdvalidiso(fy, fm, fd))
 				errthrow(E_RANGE, "date out of range");
@@ -22660,7 +22711,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					     rel.o.cls == TD_PDATE)))
 						tdrelparse(rel);
 				}
-				if(!cal){
+				if(!cal && rel.tag == JsRead->VUNDEF){
 					if(da.ovf != 0 && da.wn != nil){
 						if(db.ovf == 0 || db.wn == nil)
 							return mkint(1);
