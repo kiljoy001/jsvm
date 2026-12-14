@@ -75,6 +75,7 @@ N_ARR_TOSORTED, N_ARR_WITH, N_ARR_TOLOCALE, N_ARR_TOSTRING,
 N_STR_SUBSTR, N_STR_AT, N_STR_TRIMSTART, N_STR_TRIMEND, N_STR_LOCALEUP,
 N_STR_LOCALELOW, N_STR_LOCALECMP, N_STR_NORMALIZE, N_STR_SEARCH, N_STR_MATCH,
 N_STR_REPLACEALL, N_STR_MATCHALL, N_STR_RAW, N_STR_CODEPOINT, N_STR_FROMCODEPOINT,
+N_STR_ISWELL, N_STR_TOWELL,
 N_DATE_TZOFF, N_DATE_GETYEAR, N_DATE_SETTIME, N_DATE_UTCSTR, N_DATE_DATESTR,
 N_DATE_TIMESTR, N_DATE_LOCALESTR, N_DATE_TOPRIM,
 N_SYM_FOR, N_SYM_KEYFOR, N_OBJ_HASOWN, N_OBJ_ISPROTO,
@@ -486,14 +487,18 @@ arityof(name: string): int
 	   name == "revocable" || name == "slice" || name == "splice" ||
 	   name == "copyWithin" || name == "toSpliced" ||
 	   name == "with" || name == "substring" || name == "substr" ||
-	   name == "replace" || name == "replaceAll")
+	   name == "split" || name == "replace" || name == "replaceAll")
 		return 2;
 	if(name == "pop" || name == "reverse" || name == "shift" ||
 	   name == "toReversed" || name == "flat" || name == "keys" ||
 	   name == "values" || name == "entries" ||
 	   name == "toLocaleString" || name == "toString" ||
 	   name == "transfer" || name == "transferToFixedLength" ||
-	   name == "normalize" || name == "trimStart" || name == "trimEnd" ||
+	   name == "normalize" || name == "trim" ||
+	   name == "toUpperCase" || name == "toLowerCase" ||
+	   name == "toLocaleUpperCase" || name == "toLocaleLowerCase" ||
+	   name == "isWellFormed" || name == "toWellFormed" ||
+	   name == "trimStart" || name == "trimEnd" ||
 	   name == "trimLeft" || name == "trimRight" || name == "of" ||
 	   name == "big" || name == "blink" || name == "bold" ||
 	   name == "fixed" || name == "italics" || name == "small" ||
@@ -3124,6 +3129,8 @@ getprop(v: JsRead->V, name: string): JsRead->V
 		if(pv0.tag != JsRead->VUNDEF)
 			return pv0;
 		if(v.o.pval.tag == JsRead->VSTR){
+			if(name == "length")
+				return mkint(len v.o.pval.s);
 			bi := arrayname(name);
 			if(bi >= 0 && bi < len v.o.pval.s)
 				return mkstr(v.o.pval.s[bi:bi+1]);
@@ -3997,6 +4004,8 @@ getprop(v: JsRead->V, name: string): JsRead->V
 				return mkundef();
 			typethrow("callee is not accessible");
 		}
+		if(o.tstr == "@@args" && name == "toString")
+			return nat(name, N_OBJ_TOSTRING);
 		# consult Array.prototype so own overrides take effect
 		if(o.takind == 0 && arrproto != nil &&
 		   hasplain(arrproto, name)){
@@ -4221,6 +4230,9 @@ getprop(v: JsRead->V, name: string): JsRead->V
 			pv9 := protochainget(o.proto, name, v);
 			if(pv9.tag != JsRead->VUNDEF)
 				return pv9;
+			if(regexproto != nil &&
+			   hasplain(regexproto, name))
+				return mkundef();
 		}
 		if(name == "source")
 			return mkstr(o.boxed);
@@ -4252,16 +4264,21 @@ getprop(v: JsRead->V, name: string): JsRead->V
 			return nat(name, N_REGEX_EXEC);
 		if(name == "toString")
 			return nat(name, N_REGEX_TOSTRING);
-		if(name == "@@match")
+		if(name == "@@match" &&
+		   (regexproto == nil || hasplain(regexproto, name)))
 			return nat(name, N_REGEX_SYM_MATCH);
-		if(name == "@@replace")
+		if(name == "@@replace" &&
+		   (regexproto == nil || hasplain(regexproto, name)))
 			return nat(name, N_REGEX_SYM_REPLACE);
-		if(name == "@@search")
+		if(name == "@@search" &&
+		   (regexproto == nil || hasplain(regexproto, name)))
 			return nat(name, N_REGEX_SYM_SEARCH);
-		if(name == "@@split")
+		if(name == "@@split" &&
+		   (regexproto == nil || hasplain(regexproto, name)))
 			return nat(name, N_REGEX_SYM_SPLIT);
-			if(name == "@@matchAll")
-				return nat(name, N_REGEX_SYM_MATCHALL);
+		if(name == "@@matchAll" &&
+		   (regexproto == nil || hasplain(regexproto, name)))
+			return nat(name, N_REGEX_SYM_MATCHALL);
 	OK_ABUF =>
 		if(hasplain(o, name)){
 			pv := getplain(o, name);
@@ -6582,6 +6599,63 @@ isregexpv(v: JsRead->V): int
 	return v.tag == JsRead->VOBJ && v.o.nkind == OK_REGEX;
 }
 
+# GetMethod(V, P): undefined/null means absent, other non-callables throw
+getmethsym(v: JsRead->V, name: string): JsRead->V
+{
+	if(v.tag != JsRead->VOBJ && v.tag != JsRead->VFUNC &&
+	   v.tag != VNATIVE)
+		return mkundef();
+	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_SYMBOL)
+		return mkundef();
+	m := getprop(v, name);
+	if(m.tag == JsRead->VUNDEF || m.tag == JsRead->VNULL)
+		return mkundef();
+	if(!callable(m))
+		typethrow(name + " is not a function");
+	return m;
+}
+
+# GetSubstitution with an empty capture list (string searchValue path)
+getsubst1(matched: string, str: string, position: int,
+          repl: string): string
+{
+	out := "";
+	i := 0;
+	while(i < len repl){
+		if(repl[i] != '$'){
+			out += repl[i:i+1];
+			i++;
+			continue;
+		}
+		if(i + 1 >= len repl){
+			out += "$";
+			i++;
+			continue;
+		}
+		c := repl[i+1];
+		if(c == '$'){
+			out += "$";
+			i += 2;
+		}else if(c == '&'){
+			out += matched;
+			i += 2;
+		}else if(c == '`'){
+			out += str[0:position];
+			i += 2;
+		}else if(c == '\''){
+			out += str[position+len matched:];
+			i += 2;
+		}else if(c == '<'){
+			out += "$<";
+			i += 2;
+		}else{
+			out += "$";
+			i++;
+		}
+	}
+	return out;
+}
+
 # searchString for includes/startsWith/endsWith: a RegExp is rejected
 strarg(v: JsRead->V): string
 {
@@ -6630,6 +6704,29 @@ tointarg(v: JsRead->V, def: int): int
 	return truncr(x);
 }
 
+# ToUint32, clamped to the VM's maximum usable array/string length
+touint32arg(v: JsRead->V): int
+{
+	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_SYMBOL)
+		typethrow("Cannot convert a Symbol to a number");
+	x := numval(toprim(curg, currr, v, "number"));
+	if(isnanx(x) || isinfx(x) || x == 0.0)
+		return 0;
+	fl := 0.0;
+	if(mt != nil)
+		fl = mt->floor(x);
+	else if(x >= 0.0)
+		fl = real (int x);
+	else
+		fl = real (int x - 1);
+	m := fl - 4294967296.0 * (mt->floor(fl / 4294967296.0));
+	if(m < 0.0)
+		m += 4294967296.0;
+	if(m > 2147483647.0)
+		return 2147483647;
+	return int m;
+}
+
 # decimal form of a real in the range where JS uses plain notation
 fmtdec(x: real): string
 {
@@ -6651,6 +6748,18 @@ stridx(v: JsRead->V, def: int): int
 	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_SYMBOL)
 		typethrow("Cannot convert a Symbol to a number");
 	return def;
+}
+
+htmlattr(s: string): string
+{
+	out := "";
+	for(i := 0; i < len s; i++){
+		if(s[i] == '"')
+			out += "&quot;";
+		else
+			out += s[i:i+1];
+	}
+	return out;
 }
 
 strmap(s: string, upper: int): string
@@ -19980,8 +20089,12 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return mkstr(recv.o.boxed);
 		return mkstr("");
 	}
-	if(id == N_TRIM)
-		return mkstr(trim(strval(recv)));
+	if(id == N_TRIM){
+		if(recv.tag == JsRead->VUNDEF ||
+		   recv.tag == JsRead->VNULL)
+			typethrow("String.prototype method called on null or undefined");
+		return mkstr(trim(strval(toprim(g, rr, recv, "string"))));
+	}
 	if(id == N_LOG){
 		s := "";
 		if(argv != nil)
@@ -20801,6 +20914,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				else
 					tag = "Object";
 			OK_ITER => tag = "Object";
+			OK_STRPROTO => tag = "String";
 			OK_DATE => tag = "Date";
 			OK_SYMBOL => tag = "Object";
 			OK_DVIEW => tag = "Object";
@@ -28812,22 +28926,20 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		body := strval(toprim(g, rr, recv, "string"));
 		tag := "b";
 		if(id == N_STR_ANCHOR || id == N_STR_LINK){
-			arg := strval(toprim(g, rr, argat(argv, 0), "string"));
-			if(id == N_STR_ANCHOR){
-				if(arg != "")
-					return mkstr("<a name=\"" + arg + "\">" + body + "</a>");
-				return mkstr("<a name=\"undefined\">" + body + "</a>");
-			}
-			if(arg != "")
-				return mkstr("<a href=\"" + arg + "\">" + body + "</a>");
-			return mkstr("<a href=\"undefined\">" + body + "</a>");
+			arg := htmlattr(strval(toprim(g, rr,
+				argat(argv, 0), "string")));
+			if(id == N_STR_ANCHOR)
+				return mkstr("<a name=\"" + arg + "\">" + body + "</a>");
+			return mkstr("<a href=\"" + arg + "\">" + body + "</a>");
 		}
 		if(id == N_STR_FONTCOLOR){
-			arg := strval(toprim(g, rr, argat(argv, 0), "string"));
+			arg := htmlattr(strval(toprim(g, rr,
+				argat(argv, 0), "string")));
 			return mkstr("<font color=\"" + arg + "\">" + body + "</font>");
 		}
 		if(id == N_STR_FONTSIZE){
-			arg := strval(toprim(g, rr, argat(argv, 0), "string"));
+			arg := htmlattr(strval(toprim(g, rr,
+				argat(argv, 0), "string")));
 			return mkstr("<font size=\"" + arg + "\">" + body + "</font>");
 		}
 		if(id == N_STR_BIG)
@@ -29331,6 +29443,185 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return mkstr(out);
 		}
 	}
+	if(id == N_STR_MATCH || id == N_STR_MATCHALL ||
+	   id == N_STR_SEARCH || id == N_STR_SPLIT ||
+	   id == N_STR_REPLACE || id == N_STR_REPLACEALL){
+		if(recv.tag == JsRead->VUNDEF ||
+		   recv.tag == JsRead->VNULL)
+			typethrow("String.prototype method called on null or undefined");
+		av9 := argat(argv, 0);
+		sym9 := "@@match";
+		if(id == N_STR_MATCHALL)
+			sym9 = "@@matchAll";
+		else if(id == N_STR_SEARCH)
+			sym9 = "@@search";
+		else if(id == N_STR_SPLIT)
+			sym9 = "@@split";
+		else if(id == N_STR_REPLACE || id == N_STR_REPLACEALL)
+			sym9 = "@@replace";
+		if(av9.tag != JsRead->VUNDEF &&
+		   av9.tag != JsRead->VNULL &&
+		   av9.tag != JsRead->VSTR &&
+		   !(av9.tag == JsRead->VOBJ &&
+		     av9.o.nkind == OK_SYMBOL)){
+			if(id == N_STR_REPLACEALL && isregexpv(av9) != 0){
+				fl9 := symstr(getprop(av9, "flags"));
+				if(indexof(fl9, "g") < 0)
+					typethrow("replaceAll requires a global RegExp");
+			}
+			m9 := getmethsym(av9, sym9);
+			if(m9.tag != JsRead->VUNDEF){
+				if(id == N_STR_MATCHALL &&
+				   isregexpv(av9) != 0){
+					flv9 := getprop(av9, "flags");
+					if(flv9.tag == JsRead->VUNDEF ||
+					   flv9.tag == JsRead->VNULL)
+						typethrow("flags is not coercible");
+					fl9s := symstr(flv9);
+					if(indexof(fl9s, "g") < 0)
+						typethrow("matchAll requires a global regular expression");
+				}
+				ps9v: JsRead->V;
+				if(id == N_STR_SPLIT || id == N_STR_REPLACE ||
+				   id == N_STR_REPLACEALL)
+					ps9v = recv;
+				else
+					ps9v = mkstr(symstr(recv));
+				if(id == N_STR_MATCH || id == N_STR_SEARCH ||
+				   id == N_STR_MATCHALL){
+					one9 := array[1] of JsRead->V;
+					one9[0] = ps9v;
+					return callv(g, rr, m9, av9, one9);
+				}
+				two9 := array[2] of JsRead->V;
+				two9[0] = ps9v;
+				two9[1] = argat(argv, 1);
+				return callv(g, rr, m9, av9, two9);
+			}
+		}
+		if(id == N_STR_MATCHALL){
+			s9m := symstr(recv);
+			src9m := "";
+			if(av9.tag == JsRead->VOBJ &&
+			   av9.o.nkind == OK_REGEX)
+				src9m = av9.o.boxed;
+			else if(av9.tag != JsRead->VUNDEF)
+				src9m = symstr(av9);
+			rx9m := mkregex(src9m, "g");
+			mm9m := getprop(rx9m, "@@matchAll");
+			if(!callable(mm9m))
+				typethrow("@@matchAll is not a function");
+			one9m := array[1] of JsRead->V;
+			one9m[0] = mkstr(s9m);
+			return callv(g, rr, mm9m, rx9m, one9m);
+		}
+		if(id == N_STR_MATCH || id == N_STR_SEARCH){
+			s9f := symstr(recv);
+			src9f := "";
+			if(av9.tag == JsRead->VOBJ &&
+			   av9.o.nkind == OK_REGEX)
+				src9f = av9.o.boxed;
+			else if(av9.tag != JsRead->VUNDEF)
+				src9f = symstr(av9);
+			rx9f := mkregex(src9f, "");
+			sym9f := "@@match";
+			if(id == N_STR_SEARCH)
+				sym9f = "@@search";
+			mm9f := getprop(rx9f, sym9f);
+			if(!callable(mm9f))
+				typethrow(sym9f + " is not a function");
+			one9f := array[1] of JsRead->V;
+			one9f[0] = mkstr(s9f);
+			return callv(g, rr, mm9f, rx9f, one9f);
+		}
+		if(id == N_STR_REPLACE || id == N_STR_REPLACEALL){
+			s9 := symstr(recv);
+			ss9 := symstr(av9);
+			rv9 := argat(argv, 1);
+			func9 := callable(rv9);
+			rstr9 := "";
+			if(func9 == 0)
+				rstr9 = symstr(rv9);
+			if(id == N_STR_REPLACE){
+				pos9 := indexof(s9, ss9);
+				if(pos9 < 0)
+					return mkstr(s9);
+				rep9 := "";
+				if(func9 != 0){
+					ca9 := array[3] of JsRead->V;
+					ca9[0] = mkstr(ss9);
+					ca9[1] = mkint(pos9);
+					ca9[2] = mkstr(s9);
+					rep9 = symstr(callv(g, rr, rv9,
+						mkundef(), ca9));
+				}else
+					rep9 = getsubst1(ss9, s9, pos9,
+						rstr9);
+				return mkstr(s9[0:pos9] + rep9 +
+					s9[pos9+len ss9:]);
+			}
+			out9 := "";
+			last9 := 0;
+			cur9 := 0;
+			adj9 := len ss9;
+			if(adj9 == 0)
+				adj9 = 1;
+			for(;;){
+				p9 := -1;
+				if(len ss9 == 0){
+					if(cur9 > len s9)
+						break;
+					p9 = cur9;
+				}else{
+					p9 = indexoffrom(s9, ss9, cur9);
+					if(p9 < 0)
+						break;
+				}
+				out9 += s9[last9:p9];
+				rep9b := "";
+				if(func9 != 0){
+					ca9b := array[3] of JsRead->V;
+					ca9b[0] = mkstr(ss9);
+					ca9b[1] = mkint(p9);
+					ca9b[2] = mkstr(s9);
+					rep9b = symstr(callv(g, rr, rv9,
+						mkundef(), ca9b));
+				}else
+					rep9b = getsubst1(ss9, s9, p9,
+						rstr9);
+				out9 += rep9b;
+				last9 = p9 + len ss9;
+				cur9 = p9 + adj9;
+				if(len ss9 == 0 && p9 == len s9)
+					break;
+			}
+			out9 += s9[last9:];
+			return mkstr(out9);
+		}
+	}
+	if(id == N_STR_TOSTRING){
+		if(recv.tag == JsRead->VSTR)
+			return mkstr(recv.s);
+		if(recv.tag == JsRead->VOBJ &&
+		   recv.o.nkind == OK_STRPROTO)
+			return mkstr("");
+		if(recv.tag == JsRead->VOBJ &&
+		   recv.o.nkind == OK_BOX &&
+		   recv.o.pval.tag == JsRead->VSTR)
+			return mkstr(recv.o.pval.s);
+		typethrow("not a String");
+	}
+	if(id == N_STR_ISWELL || id == N_STR_TOWELL){
+		if(recv.tag == JsRead->VUNDEF || recv.tag == JsRead->VNULL)
+			typethrow("String.prototype method called on null or undefined");
+		if(recv.tag == JsRead->VOBJ &&
+		   recv.o.nkind == OK_SYMBOL)
+			typethrow("cannot convert a Symbol to a string");
+		sxw := strval(toprim(g, rr, recv, "string"));
+		if(id == N_STR_ISWELL)
+			return mkbool(1);
+		return mkstr(sxw);
+	}
 	if(id >= N_STR_SUBSTR && id <= N_STR_CODEPOINT){
 		if(recv.tag == JsRead->VUNDEF || recv.tag == JsRead->VNULL)
 			typethrow("String.prototype method called on null or undefined");
@@ -29398,8 +29689,12 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		}
 		if(id == N_STR_SEARCH){
 			sv := argat(argv, 0);
-			if(!rxisrx(sv))
-				sv = mkregex(symstr(sv), "");
+			if(!rxisrx(sv)){
+				sp := "";
+				if(sv.tag != JsRead->VUNDEF)
+					sp = symstr(sv);
+				sv = mkregex(sp, "");
+			}
 			rxparse(sv.o.boxed, sv.o.off);
 			(st, en) := rxfind(sx, 0);
 			if(st < 0) return mkint(-1);
@@ -29591,7 +29886,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				return mkobj(d);
 			}
 			# not a RegExp: RegExpCreate(ToString(regexp))
-			nrx := mkregex(symstr(mv), "");
+			msp := "";
+			if(mv.tag != JsRead->VUNDEF)
+				msp = symstr(mv);
+			nrx := mkregex(msp, "");
 			mone := array[1] of JsRead->V;
 			mone[0] = nrx;
 			return native(N_STR_MATCH, g, rr, recv, mone);
@@ -32121,11 +32419,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		sx := strval(toprim(g, rr, argat(argv, 0), "string"));
 		lim := 2147483647;
 		lv := argat(argv, 1);
-		if(lv.tag != JsRead->VUNDEF){
-			lim = tointarg(lv, 2147483647);
-			if(lim < 0)
-				lim = 2147483647;
-		}
+		if(lv.tag != JsRead->VUNDEF)
+			lim = touint32arg(lv);
 		if(rxfastok(recv)){
 			res9 := rxsplit(sx, recv);
 			if(res9.nelem > lim)
@@ -33174,18 +33469,25 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					lo = 0;
 				if(hi > len s)
 					hi = len s;
-			}else{
-				if(lo < 0)
-					lo = 0;
-				if(hi < 0)
-					hi = 0;
-				if(hi > len s)
-					hi = len s;
+				if(lo > len s)
+					lo = len s;
+				if(hi < lo)
+					hi = lo;
+				return mkstr(s[lo:hi]);
 			}
+			if(lo < 0)
+				lo = 0;
+			if(hi < 0)
+				hi = 0;
 			if(lo > len s)
 				lo = len s;
-			if(hi < lo)
-				hi = lo;
+			if(hi > len s)
+				hi = len s;
+			if(lo > hi){
+				tmp := lo;
+				lo = hi;
+				hi = tmp;
+			}
 			return mkstr(s[lo:hi]);
 		N_STR_UPPER => return mkstr(strmap(s, 1));
 		N_STR_LOWER => return mkstr(strmap(s, 0));
@@ -33224,12 +33526,14 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			rx := numval(toprim(curg, currr, argat(argv, 0), "number"));
 			if(isnanx(rx))
 				return mkstr("");
-			n := int rx;
+			if(isinfx(rx))
+				errthrow(E_RANGE, "Invalid count value");
+			n := truncr(rx);
 			if(n < 0)
 				errthrow(E_RANGE, "Invalid count value");
 			if(n == 0 || s == "")
 				return mkstr("");
-			if(n > 1000000 / len s)
+			if(rx > 1000000.0 || n > 1000000 / len s)
 				errthrow(E_RANGE, "Invalid string length");
 			out := "";
 			for(i := 0; i < n; i++)
@@ -33246,9 +33550,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			lim := 2147483647;
 			if(argv != nil && len argv >= 2 &&
 			   argv[1].tag != JsRead->VUNDEF)
-				lim = tointarg(argv[1], 2147483647);
-			if(lim < 0)
-				lim = 2147483647;
+				lim = touint32arg(argv[1]);
 			if(sepv.tag == JsRead->VUNDEF){
 				# no separator: the whole string, subject to the limit
 				uo := ref JsRead->Obj;
@@ -33328,12 +33630,13 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		N_STR_CHARCODE =>
 			i := tointarg(argat(argv, 0), 0);
 			if(i < 0 || i >= len s)
-				return mkint(0);
+				return mkreal(nanval());
 			return mkint(int s[i]);
 		N_STR_PADSTART or N_STR_PADEND =>
 			n := tointarg(argat(argv, 0), 0);
 			pad := " ";
-			if(argv != nil && len argv >= 2)
+			if(argv != nil && len argv >= 2 &&
+			   argv[1].tag != JsRead->VUNDEF)
 				pad = symstr(argv[1]);
 			if(len s >= n || pad == "")
 				return mkstr(s);
@@ -42866,8 +43169,8 @@ if(root.tag != JsRead->VFUNC){
 	sids := array[] of {N_TRIM, N_STR_TRIMSTART, N_STR_TRIMEND,
 		N_STR_CHARAT, N_STR_CHARCODE, N_STR_INDEXOF,
 		N_STR_LASTINDEXOF, N_STR_SLICE, N_STR_SUBSTRING,
-		N_STR_SUBSTR, N_STR_UPPER, N_STR_LOWER, N_STR_LOCALEUP,
-		N_STR_LOCALELOW, N_STR_SPLIT, N_STR_INCLUDES,
+		N_STR_SUBSTR, N_STR_UPPER, N_STR_LOWER, N_STR_LOCALELOW,
+		N_STR_LOCALEUP, N_STR_SPLIT, N_STR_INCLUDES,
 		N_STR_STARTS, N_STR_ENDS, N_STR_REPEAT, N_STR_CONCAT,
 		N_STR_REPLACE, N_STR_REPLACEALL, N_STR_PADSTART,
 		N_STR_PADEND, N_STR_NORMALIZE, N_STR_SEARCH, N_STR_MATCH,
@@ -42896,6 +43199,10 @@ if(root.tag != JsRead->VFUNC){
 	setplain(strproto, "trimRight", getplain(strproto, "trimEnd"));
 	markhidden(strproto, "trimLeft");
 	markhidden(strproto, "trimRight");
+	setplain(strproto, "isWellFormed",
+		mkn(N_STR_ISWELL, "isWellFormed"));
+	setplain(strproto, "toWellFormed",
+		mkn(N_STR_TOWELL, "toWellFormed"));
 	setplain(strproto, "trimStart", mkn(N_STR_TRIMSTART, "trimStart"));
 	setplain(strproto, "trimEnd", mkn(N_STR_TRIMEND, "trimEnd"));
 	setplain(strproto, "split", mkn(N_STR_SPLIT, "split"));
