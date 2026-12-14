@@ -14043,13 +14043,49 @@ tdaspdt(v: JsRead->V): ref JsRead->Obj
 			o.boxed = tdcalv(v.o);
 			return o;
 		}
-		dobj := tdasdate(v);
-		h := tdobjint(v, "hour", 0);
-		mi := tdobjint(v, "minute", 0);
-		se := tdobjint(v, "second", 0);
-		ms := tdobjint(v, "millisecond", 0);
-		us := tdobjint(v, "microsecond", 0);
-		ns := tdobjint(v, "nanosecond", 0);
+		# PrepareTemporalFields reads the bag once per field in
+		# alphabetical order; copy the converted values into a
+		# scratch object so tdasdate/tdobjint do not read twice
+		tmp := ref JsRead->Obj;
+		tmp.nkind = OK_PLAIN;
+		calv2 := getprop(v, "calendar");
+		tdcheckcal(calv2);
+		if(calv2.tag != JsRead->VUNDEF)
+			setplain(tmp, "calendar", calv2);
+		flds2 := array[] of {"day", "hour", "microsecond",
+			"millisecond", "minute", "month", "monthCode",
+			"nanosecond", "second", "year"};
+		for(fi := 0; fi < len flds2; fi++){
+			fv2 := getprop(v, flds2[fi]);
+			if(fv2.tag == JsRead->VUNDEF)
+				continue;
+			if(flds2[fi] == "monthCode")
+				setplain(tmp, "monthCode",
+					mkstr(tdmcodestr(fv2)));
+			else
+				setplain(tmp, flds2[fi], mkint(tdint(fv2)));
+		}
+		cal0s := "";
+		if(calv2.tag == JsRead->VSTR)
+			cal0s = tdcalcanon(calv2.s);
+		else if(calv2.tag == JsRead->VOBJ)
+			cal0s = tdcalv(calv2.o);
+		if(tdhascaleras(cal0s) != 0){
+			ev2 := getprop(v, "era");
+			if(ev2.tag != JsRead->VUNDEF)
+				setplain(tmp, "era", ev2);
+			eyv2 := getprop(v, "eraYear");
+			if(eyv2.tag != JsRead->VUNDEF)
+				setplain(tmp, "eraYear", mkint(tdint(eyv2)));
+		}
+		tv2 := mkobj(tmp);
+		dobj := tdasdate(tv2);
+		h := tdobjint(tv2, "hour", 0);
+		mi := tdobjint(tv2, "minute", 0);
+		se := tdobjint(tv2, "second", 0);
+		ms := tdobjint(tv2, "millisecond", 0);
+		us := tdobjint(tv2, "microsecond", 0);
+		ns := tdobjint(tv2, "nanosecond", 0);
 		if(h < 0) h = 0; if(h > 24) h = 24;
 		if(mi < 0) mi = 0; if(mi > 59) mi = 59;
 		if(se < 0) se = 0; if(se > 59) se = 59;
@@ -14059,7 +14095,7 @@ tdaspdt(v: JsRead->V): ref JsRead->Obj
 		o := tdnew(TD_DATETIME);
 		o.ty = dobj.ty; o.tm = dobj.tm; o.td = dobj.td;
 		o.th = h; o.tmi = mi; o.ts = se; o.tms = ms; o.tus = us; o.tns = ns;
-		cvp := tdcalinput(v);
+		cvp := cal0s;
 		if(cvp != "")
 			o.boxed = cvp;
 		if(h == 24){
