@@ -1970,33 +1970,686 @@ array_mutator(id: int, recv: JsRead->V, argv: array of JsRead->V): JsRead->V
 	return mkundef();
 }
 
-zip_pad(st: ref JsRead->Obj, i: int): JsRead->V
+zip_keyname(k: JsRead->V): string
 {
-	padl := st.elems[4].o;
-	padit := st.elems[5];
-	pdone := int numval(st.elems[6]);
-	while(i >= padl.nelem && pdone == 0 &&
-	      (padit.tag == JsRead->VOBJ || padit.tag == JsRead->VFUNC)){
-		nv := getprop(padit, "next");
-		if(nv.tag != JsRead->VFUNC && nv.tag != VNATIVE){
-			pdone = 1;
-			break;
-		}
-		res := callv(curg, currr, nv, padit, nil);
-		if(res.tag != JsRead->VOBJ){
-			pdone = 1;
-			break;
-		}
-		if(truthy(getprop(res, "done"))){
-			pdone = 1;
-			break;
-		}
-		listpush(padl, getprop(res, "value"));
+	if(k.tag == JsRead->VOBJ && k.o.nkind == OK_SYMBOL)
+		return k.o.boxed;
+	if(k.tag == JsRead->VSTR)
+		return k.s;
+	return strval(k);
+}
+
+zip_getiterator(v: JsRead->V): JsRead->V
+{
+	m: JsRead->V;
+	it: JsRead->V;
+	nx: JsRead->V;
+	rec: ref JsRead->Obj;
+	m = getprop(v, "@@iterator");
+	if(m.tag == JsRead->VUNDEF || m.tag == JsRead->VNULL)
+		typethrow("not iterable");
+	if(callable(m) == 0)
+		typethrow("iterator method is not callable");
+	it = callv(curg, currr, m, v, nil);
+	if(isobjv(it) == 0)
+		typethrow("iterator method did not return an object");
+	nx = getprop(it, "next");
+	rec = newlist();
+	listpush(rec, it);
+	listpush(rec, nx);
+	listpush(rec, mkbool(1));
+	return mkobj(rec);
+}
+
+zip_flattenable(v: JsRead->V): JsRead->V
+{
+	m: JsRead->V;
+	it: JsRead->V;
+	nx: JsRead->V;
+	rec: ref JsRead->Obj;
+	if(isobjv(v) == 0)
+		typethrow("value is not iterable");
+	m = getprop(v, "@@iterator");
+	if(m.tag == JsRead->VUNDEF || m.tag == JsRead->VNULL)
+		it = v;
+	else{
+		if(callable(m) == 0)
+			typethrow("iterator method is not callable");
+		it = callv(curg, currr, m, v, nil);
+		if(isobjv(it) == 0)
+			typethrow("iterator method did not return an object");
 	}
-	st.elems[6] = mkint(pdone);
-	if(i < padl.nelem)
-		return padl.elems[i];
-	return mkundef();
+	nx = getprop(it, "next");
+	rec = newlist();
+	listpush(rec, it);
+	listpush(rec, nx);
+	listpush(rec, mkbool(1));
+	return mkobj(rec);
+}
+
+zip_steprec(rec: JsRead->V): (JsRead->V, int)
+{
+	it: JsRead->V;
+	nx: JsRead->V;
+	res: JsRead->V;
+	if(rec.tag != JsRead->VOBJ || rec.o.nkind != OK_LIST ||
+	   rec.o.nelem < 2)
+		typethrow("bad iterator record");
+	it = rec.o.elems[0];
+	nx = rec.o.elems[1];
+	if(callable(nx) == 0)
+		typethrow("next is not a function");
+	res = callv(curg, currr, nx, it, nil);
+	if(isobjv(res) == 0)
+		typethrow("iterator result is not an object");
+	if(truthy(getprop(res, "done")))
+		return (mkundef(), 1);
+	return (getprop(res, "value"), 0);
+}
+
+# IteratorStep: call next, validate result, read done but not value
+zip_stepdone(rec: JsRead->V): int
+{
+	it: JsRead->V;
+	nx: JsRead->V;
+	res: JsRead->V;
+	if(rec.tag != JsRead->VOBJ || rec.o.nkind != OK_LIST ||
+	   rec.o.nelem < 2)
+		typethrow("bad iterator record");
+	it = rec.o.elems[0];
+	nx = rec.o.elems[1];
+	if(callable(nx) == 0)
+		typethrow("next is not a function");
+	res = callv(curg, currr, nx, it, nil);
+	if(isobjv(res) == 0)
+		typethrow("iterator result is not an object");
+	if(truthy(getprop(res, "done")))
+		return 1;
+	return 0;
+}
+
+zip_oneclose(it: JsRead->V): (int, JsRead->V)
+{
+	rv: JsRead->V;
+	res: JsRead->V;
+	ev: JsRead->V;
+	{
+		rv = getprop(it, "return");
+		if(rv.tag == JsRead->VUNDEF || rv.tag == JsRead->VNULL)
+			return (0, mkundef());
+		if(callable(rv) == 0)
+			typethrow("return is not a function");
+		res = callv(curg, currr, rv, it, nil);
+		if(isobjv(res) == 0)
+			typethrow("iterator return must return an object");
+		return (0, mkundef());
+	} exception e {
+	"js: throw" =>
+		ev = throwval;
+		throwval.tag = JsRead->VUNDEF;
+		return (1, ev);
+	"*" =>
+		return (1, mkerr(E_ERROR, "iterator close failed"));
+	}
+}
+
+# IteratorCloseAll with a ThrowCompletion: call return on every open
+# iterator in reverse order, ignoring all close errors, keep ex
+zip_discardclose(recs: ref JsRead->Obj)
+{
+	i: int;
+	rec: JsRead->V;
+	it: JsRead->V;
+	rv: JsRead->V;
+	for(i = recs.nelem - 1; i >= 0; i--){
+		rec = recs.elems[i];
+		if(rec.tag != JsRead->VOBJ ||
+		   rec.o.nkind != OK_LIST || rec.o.nelem < 3)
+			continue;
+		if(truthy(rec.o.elems[2]) == 0)
+			continue;
+		rec.o.elems[2] = mkbool(0);
+		it = rec.o.elems[0];
+		{
+			rv = getprop(it, "return");
+			if(rv.tag != JsRead->VUNDEF &&
+			   rv.tag != JsRead->VNULL &&
+			   callable(rv) != 0)
+				callv(curg, currr, rv, it, nil);
+		} exception e {
+		"*" =>
+			throwval.tag = JsRead->VUNDEF;
+		}
+	}
+}
+
+# IteratorCloseAll with a NormalCompletion: the first close error
+# becomes the completion for the remaining iterators and is rethrown
+zip_closeall(recs: ref JsRead->Obj)
+{
+	i: int;
+	rec: JsRead->V;
+	it: JsRead->V;
+	have: int;
+	ev: JsRead->V;
+	err: int;
+	x: JsRead->V;
+	rv: JsRead->V;
+	have = 0;
+	ev = mkundef();
+	for(i = recs.nelem - 1; i >= 0; i--){
+		rec = recs.elems[i];
+		if(rec.tag != JsRead->VOBJ ||
+		   rec.o.nkind != OK_LIST || rec.o.nelem < 3)
+			continue;
+		if(truthy(rec.o.elems[2]) == 0)
+			continue;
+		rec.o.elems[2] = mkbool(0);
+		it = rec.o.elems[0];
+		if(have != 0){
+			{
+				rv = getprop(it, "return");
+				if(rv.tag != JsRead->VUNDEF &&
+				   rv.tag != JsRead->VNULL &&
+				   callable(rv) != 0)
+					callv(curg, currr, rv, it,
+						nil);
+			} exception e {
+			"*" =>
+				throwval.tag = JsRead->VUNDEF;
+			}
+		}else{
+			(err, x) = zip_oneclose(it);
+			if(err != 0){
+				have = 1;
+				ev = x;
+			}
+		}
+	}
+	if(have != 0){
+		throwval = ev;
+		raise "js: throw";
+	}
+}
+
+zip_desc(inp: JsRead->V, keyv: JsRead->V): JsRead->V
+{
+	two := array[2] of JsRead->V;
+	if(inp.tag == JsRead->VOBJ && inp.o.nkind == OK_PROXY)
+		return proxy_desc(inp, propekey(keyv));
+	two[0] = inp;
+	two[1] = keyv;
+	return native(N_OBJ_DESC, curg, currr, mkundef(), two);
+}
+
+zip_create(keyed: int, argv: array of JsRead->V): JsRead->V
+{
+	inp: JsRead->V;
+	mode: int;
+	opts: JsRead->V;
+	mv: JsRead->V;
+	padopt: JsRead->V;
+	recs: ref JsRead->Obj;
+	keys: ref JsRead->Obj;
+	inrec: JsRead->V;
+	val: JsRead->V;
+	dn: int;
+	rec: JsRead->V;
+	tmp: ref JsRead->Obj;
+	allk: ref JsRead->Obj;
+	ki: int;
+	kv: JsRead->V;
+	dsc: JsRead->V;
+	vv: JsRead->V;
+	rec2: JsRead->V;
+	padl: ref JsRead->Obj;
+	n: int;
+	i: int;
+	prec: JsRead->V;
+	using: int;
+	pv: JsRead->V;
+	pd: int;
+	pit: JsRead->V;
+	perr: int;
+	pev: JsRead->V;
+	kv2: JsRead->V;
+	pv2: JsRead->V;
+	st: ref JsRead->Obj;
+	io: ref JsRead->Obj;
+	ev: JsRead->V;
+
+	inp = argat(argv, 0);
+	if(isobjv(inp) == 0)
+		typethrow("iterables must be an object");
+	mode = 0;
+	opts = mkundef();
+	if(argv != nil && len argv >= 2 &&
+	   argv[1].tag != JsRead->VUNDEF){
+		if(isobjv(argv[1]) == 0)
+			typethrow("options must be an object");
+		opts = argv[1];
+	}
+	mv = mkundef();
+	if(opts.tag != JsRead->VUNDEF)
+		mv = getprop(opts, "mode");
+	if(mv.tag != JsRead->VUNDEF){
+		if(mv.tag != JsRead->VSTR)
+			typethrow("invalid mode");
+		if(mv.s == "longest")
+			mode = 1;
+		else if(mv.s == "strict")
+			mode = 2;
+		else if(mv.s != "shortest")
+			typethrow("invalid mode");
+	}
+	padopt = mkundef();
+	if(mode == 1){
+		if(opts.tag != JsRead->VUNDEF)
+			padopt = getprop(opts, "padding");
+		if(padopt.tag != JsRead->VUNDEF &&
+		   isobjv(padopt) == 0)
+			typethrow("padding must be an object");
+	}
+	recs = newlist();
+	keys = newlist();
+	if(keyed == 0){
+		inrec = zip_getiterator(inp);
+		for(;;){
+			{
+				(val, dn) = zip_steprec(inrec);
+			} exception e {
+			"js: throw" =>
+				ev = throwval;
+				throwval.tag = JsRead->VUNDEF;
+				zip_discardclose(recs);
+				throwval = ev;
+				raise "js: throw";
+			"*" =>
+				zip_discardclose(recs);
+				throwval = mkerr(E_ERROR,
+					"zip iteration failed");
+				raise "js: throw";
+			}
+			if(dn != 0)
+				break;
+			{
+				rec = zip_flattenable(val);
+				listpush(recs, rec);
+			} exception e {
+			"js: throw" =>
+				ev = throwval;
+				throwval.tag = JsRead->VUNDEF;
+				tmp = newlist();
+				listpush(tmp, inrec);
+				for(i = 0; i < recs.nelem; i++)
+					listpush(tmp, recs.elems[i]);
+				zip_discardclose(tmp);
+				throwval = ev;
+				raise "js: throw";
+			"*" =>
+				tmp = newlist();
+				listpush(tmp, inrec);
+				for(i = 0; i < recs.nelem; i++)
+					listpush(tmp, recs.elems[i]);
+				zip_discardclose(tmp);
+				throwval = mkerr(E_ERROR,
+					"zip iterator failed");
+				raise "js: throw";
+			}
+		}
+	}else{
+		allk = ownkeysv(inp);
+		for(ki = 0; ki < allk.nelem; ki++){
+			kv = allk.elems[ki];
+			{
+				dsc = zip_desc(inp, kv);
+			} exception e {
+			"js: throw" =>
+				ev = throwval;
+				throwval.tag = JsRead->VUNDEF;
+				zip_discardclose(recs);
+				throwval = ev;
+				raise "js: throw";
+			"*" =>
+				zip_discardclose(recs);
+				throwval = mkerr(E_ERROR,
+					"zip descriptor failed");
+				raise "js: throw";
+			}
+			if(dsc.tag != JsRead->VOBJ ||
+			   truthy(getprop(dsc, "enumerable")) == 0)
+				continue;
+			{
+				vv = getprop(inp, zip_keyname(kv));
+			} exception e {
+			"js: throw" =>
+				ev = throwval;
+				throwval.tag = JsRead->VUNDEF;
+				zip_discardclose(recs);
+				throwval = ev;
+				raise "js: throw";
+			"*" =>
+				zip_discardclose(recs);
+				throwval = mkerr(E_ERROR,
+					"zip value lookup failed");
+				raise "js: throw";
+			}
+			if(vv.tag == JsRead->VUNDEF)
+				continue;
+			{
+				rec2 = zip_flattenable(vv);
+				listpush(keys, kv);
+				listpush(recs, rec2);
+			} exception e {
+			"js: throw" =>
+				ev = throwval;
+				throwval.tag = JsRead->VUNDEF;
+				zip_discardclose(recs);
+				throwval = ev;
+				raise "js: throw";
+			"*" =>
+				zip_discardclose(recs);
+				throwval = mkerr(E_ERROR,
+					"zip iterator setup failed");
+				raise "js: throw";
+			}
+		}
+	}
+	n = recs.nelem;
+	padl = newlist();
+	if(mode == 1){
+		if(padopt.tag == JsRead->VUNDEF){
+			for(i = 0; i < n; i++)
+				listpush(padl, mkundef());
+		}else if(keyed == 0){
+			{
+				prec = zip_getiterator(padopt);
+			} exception e {
+			"js: throw" =>
+				ev = throwval;
+				throwval.tag = JsRead->VUNDEF;
+				zip_discardclose(recs);
+				throwval = ev;
+				raise "js: throw";
+			"*" =>
+				zip_discardclose(recs);
+				throwval = mkerr(E_ERROR,
+					"padding iterator failed");
+				raise "js: throw";
+			}
+			using = 1;
+			for(i = 0; i < n; i++){
+				if(using != 0){
+					{
+						(pv, pd) =
+						    zip_steprec(prec);
+					} exception e {
+					"js: throw" =>
+						ev = throwval;
+						throwval.tag =
+						    JsRead->VUNDEF;
+						zip_discardclose(recs);
+						throwval = ev;
+						raise "js: throw";
+					"*" =>
+						zip_discardclose(recs);
+						throwval = mkerr(
+						    E_ERROR,
+						    "padding step failed");
+						raise "js: throw";
+					}
+					if(pd != 0){
+						using = 0;
+						listpush(padl,
+							mkundef());
+					}else
+						listpush(padl, pv);
+				}else
+					listpush(padl, mkundef());
+			}
+			if(using != 0){
+				pit = prec.o.elems[0];
+				(perr, pev) = zip_oneclose(pit);
+				if(perr != 0){
+					zip_discardclose(recs);
+					throwval = pev;
+					raise "js: throw";
+				}
+			}
+		}else{
+			for(i = 0; i < n; i++){
+				kv2 = keys.elems[i];
+				{
+					pv2 = getprop(padopt,
+						zip_keyname(kv2));
+				} exception e {
+				"js: throw" =>
+					ev = throwval;
+					throwval.tag =
+					    JsRead->VUNDEF;
+					zip_discardclose(recs);
+					throwval = ev;
+					raise "js: throw";
+				"*" =>
+					zip_discardclose(recs);
+					throwval = mkerr(E_ERROR,
+					    "padding lookup failed");
+					raise "js: throw";
+				}
+				listpush(padl, pv2);
+			}
+		}
+	}
+	st = newlist();
+	listpush(st, mkint(mode));
+	listpush(st, mkint(keyed));
+	listpush(st, mkobj(keys));
+	listpush(st, mkobj(recs));
+	listpush(st, mkobj(padl));
+	listpush(st, mkint(0));
+	io = ref JsRead->Obj;
+	io.nkind = OK_ITER;
+	io.etype = 40;
+	io.pval = mkobj(st);
+	io.nelem = n;
+	io.off = 0;
+	if(iterproto != nil)
+		io.proto = iterproto;
+	return mkobj(io);
+}
+
+zip_next0(o: ref JsRead->Obj): JsRead->V
+{
+	st: ref JsRead->Obj;
+	mode: int;
+	keyed: int;
+	keys: ref JsRead->Obj;
+	recs: ref JsRead->Obj;
+	padl: ref JsRead->Obj;
+	n: int;
+	i: int;
+	k: int;
+	vals: ref JsRead->Obj;
+	rec: JsRead->V;
+	val: JsRead->V;
+	dn: int;
+	ev: JsRead->V;
+	rec2: JsRead->V;
+	odn: int;
+	any: int;
+	ao: ref JsRead->Obj;
+	ro: ref JsRead->Obj;
+	valres: JsRead->V;
+
+	st = o.pval.o;
+	mode = int numval(st.elems[0]);
+	keyed = int numval(st.elems[1]);
+	keys = st.elems[2].o;
+	recs = st.elems[3].o;
+	padl = st.elems[4].o;
+	n = recs.nelem;
+	if(n == 0)
+		return mkresult(mkundef(), 1);
+	vals = newlist();
+	for(i = 0; i < n; i++)
+		listpush(vals, mkundef());
+	for(i = 0; i < n; i++){
+		rec = recs.elems[i];
+		if(truthy(rec.o.elems[2]) == 0){
+			if(mode == 1 && i < padl.nelem)
+				vals.elems[i] = padl.elems[i];
+			continue;
+		}
+		{
+			(val, dn) = zip_steprec(rec);
+		} exception e {
+		"js: throw" =>
+			ev = throwval;
+			throwval.tag = JsRead->VUNDEF;
+			rec.o.elems[2] = mkbool(0);
+			zip_discardclose(recs);
+			throwval = ev;
+			raise "js: throw";
+		"*" =>
+			rec.o.elems[2] = mkbool(0);
+			zip_discardclose(recs);
+			throwval = mkerr(E_ERROR, "zip step failed");
+			raise "js: throw";
+		}
+		if(dn == 0){
+			vals.elems[i] = val;
+			continue;
+		}
+		rec.o.elems[2] = mkbool(0);
+		if(mode == 0){
+			zip_closeall(recs);
+			return mkresult(mkundef(), 1);
+		}
+		if(mode == 1){
+			if(i < padl.nelem)
+				vals.elems[i] = padl.elems[i];
+			continue;
+		}
+		if(i != 0){
+			zip_discardclose(recs);
+			throwval = mkerr(E_TYPE,
+				"iterators have different lengths");
+			raise "js: throw";
+		}
+		for(k = 1; k < n; k++){
+			rec2 = recs.elems[k];
+			if(truthy(rec2.o.elems[2]) == 0)
+				continue;
+			{
+				odn = zip_stepdone(rec2);
+			} exception e {
+			"js: throw" =>
+				ev = throwval;
+				throwval.tag = JsRead->VUNDEF;
+				rec2.o.elems[2] = mkbool(0);
+				zip_discardclose(recs);
+				throwval = ev;
+				raise "js: throw";
+			"*" =>
+				rec2.o.elems[2] = mkbool(0);
+				zip_discardclose(recs);
+				throwval = mkerr(E_ERROR,
+					"zip strict step failed");
+				raise "js: throw";
+			}
+			if(odn != 0){
+				rec2.o.elems[2] = mkbool(0);
+				continue;
+			}
+			zip_discardclose(recs);
+			throwval = mkerr(E_TYPE,
+				"iterators have different lengths");
+			raise "js: throw";
+		}
+		return mkresult(mkundef(), 1);
+	}
+	if(mode == 1){
+		any = 0;
+		for(i = 0; i < n; i++)
+			if(truthy(recs.elems[i].o.elems[2]) != 0)
+				any = 1;
+		if(any == 0)
+			return mkresult(mkundef(), 1);
+	}
+	if(keyed != 0){
+		ro = ref JsRead->Obj;
+		ro.nkind = OK_PLAIN;
+		ro.nullproto = 1;
+		for(i = 0; i < n; i++)
+			setplain(ro, zip_keyname(keys.elems[i]),
+				vals.elems[i]);
+		valres = mkobj(ro);
+	}else{
+		ao = newlist();
+		for(i = 0; i < n; i++)
+			listpush(ao, vals.elems[i]);
+		valres = mkobj(ao);
+	}
+	st.elems[5] = mkint(1);
+	return mkresult(valres, 0);
+}
+
+zip_next(o: ref JsRead->Obj): JsRead->V
+{
+	if(o.refkind == 2)
+		typethrow("iterator helper is executing");
+	if(o.refkind == 1)
+		return mkresult(mkundef(), 1);
+	if(o.pval.tag != JsRead->VOBJ ||
+	   o.pval.o.nkind != OK_LIST || o.pval.o.nelem < 6)
+		typethrow("bad zip iterator");
+	o.refkind = 2;
+	rv: JsRead->V;
+	{
+		rv = zip_next0(o);
+	} exception e {
+	"js: throw" =>
+		o.refkind = 1;
+		raise e;
+	"*" =>
+		o.refkind = 1;
+		raise e;
+	}
+	if(truthy(getprop(rv, "done")))
+		o.refkind = 1;
+	else
+		o.refkind = 0;
+	return rv;
+}
+
+zip_return(o: ref JsRead->Obj): JsRead->V
+{
+	if(o.refkind == 2)
+		typethrow("iterator helper is executing");
+	if(o.refkind == 1)
+		return mkresult(mkundef(), 1);
+	if(o.pval.tag != JsRead->VOBJ ||
+	   o.pval.o.nkind != OK_LIST || o.pval.o.nelem < 6)
+		typethrow("bad zip iterator");
+	st := o.pval.o;
+	recs := st.elems[3].o;
+	# suspended-start closes iterators in completed state; suspended-yield
+	# keeps executing state visible during close
+	if(int numval(st.elems[5]) == 0){
+		o.refkind = 1;
+		zip_closeall(recs);
+		return mkresult(mkundef(), 1);
+	}
+	o.refkind = 2;
+	{
+		zip_closeall(recs);
+	} exception e {
+	"*" =>
+		o.refkind = 1;
+		raise e;
+	}
+	o.refkind = 1;
+	return mkresult(mkundef(), 1);
 }
 
 callable(v: JsRead->V): int
@@ -5152,6 +5805,8 @@ getprop(v: JsRead->V, name: string): JsRead->V
 			}
 			if(o.takind != 0)
 				return mkint(talen(o));
+			if(hasplain(o, "@@alen"))
+				return getplain(o, "@@alen");
 			return mkint(o.nelem);
 		}
 		if(o.tstr == "@@args" && name == "callee"){
@@ -6267,10 +6922,14 @@ setprop(v: JsRead->V, name: string, val: JsRead->V)
 			}
 			x := numval(toprim(curg, currr, val, "number"));
 			if(isnanx(x) || x < 0.0 || x > 4294967295.0 ||
-			   x > 1000000.0)
+			   real (big x) != x)
 				errthrow(E_RANGE, "Invalid array length");
-			if(real truncr(x) != x)
-				errthrow(E_RANGE, "Invalid array length");
+			if(x > 1000000.0){
+				setplain(o, "@@alen", mkreal(x));
+				return;
+			}
+			if(hasplain(o, "@@alen"))
+				delprop(mkobj(o), mkstr("@@alen"));
 			n := truncr(x);
 			if(n < o.nelem){
 				stop := n;
@@ -27526,6 +28185,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				typethrow("return is not a function");
 			return callv(g, rr, rv55, o.pval, nil);
 		}
+		if(o.etype == 40)
+			return zip_return(o);
 		if(o.refkind != 0)
 			return mkresult(mkundef(), 1);
 		o.refkind = 1;
@@ -27563,34 +28224,6 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				iterclose(o.pval);
 				return mkresult(mkundef(), 1);
 			}
-		}
-		if(o.etype == 40 && o.pval.tag == JsRead->VOBJ &&
-		   o.pval.o.nkind == OK_LIST &&
-		   len o.pval.o.elems >= 6){
-			# Iterator.zip: IteratorCloseAll over the open iterators
-			# in reverse List order; the first abrupt close wins
-			zst := o.pval.o;
-			zits := zst.elems[2].o;
-			havexv := 0;
-			xval: JsRead->V;
-			xval = mkundef();
-			for(zi := zits.nelem - 1; zi >= 0; zi--){
-				zit := zits.elems[zi];
-				{
-					iterclose(zit);
-				} exception zex {
-				"*" =>
-					if(havexv == 0){
-						havexv = 1;
-						xval = throwval;
-					}
-				}
-			}
-			if(havexv != 0){
-				throwval = xval;
-				raise "js: throw";
-			}
-			return mkresult(mkundef(), 1);
 		}
 		if(o.etype == 41 && o.pval.tag == JsRead->VOBJ){
 			stc2 := o.pval.o;
@@ -27698,62 +28331,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				stc.elems[3] = mkundef();
 			}
 		}
-		if(o.etype == 40){
-			st := o.pval.o;
-			mode := int numval(st.elems[0]);
-			keysl := st.elems[1].o;
-			itsl := st.elems[2].o;
-			donesl := st.elems[3].o;
-			padl := st.elems[4].o;
-			padit := st.elems[5];
-			n := itsl.nelem;
-			if(n == 0)
-				return mkresult(mkundef(), 1);
-			vals := newlist();
-			anydone := 0;
-			alldone := 1;
-			for(i := 0; i < n; i++){
-				vv := mkundef();
-				if(int numval(donesl.elems[i]) != 0){
-					anydone = 1;
-					if(mode == 0)
-						return mkresult(mkundef(), 1);
-					if(mode == 2)
-						typethrow("iterators have different lengths");
-					vv = zip_pad(st, i);
-				}else{
-					nv4 := getprop(itsl.elems[i], "next");
-					res4 := callv(g, rr, nv4,
-						itsl.elems[i], nil);
-					if(res4.tag != JsRead->VOBJ)
-						typethrow("iterator must return an object");
-					if(truthy(getprop(res4, "done"))){
-						donesl.elems[i] = mkint(1);
-						anydone = 1;
-						if(mode == 0)
-							return mkresult(mkundef(), 1);
-						if(mode == 2)
-							typethrow("iterators have different lengths");
-						vv = zip_pad(st, i);
-					}else{
-						alldone = 0;
-						vv = getprop(res4, "value");
-					}
-				}
-				listpush(vals, vv);
-			}
-			if(mode != 0 && alldone && anydone)
-				return mkresult(mkundef(), 1);
-			if(keysl.nelem > 0){
-				ro := ref JsRead->Obj;
-				ro.nkind = OK_PLAIN;
-				for(i := 0; i < vals.nelem && i < keysl.nelem; i++)
-					setplain(ro, strval(keysl.elems[i]),
-						vals.elems[i]);
-				return mkresult(mkobj(ro), 0);
-			}
-			return mkresult(mkobj(vals), 0);
-		}
+		if(o.etype == 40)
+			return zip_next(o);
 		if(o.etype == 30){
 			if(o.off >= len o.boxed)
 				return mkresult(mkundef(), 1);
@@ -35252,126 +35831,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return mkobj(io);
 		}
 		if(id == N_ITER_ZIP || id == N_ITER_ZIPKEYED){
-			inp := argat(argv, 0);
-			if(inp.tag != JsRead->VOBJ &&
-			   inp.tag != JsRead->VFUNC)
-				typethrow("iterables must be an object");
-			mode := 0;
-			padl := newlist();
-			keysl := newlist();
-			padit: JsRead->V;
-			padit = mkundef();
-			if(argv != nil && len argv >= 2 &&
-			   argv[1].tag != JsRead->VUNDEF){
-				if(argv[1].tag != JsRead->VOBJ &&
-				   argv[1].tag != JsRead->VFUNC)
-					typethrow("options must be an object");
-				mv := getprop(argv[1], "mode");
-				if(mv.tag != JsRead->VUNDEF){
-					# mode must be a string; no ToString is performed
-					if(mv.tag != JsRead->VSTR)
-						typethrow("invalid mode");
-					if(mv.s == "longest")
-						mode = 1;
-					else if(mv.s == "strict")
-						mode = 2;
-					else if(mv.s != "shortest")
-						typethrow("invalid mode");
-				}
-				if(mode == 1){
-					pvv := getprop(argv[1], "padding");
-					if(pvv.tag != JsRead->VUNDEF){
-						ivp := getprop(pvv, "@@iterator");
-						if(ivp.tag == JsRead->VFUNC ||
-						   ivp.tag == VNATIVE)
-							padit = callv(g, rr, ivp,
-								pvv, nil);
-						else if(pvv.tag == JsRead->VOBJ &&
-						   (getprop(pvv, "next").tag ==
-						    JsRead->VFUNC ||
-						    getprop(pvv, "next").tag ==
-						    VNATIVE))
-							padit = pvv;
-						else
-							typethrow("padding is not iterable");
-					}
-				}
-			}
-			itsl := newlist();
-			donesl := newlist();
-			if(id == N_ITER_ZIP){
-				iv := getprop(inp, "@@iterator");
-				if(iv.tag != JsRead->VFUNC &&
-				   iv.tag != VNATIVE)
-					typethrow("not iterable");
-				outer := callv(g, rr, iv, inp, nil);
-				for(;;){
-					(xv, dd) := iterstep(outer);
-					if(dd)
-						break;
-					# GetIteratorFlattenable with reject-strings
-					if(xv.tag != JsRead->VOBJ &&
-					   xv.tag != JsRead->VFUNC)
-						typethrow("element is not iterable");
-					iv2 := getprop(xv, "@@iterator");
-					if(iv2.tag != JsRead->VUNDEF &&
-					   iv2.tag != JsRead->VNULL &&
-					   iv2.tag != JsRead->VFUNC &&
-					   iv2.tag != VNATIVE)
-						typethrow("element is not iterable");
-					if(iv2.tag == JsRead->VFUNC ||
-					   iv2.tag == VNATIVE){
-						itv2 := callv(g, rr, iv2, xv, nil);
-						if(isobjv(itv2) == 0)
-							typethrow("iterator is not an object");
-						listpush(itsl, itv2);
-					}else
-						listpush(itsl, xv);
-					listpush(donesl, mkint(0));
-				}
-			}else{
-				if(inp.tag != JsRead->VOBJ)
-					typethrow("argument is not an object");
-				ks := objkeys(inp.o);
-				for(ki := 0; ki < ks.nelem; ki++){
-					kn := strval(ks.elems[ki]);
-					xv2 := getprop(inp, kn);
-					iv3 := getprop(xv2, "@@iterator");
-					listpush(keysl, mkstr(kn));
-					if(iv3.tag != JsRead->VUNDEF &&
-					   iv3.tag != JsRead->VNULL &&
-					   iv3.tag != JsRead->VFUNC &&
-					   iv3.tag != VNATIVE)
-						typethrow("value is not iterable");
-					if(iv3.tag == JsRead->VFUNC ||
-					   iv3.tag == VNATIVE){
-						itv3 := callv(g, rr, iv3,
-							xv2, nil);
-						if(isobjv(itv3) == 0)
-							typethrow("iterator is not an object");
-						listpush(itsl, itv3);
-					}else
-						listpush(itsl, xv2);
-					listpush(donesl, mkint(0));
-				}
-			}
-			st := newlist();
-			listpush(st, mkint(mode));
-			listpush(st, mkobj(keysl));
-			listpush(st, mkobj(itsl));
-			listpush(st, mkobj(donesl));
-			listpush(st, mkobj(padl));
-			listpush(st, padit);
-			listpush(st, mkint(0));
-			ioz := ref JsRead->Obj;
-			ioz.nkind = OK_ITER;
-			ioz.etype = 40;
-			ioz.pval = mkobj(st);
-			ioz.nelem = itsl.nelem;
-			ioz.off = 0;
-			if(iterproto != nil)
-				ioz.proto = iterproto;
-			return mkobj(ioz);
+			kz := 0;
+			if(id == N_ITER_ZIPKEYED)
+				kz = 1;
+			return zip_create(kz, argv);
 		}
 		if(id == N_ITER_TT_GET)
 			return mkstr("Iterator");
@@ -39036,8 +39499,13 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 						setplain(d, "configurable", mkbool(1));
 						return mkobj(d);
 					}
-					setplain(d, "value",
-						mkint(ao.nelem));
+					if(hasplain(ao, "@@alen"))
+						setplain(d, "value",
+							getplain(ao,
+								"@@alen"));
+					else
+						setplain(d, "value",
+							mkint(ao.nelem));
 					setplain(d, "writable", mkbool(
 						(pfget(ao, "@@length") & P_NONWRITE) == 0));
 					setplain(d, "enumerable", mkbool(0));
