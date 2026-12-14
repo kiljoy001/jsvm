@@ -38965,8 +38965,10 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			fr.stk[fr.sp-1] = t;
 		K_DROP =>
 			dv := popv(fr);
+			# dropping the pending catch/enumerator marker retires it
 			if(dv.tag == JsRead->VOBJ && dv.o.nkind == OK_CATCH &&
-			   dv.o.refkind == 0 && fr.ncatch > 0)
+			   fr.ncatch > 0 &&
+			   fr.catchsp[fr.ncatch-1] == fr.sp + 1)
 				fr.ncatch--;
 		* =>
 			vmabort(sys->sprint("js: opcode %d at %d", op, fr.pc - 1));
