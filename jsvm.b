@@ -27273,20 +27273,22 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			# out-of-bounds element writes
 			return mkundef();
 		}
+		# srcLength is the live length of the view
+		slen1 := talen(o);
 		lo := tointarg(argat(argv, 0), 0);
-		hi := o.nelem;
+		hi := slen1;
 		if(argv != nil && len argv >= 2)
-			hi = tointarg(argv[1], o.nelem);
+			hi = tointarg(argv[1], slen1);
 		if(lo < 0)
-			lo += o.nelem;
+			lo += slen1;
 		if(hi < 0)
-			hi += o.nelem;
+			hi += slen1;
 		if(lo < 0)
 			lo = 0;
-		if(lo > o.nelem)
-			lo = o.nelem;
-		if(hi > o.nelem)
-			hi = o.nelem;
+		if(lo > slen1)
+			lo = slen1;
+		if(hi > slen1)
+			hi = slen1;
 		if(hi < lo)
 			hi = lo;
 		if(id == N_TA_SLICE){
@@ -27308,7 +27310,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				tavalidate_force(recv);
 				for(i = 0; i < hi - lo && i < res.o.nelem; i++)
 					res.o.elems[i] = tacoerce(
-						res.o.takind, o.elems[lo+i]);
+						res.o.takind, taelem(o,
+						lo + i));
 				tasynco(res.o);
 				return res;
 			}
@@ -27355,10 +27358,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(res2.tag == JsRead->VOBJ &&
 			   res2.o.nkind == OK_LIST){
 				# the new view may share the source buffer, so fill
-				# it from the source elements and re-encode
+				# it from the source's live elements and re-encode
 				for(i = 0; i < hi - lo &&
 				   i < res2.o.nelem; i++)
-					res2.o.elems[i] = o.elems[lo+i];
+					res2.o.elems[i] = taelem(o, lo + i);
 				tasynco(res2.o);
 			}
 			if(res2.tag != JsRead->VOBJ ||
@@ -28348,6 +28351,27 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return mkobj(no);
 		}
 		if(id == N_ARR_WITH){
+			if(o.takind != 0){
+				# %TypedArray%.prototype.with: validate the index,
+				# coerce the value, then copy the live elements
+				tlenw := talen(o);
+				idxw := tointarg(argat(argv, 0), 0);
+				if(idxw < 0)
+					idxw += tlenw;
+				if(idxw < 0 || idxw >= tlenw)
+					errthrow(E_RANGE, "index out of range");
+				nvw := tacoerce(o.takind,
+					argat(argv, 1));
+				now := newtyped(o.takind, tlenw);
+				for(i = 0; i < tlenw; i++){
+					if(i == idxw)
+						now.elems[i] = nvw;
+					else
+						now.elems[i] = taelem(o, i);
+				}
+				tamkbuf(now);
+				return mkobj(now);
+			}
 			idx := tointarg(argat(argv, 0), 0);
 			if(idx < 0)
 				idx += o.nelem;
@@ -35705,6 +35729,22 @@ newtyped(k: int, n: int): ref JsRead->Obj
 	}
 	o.nelem = n;
 	return o;
+}
+
+# give an owned typed array its own ArrayBuffer encoded from its elements
+tamkbuf(o: ref JsRead->Obj)
+{
+	nb := tabytes(o.takind);
+	bl := o.nelem * nb;
+	b := ref JsRead->Obj;
+	b.nkind = OK_ABUF;
+	b.off = bl; b.nelem = bl; b.etype = bl; b.takind = 0;
+	b.elems = array[bl] of JsRead->V;
+	for(i := 0; i < bl; i++)
+		b.elems[i] = mkint(0);
+	o.pval = mkobj(b);
+	for(i = 0; i < o.nelem; i++)
+		taenc1(b, i * nb, o.takind, o.elems[i]);
 }
 
 filltyped(k: int, src: ref JsRead->Obj): ref JsRead->Obj
