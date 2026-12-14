@@ -2843,6 +2843,89 @@ checkNode(n: ref Node, strict: int): string
 	return "";
 }
 
+# check that every private name use is declared by an enclosing class
+privcontains(env: array of string, en: int, name: string): int
+{
+	for(i := 0; i < en; i++)
+		if(env[i] == name)
+			return 1;
+	return 0;
+}
+
+checkPrivs(n: ref Node, env: array of string, en: int): string
+{
+	if(n == nil)
+		return "";
+	case n.k {
+	NK_PRIVMEMBER =>
+		if(privcontains(env, en, n.s) == 0)
+			return "SyntaxError: private name not declared";
+		return checkPrivs(n.a, env, en);
+	NK_IDENT =>
+		if(len n.s > 1 && n.s[0] == '#' &&
+		   privcontains(env, en, n.s) == 0)
+			return "SyntaxError: private name not declared";
+		return "";
+	NK_CLASSDECL =>
+		return checkPrivs(n.a, env, en);
+	NK_CLASS =>
+		cnt := 0;
+		for(i := 0; i < n.n; i++){
+			e := n.kids[i];
+			if(e != nil && (e.iv & CE_PRIVATE) != 0)
+				cnt++;
+		}
+		nen := en + cnt;
+		nenv := array[nen + 1] of string;
+		for(i = 0; i < en; i++)
+			nenv[i] = env[i];
+		idx := en;
+		for(i = 0; i < n.n; i++){
+			e := n.kids[i];
+			if(e != nil && (e.iv & CE_PRIVATE) != 0){
+				nenv[idx] = e.s;
+				idx++;
+			}
+		}
+		e1 := checkPrivs(n.a, env, en);
+		if(e1 != "")
+			return e1;
+		for(i = 0; i < n.n; i++){
+			e := n.kids[i];
+			if(e == nil)
+				continue;
+			if((e.iv & CE_COMPUTED) != 0){
+				e2 := checkPrivs(e.a, nenv, nen);
+				if(e2 != "")
+					return e2;
+			}
+			e3 := checkPrivs(e.b, nenv, nen);
+			if(e3 != "")
+				return e3;
+		}
+		return "";
+	}
+	e1 := checkPrivs(n.a, env, en);
+	if(e1 != "")
+		return e1;
+	e2 := checkPrivs(n.b, env, en);
+	if(e2 != "")
+		return e2;
+	e3 := checkPrivs(n.c, env, en);
+	if(e3 != "")
+		return e3;
+	e4 := checkPrivs(n.d, env, en);
+	if(e4 != "")
+		return e4;
+	if(n.kids != nil)
+		for(i := 0; i < len n.kids; i++){
+			e5 := checkPrivs(n.kids[i], env, en);
+			if(e5 != "")
+				return e5;
+		}
+	return "";
+}
+
 # ---------------- code generation ----------------
 
 ctrlpush(c: ref CC, isloop: int)
@@ -3087,10 +3170,8 @@ gen(c: ref CC, n: ref Node)
 	NK_LABEL =>
 		gen(c, n.a);
 	NK_SEQ =>
-		for(i := 0; i < n.n; i++){
+		for(i := 0; i < n.n; i++)
 			gen(c, n.kids[i]);
-			if(i + 1 < n.n) emitop(c, "drop");
-		}
 	* =>
 		genExpr(c, n);
 		if(c.retloc >= 0){
@@ -3281,8 +3362,11 @@ genExpr(c: ref CC, n: ref Node)
 		genExpr(c, n.c);
 		patch(c, jend);
 	NK_SEQ =>
-		for(i := 0; i < n.n; i++)
+		for(i := 0; i < n.n; i++){
 			genExpr(c, n.kids[i]);
+			if(i + 1 < n.n)
+				emitop(c, "drop");
+		}
 	* =>
 		c.err = "unsupported expression";
 	}
@@ -5052,6 +5136,9 @@ compile(r: ref JsRead->R, src: string, mode: int,
 	if(mode == 1 && parent != nil && (parent.jsmode & 1) != 0)
 		st = 1;
 	verr := checkNode(prog, st);
+	if(verr != "")
+		return (nil, verr);
+	verr = checkPrivs(prog, nil, 0);
 	if(verr != "")
 		return (nil, verr);
 	c := ccnew(nil);

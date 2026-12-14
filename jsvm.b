@@ -1837,7 +1837,7 @@ array_mutator(id: int, recv: JsRead->V, argv: array of JsRead->V): JsRead->V
 	if(id == N_ARR_REVERSE){
 		for(i = 0; i < n / 2; i++){
 			j = n - 1 - i;
-			iok := tapresent(recv, sys->sprint("%d", i));
+			iok := arrpresenti(recv, i);
 			jok := tapresent(recv, sys->sprint("%d", j));
 			iv := getindex(recv, mkint(i));
 			jv := getindex(recv, mkint(j));
@@ -34507,7 +34507,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			n0 := alenv(recv);
 			for(i = 0; i < n0; i++){
 				if((id == N_ARR_EVERY || id == N_ARR_SOME) &&
-				   !tapresent(recv, sys->sprint("%d", i)))
+				   !arrpresenti(recv, i))
 					continue;
 				three := array[3] of JsRead->V;
 				three[0] = getindex(recv, mkint(i));
@@ -34845,7 +34845,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				# every index with Get
 				if((id == N_ARR_EVERY || id == N_ARR_SOME) &&
 				   (o.takind == 0 || tamethod == 0) &&
-				   !tapresent(recv, sys->sprint("%d", i)))
+				   !arrpresenti(recv, i))
 					continue;
 				three := array[3] of JsRead->V;
 				three[0] = getindex(recv, mkint(i));
@@ -34887,7 +34887,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				if(id == N_ARR_REDUCER)
 					idx = n - 1 - k;
 				if((o.takind == 0 || tamethod == 0) &&
-				   !tapresent(recv, sys->sprint("%d", idx)))
+				   !arrpresenti(recv, idx))
 					continue;
 				vv9 := getindex(recv, mkint(idx));
 				if(!have){
@@ -34929,7 +34929,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			   recv.o.pval.o.tstr == "detached")
 				return mkint(-1);
 			for(i = start; i >= 0; i--){
-				if(!tapresent(recv, sys->sprint("%d", i)))
+				if(!arrpresenti(recv, i))
 					continue;
 				if(seqzero(getindex(recv, mkint(i)), target))
 					return mkint(i);
@@ -35074,7 +35074,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(src < tgt && tgt < src + n){
 				for(i = n - 1; i >= 0; i--){
 					si := src + i;
-					if(tapresent(recv, sys->sprint("%d", si)))
+					if(arrpresenti(recv, si))
 						arrsetthrow(o, tgt + i,
 							getindex(recv,
 							 mkint(si)));
@@ -35084,7 +35084,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			}else{
 				for(i = 0; i < n; i++){
 					si := src + i;
-					if(tapresent(recv, sys->sprint("%d", si)))
+					if(arrpresenti(recv, si))
 						arrsetthrow(o, tgt + i,
 							getindex(recv,
 							 mkint(si)));
@@ -35127,7 +35127,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			# propagate here
 			remv := arrspeciescreate(recv, dc);
 			for(i = 0; i < dc; i++){
-				if(tapresent(recv, sys->sprint("%d", st+i)))
+				if(arrpresenti(recv, st+i))
 					cset(remv, i, getindex(recv,
 						mkint(st+i)));
 				else if(remv.tag == JsRead->VOBJ &&
@@ -41064,7 +41064,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		   (nm == "NaN" || nm == "Infinity" || nm == "undefined"))
 			typethrow("Cannot define global function");
 		if(curgobj != nil && hasplain(curgobj, nm) &&
-		   (pfget(curgobj, nm) & P_NONCONF) != 0)
+		   (pfget(curgobj, nm) & (P_NONCONF | P_NONWRITE)) ==
+		    (P_NONCONF | P_NONWRITE))
 			typethrow("Cannot define global function");
 		return mkundef();
 	}
@@ -42601,7 +42602,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			# live array-like iteration: HasProperty per step
 			n0 := alenv(recv);
 			for(i := 0; i < n0; i++){
-				if(!tapresent(recv, sys->sprint("%d", i)))
+				if(!arrpresenti(recv, i))
 					continue;
 				three := array[3] of JsRead->V;
 				three[0] = getindex(recv, mkint(i));
@@ -42640,7 +42641,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				no0 = arrspeciescreate(orig, 0);
 			k0 := 0;
 			for(i0 := 0; i0 < n0; i0++){
-				if(!tapresent(recv, sys->sprint("%d", i0))){
+				if(!arrpresenti(recv, i0)){
 					if(id == N_ARR_MAP &&
 					   no0.tag == JsRead->VOBJ &&
 					   no0.o.nkind == OK_LIST)
@@ -42683,7 +42684,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				if(st0 < 0)
 					st0 = 0;
 				for(i0 := st0; i0 < n0; i0++){
-					if(!tapresent(recv, sys->sprint("%d", i0)))
+					if(!arrpresenti(recv, i0))
 						continue;
 					if(seqzero(getindex(recv, mkint(i0)),
 					   tg))
@@ -42701,7 +42702,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					st0 = n0 - 1;
 			}
 			for(i0 := st0; i0 >= 0; i0--){
-				if(!tapresent(recv, sys->sprint("%d", i0)))
+				if(!arrpresenti(recv, i0))
 					continue;
 				if(seqzero(getindex(recv, mkint(i0)), tg))
 					return mkint(i0);
@@ -42828,7 +42829,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			   recv.o.pval.o.tstr == "detached")
 				return mkint(-1);
 			for(i = st; i < n; i++){
-				if(!tapresent(recv, sys->sprint("%d", i)))
+				if(!arrpresenti(recv, i))
 					continue;
 				if(seqzero(getindex(recv, mkint(i)), target))
 					return mkint(i);
@@ -42858,7 +42859,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				hi = lo;
 			no := arrspeciescreate(orig, hi - lo);
 			for(i = lo; i < hi; i++){
-				if(!tapresent(recv, sys->sprint("%d", i)))
+				if(!arrpresenti(recv, i))
 					continue;
 				cdefine(no, i - lo,
 					getindex(recv, mkint(i)));
@@ -42870,7 +42871,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(argv != nil && len argv >= 1)
 				for(i = 0; i < n; i++){
 					if((o.takind == 0 || tamethod == 0) &&
-					   !tapresent(recv, sys->sprint("%d", i)))
+					   !arrpresenti(recv, i))
 						continue;
 					three := array[3] of JsRead->V;
 					three[0] = getindex(recv, mkint(i));
@@ -42888,7 +42889,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				no = arrspeciescreate(orig, n);
 			for(i = 0; i < n; i++){
 				if((o.takind == 0 || tamethod == 0) &&
-				   !tapresent(recv, sys->sprint("%d", i))){
+				   !arrpresenti(recv, i)){
 					if(no.tag == JsRead->VOBJ &&
 					   no.o.nkind == OK_LIST)
 						setplain(no.o, holekey(i),
@@ -43100,7 +43101,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			no := arrspeciescreate(orig, 0);
 			k = 0;
 			for(i = 0; i < n; i++){
-				if(!tapresent(recv, sys->sprint("%d", i)))
+				if(!arrpresenti(recv, i))
 					continue;
 				three := array[3] of JsRead->V;
 				three[0] = getindex(recv, mkint(i));
@@ -47410,6 +47411,14 @@ ordinary_set_receiver_block(tv: JsRead->V, name: string,
 				   tacanon(name) != 0){
 					tcq := tacanon(name);
 					ai := arrayname(name);
+					# when the typed array is also the
+					# receiver, TypedArraySetElement still
+					# coerces the value before rejecting the
+					# out-of-range index
+					if(rcv.tag == JsRead->VOBJ &&
+					   rcv.o == q)
+						return ta_set_recv(q, name,
+							val, rcv);
 					if(!(tcq > 0 && ai >= 0 &&
 					   ai < talen(q) &&
 					   tasetok(q, ai) != 0))
@@ -47708,7 +47717,8 @@ hasprop(v: JsRead->V, name: string, depth: int): int
 			    !(len name >= 2 && name[0:2] == "@@" &&
 			      !(len name >= 6 && name[0:6] == "@@sym:"))))
 				return 1;
-			if(v.o.tstr != "@@args" && arrproto != nil &&
+			if(v.o.tstr != "@@args" && v.o != arrproto &&
+			   arrproto != nil &&
 			   hasprop(mkobj(arrproto), name, depth + 1))
 				return 1;
 		}else if(hasplain(v.o, name))
@@ -47766,6 +47776,36 @@ tapresent(v: JsRead->V, name: string): int
 		return i < talen(v.o);
 	}
 	return hasprop(v, name, 0);
+}
+
+# integer-index HasProperty for dense arrays, avoiding per-index strings
+arrpresenti(v: JsRead->V, i: int): int
+{
+	if(i < 0)
+		return 0;
+	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_LIST){
+		o := v.o;
+		if(o.takind != 0){
+			if(o.pval.tag == JsRead->VOBJ &&
+			   o.pval.o.nkind == OK_ABUF &&
+			   o.pval.o.tstr == "detached")
+				return i < o.nelem;
+			return i < talen(o);
+		}
+		if(i < o.nelem && !holeget(o, i))
+			return 1;
+		if(i >= o.nelem && hasplain(o, elemkey(i)))
+			return 1;
+		num := sys->sprint("%d", i);
+		if(o.proto != nil && o.proto != arrproto &&
+		   hasprop(mkobj(o.proto), num, 0))
+			return 1;
+		if(o != arrproto && arrproto != nil &&
+		   hasprop(mkobj(arrproto), num, 0))
+			return 1;
+		return 0;
+	}
+	return hasprop(v, sys->sprint("%d", i), 0);
 }
 
 ownkeysv(v: JsRead->V): ref JsRead->Obj
@@ -50976,11 +51016,32 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 		K_DELETE_VAR =>
 			nm := resolveatom(rr, op32(fr.f.code, fr.pc));
 			fr.pc += 4;
-			if(find(g, nm) >= 0)
-				pushv(fr, mkbool(0));
-			else
-				pushv(fr, mkbool(delprop(
-					mkobj(gobjref()), mkstr(nm))));
+			okd := 1;
+			gid := find(g, nm);
+			if(gid >= 0){
+				if(curgobj != nil && hasplain(curgobj, nm) &&
+				   (pfget(curgobj, nm) & P_NONCONF) != 0)
+					okd = 0;
+				else if(gid < gbase){
+					if(nm == "NaN" || nm == "Infinity" ||
+					   nm == "undefined")
+						okd = 0;
+				}else{
+					isconf := 0;
+					for(ak := 0; ak < len annexgnames; ak++)
+						if(annexgnames[ak] == nm)
+							isconf = 1;
+					if(curgobj != nil &&
+					   hasplain(curgobj, "@@imp:" + nm))
+						isconf = 1;
+					if(isconf == 0)
+						okd = 0;
+				}
+			}
+			if(okd != 0)
+				okd = delprop(mkobj(gobjref()),
+					mkstr(nm));
+			pushv(fr, mkbool(okd));
 		K_GET_VAR_UNDEF =>
 			nm := resolveatom(rr, op32(fr.f.code, fr.pc));
 			fr.pc += 4;
