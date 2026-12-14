@@ -1797,6 +1797,40 @@ arr_sort_generic(g: ref G, rr: ref JsRead->R, recv: JsRead->V,
 	return recv;
 }
 
+arr_splice_rest(recv: JsRead->V, len0: int, st: int, dc: int,
+                ni: int, argv: array of JsRead->V)
+{
+	k: int;
+	srcf: int;
+	dstt: int;
+	if(ni < dc){
+		for(k = st; k < len0 - dc; k++){
+			srcf = k + dc;
+			dstt = k + ni;
+			if(arrpresenti(recv, srcf) != 0)
+				arrsetthrow(recv.o, dstt,
+					getindex(recv, mkint(srcf)));
+			else
+				arrdelthrow(recv.o, dstt);
+		}
+		for(k = len0; k > len0 - dc + ni; k--)
+			arrdelthrow(recv.o, k - 1);
+	}else if(ni > dc){
+		for(k = len0 - dc; k > st; k--){
+			srcf = k + dc - 1;
+			dstt = k + ni - 1;
+			if(arrpresenti(recv, srcf) != 0)
+				arrsetthrow(recv.o, dstt,
+					getindex(recv, mkint(srcf)));
+			else
+				arrdelthrow(recv.o, dstt);
+		}
+	}
+	for(k = 0; k < ni; k++)
+		arrsetthrow(recv.o, st + k, argv[k+2]);
+	arrsetprop(recv, "length", mkint(len0 - dc + ni));
+}
+
 # Array mutators on generic array-like objects (plain objects)
 ismut(id: int): int
 {
@@ -1811,6 +1845,24 @@ ismut(id: int): int
 array_mutator(id: int, recv: JsRead->V, argv: array of JsRead->V): JsRead->V
 {
 	arrmutcheck(recv);
+	if(id == N_ARR_UNSHIFT && (argv == nil || len argv == 0)){
+		xl := numval(toprim(curg, currr,
+			getprop(recv, "length"), "number"));
+		lr: real;
+		if(isnanx(xl) || xl <= 0.0)
+			lr = 0.0;
+		else if(isinfx(xl) || xl > 9007199254740991.0)
+			lr = 9007199254740991.0;
+		else
+			lr = real truncr(xl);
+		lv: JsRead->V;
+		if(lr <= 2147483647.0)
+			lv = mkint(truncr(lr));
+		else
+			lv = mkreal(lr);
+		arrsetprop(recv, "length", lv);
+		return lv;
+	}
 	n := alenv(recv);
 	one := array[1] of JsRead->V;
 	gv: JsRead->V;
@@ -4985,6 +5037,8 @@ getprop(v: JsRead->V, name: string): JsRead->V
 	if(name == "__proto__" &&
 	   (v.tag == JsRead->VOBJ && v.o.nkind != OK_PROXY &&
 	    !hasplain(v.o, "__proto__"))){
+		if(hasplain(v.o, "@@protofn"))
+			return getplain(v.o, "@@protofn");
 		if(v.o.nullproto != 0)
 			return mkundef();
 		if(v.o.proto != nil)
@@ -7200,39 +7254,64 @@ setprop(v: JsRead->V, name: string, val: JsRead->V)
 			lc := real o.nelem;
 			if(hasplain(o, "@@alen"))
 				lc = numval(getplain(o, "@@alen"));
-			if(ln > 1000000.0){
-				setplain(o, "@@alen", mkreal(ln));
-				return;
-			}
-			if(hasplain(o, "@@alen"))
-				delprop(mkobj(o), mkstr("@@alen"));
 			n := truncr(ln);
 			if(ln < lc){
 				stop := n;
 				for(dj := n; dj < o.nelem; dj++){
 					ek9 := elemkey(dj);
 					if(hasplain(o, ek9) &&
-					   (pfget(o, ek9) & P_NONCONF) != 0)
+					   (pfget(o, ek9) & P_NONCONF) != 0 &&
+					   dj + 1 > stop)
 						stop = dj + 1;
 				}
+				for(k9 := 0; k9 < o.nprop; k9++){
+					nm9 := o.props[k9].name;
+					rv9 := arrayindexval(nm9);
+					if(rv9 >= real n &&
+					   (o.props[k9].flags &
+					    P_NONCONF) != 0 &&
+					   rv9 < 4294967295.0){
+						iv9 := truncr(rv9);
+						if(iv9 + 1 > stop)
+							stop = iv9 + 1;
+					}
+				}
+				delhighidxprops(o, real stop);
 				if(stop < o.nelem){
 					o.nelem = stop;
 					drop_elemprops(o, stop);
 				}
+				if(stop > 1000000){
+					setplain(o, "@@alen",
+						mkreal(real stop));
+					if(stop > n){
+						setok = 0;
+						if(curstrict != 0)
+							typethrow("cannot delete a non-configurable element");
+					}
+					return;
+				}
+				if(hasplain(o, "@@alen"))
+					delprop(mkobj(o), mkstr("@@alen"));
+				if(o.nelem < stop){
+					addhole(o, o.nelem, stop);
+					ensure_len(o, stop);
+				}
+				setplain(o, "@@length", mkint(o.nelem));
 				if(stop > n){
-					setplain(o, "@@length",
-						mkint(o.nelem));
 					setok = 0;
 					if(curstrict != 0)
 						typethrow("cannot delete a non-configurable element");
-					return;
 				}
-				delhighidxprops(o, ln);
-				if(o.nelem < n){
-					addhole(o, o.nelem, n);
-					ensure_len(o, n);
-				}
-			}else{
+				return;
+			}
+			if(ln > 1000000.0){
+				setplain(o, "@@alen", mkreal(ln));
+				return;
+			}
+			if(hasplain(o, "@@alen"))
+				delprop(mkobj(o), mkstr("@@alen"));
+			if(o.nelem < n){
 				addhole(o, o.nelem, n);
 				ensure_len(o, n);
 			}
@@ -28230,6 +28309,23 @@ hexval(s: string): int
 	return v;
 }
 
+checkparsyntax(rr: ref JsRead->R, ptxt: string): string
+{
+	if(jc == nil){
+		jc = load JsComp JsComp->PATH;
+		if(jc != nil){
+			e := jc->init();
+			if(e != "")
+				jc = nil;
+		}
+	}
+	if(jc == nil)
+		return "SyntaxError: eval compiler is not available";
+	(nilf, err) := jc->compile(rr,
+		"(function anonymous(" + ptxt + "){})", 0, nil);
+	return err;
+}
+
 doeval(g: ref G, rr: ref JsRead->R, src: string, mode: int,
        recv: JsRead->V): JsRead->V
 {
@@ -29452,64 +29548,82 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		return mkbool(0);
 	}
 	if(id == N_GENF_CTOR){
-		src := "(function anonymous(";
+		ptxt := "";
+		btxt := "";
 		n := 0;
 		if(argv != nil)
 			n = len argv;
 		for(i := 0; i + 1 < n; i++){
 			if(i > 0)
-				src += ",";
-			src += strval(toprim(curg, currr, argv[i], "string"));
+				ptxt += ",";
+			ptxt += strval(toprim(curg, currr, argv[i], "string"));
 		}
-		src += "\n){\n";
 		if(n > 0)
-			src += strval(toprim(curg, currr, argv[n-1], "string"));
-		src += "\n})";
+			btxt = strval(toprim(curg, currr, argv[n-1], "string"));
+		perr := checkparsyntax(rr, ptxt);
+		if(perr != ""){
+			throwval = mkerr(E_SYNTAX, perr);
+			raise "js: throw";
+		}
+		src := "(function(" + ptxt + "\n){\n" + btxt + "\n})";
 		rv := doeval(g, rr, src, 0, mkundef());
 		if(rv.tag != JsRead->VFUNC)
 			typethrow("GeneratorFunction did not return a function");
+		rv.f.name = "anonymous";
 		rv.f.flags = rv.f.flags | (1 << 4);
 		fnsubproto(rv);
 		return rv;
 	}
 	if(id == N_AF_CTOR){
-		src := "(function anonymous(";
+		ptxt := "";
+		btxt := "";
 		n := 0;
 		if(argv != nil)
 			n = len argv;
 		for(i := 0; i + 1 < n; i++){
 			if(i > 0)
-				src += ",";
-			src += strval(toprim(curg, currr, argv[i], "string"));
+				ptxt += ",";
+			ptxt += strval(toprim(curg, currr, argv[i], "string"));
 		}
-		src += "\n){\n";
 		if(n > 0)
-			src += strval(toprim(curg, currr, argv[n-1], "string"));
-		src += "\n})";
+			btxt = strval(toprim(curg, currr, argv[n-1], "string"));
+		perr := checkparsyntax(rr, ptxt);
+		if(perr != ""){
+			throwval = mkerr(E_SYNTAX, perr);
+			raise "js: throw";
+		}
+		src := "(function(" + ptxt + "\n){\n" + btxt + "\n})";
 		rv := doeval(g, rr, src, 0, mkundef());
 		if(rv.tag != JsRead->VFUNC)
 			typethrow("AsyncFunction did not return a function");
+		rv.f.name = "anonymous";
 		rv.f.flags = rv.f.flags | (1 << 5);
 		fnsubproto(rv);
 		return rv;
 	}
 	if(id == N_AGF_CTOR){
-		src := "(function anonymous(";
+		ptxt := "";
+		btxt := "";
 		n := 0;
 		if(argv != nil)
 			n = len argv;
 		for(i := 0; i + 1 < n; i++){
 			if(i > 0)
-				src += ",";
-			src += strval(toprim(curg, currr, argv[i], "string"));
+				ptxt += ",";
+			ptxt += strval(toprim(curg, currr, argv[i], "string"));
 		}
-		src += "\n){\n";
 		if(n > 0)
-			src += strval(toprim(curg, currr, argv[n-1], "string"));
-		src += "\n})";
+			btxt = strval(toprim(curg, currr, argv[n-1], "string"));
+		perr := checkparsyntax(rr, ptxt);
+		if(perr != ""){
+			throwval = mkerr(E_SYNTAX, perr);
+			raise "js: throw";
+		}
+		src := "(function(" + ptxt + "\n){\n" + btxt + "\n})";
 		rv := doeval(g, rr, src, 0, mkundef());
 		if(rv.tag != JsRead->VFUNC)
 			typethrow("AsyncGeneratorFunction did not return a function");
+		rv.f.name = "anonymous";
 		# the in-VM compiler has no generator syntax: compile an
 		# ordinary body and mark the function as an async generator
 		rv.f.flags = rv.f.flags | (1 << 4) | (1 << 5);
@@ -29517,20 +29631,28 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		return rv;
 	}
 	if(id == N_FUNCTION){
-		src := "(function anonymous(";
+		ptxt := "";
+		btxt := "";
 		n := 0;
 		if(argv != nil)
 			n = len argv;
 		for(i := 0; i + 1 < n; i++){
 			if(i > 0)
-				src += ",";
-			src += strval(toprim(curg, currr, argv[i], "string"));
+				ptxt += ",";
+			ptxt += strval(toprim(curg, currr, argv[i], "string"));
 		}
-		src += "\n){\n";
 		if(n > 0)
-			src += strval(toprim(curg, currr, argv[n-1], "string"));
-		src += "\n})";
+			btxt = strval(toprim(curg, currr, argv[n-1], "string"));
+		perr := checkparsyntax(rr, ptxt);
+		if(perr != ""){
+			throwval = mkerr(E_SYNTAX, perr);
+			raise "js: throw";
+		}
+		src := "(function(" + ptxt + "\n){\n" + btxt + "\n})";
 		rvf := doeval(g, rr, src, 0, mkundef());
+		if(rvf.tag != JsRead->VFUNC)
+			typethrow("Function did not return a function");
+		rvf.f.name = "anonymous";
 		fnsubproto(rvf);
 		return rvf;
 	}
@@ -35263,6 +35385,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(o.takind == 0 &&
 			   (pfget(o, "@@length") & P_NONWRITE) != 0)
 				typethrow("attempt to change a readonly array length");
+			oldlen := o.nelem;
 			argc4 := 0;
 			if(argv != nil)
 				argc4 = len argv;
@@ -35273,20 +35396,20 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(argc4 > 2)
 				ni = argc4 - 2;
 			if(st < 0)
-				st += o.nelem;
+				st += oldlen;
 			if(st < 0)
 				st = 0;
-			if(st > o.nelem)
-				st = o.nelem;
+			if(st > oldlen)
+				st = oldlen;
 			dc := 0;
 			if(argc4 == 1)
-				dc = o.nelem - st;
+				dc = oldlen - st;
 			else if(argc4 >= 2){
 				dc = tointarg(argv[1], 0);
 				if(dc < 0)
 					dc = 0;
-				if(dc > o.nelem - st)
-					dc = o.nelem - st;
+				if(dc > oldlen - st)
+					dc = oldlen - st;
 			}
 			# A is created before the element copies; species errors
 			# propagate here
@@ -35300,7 +35423,13 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					setplain(remv.o, holekey(i),
 						mkbool(1));
 			}
-			oldsp := o.nelem;
+			if(o.nelem != oldlen || o.frozen != 0 ||
+			   (pfget(o, "@@length") & P_NONWRITE) != 0){
+				arr_splice_rest(recv, oldlen, st, dc, ni,
+					argv);
+				return remv;
+			}
+			oldsp := oldlen;
 			newn := oldsp - dc + ni;
 			ne := newlist();
 			ensure_len(ne, newn);
@@ -52562,10 +52691,22 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				if(pv.tag == JsRead->VNULL){
 					ov5.o.proto = nil;
 					ov5.o.nullproto = 1;
+					if(hasplain(ov5.o, "@@protofn"))
+						delprop(mkobj(ov5.o),
+							mkstr("@@protofn"));
 				}else if(pv.tag == JsRead->VOBJ &&
 				   pv.o.nkind != OK_SYMBOL){
 					ov5.o.proto = pv.o;
 					ov5.o.nullproto = 0;
+					if(hasplain(ov5.o, "@@protofn"))
+						delprop(mkobj(ov5.o),
+							mkstr("@@protofn"));
+				}else if(pv.tag == JsRead->VFUNC ||
+				   pv.tag == VNATIVE){
+					ov5.o.proto = nil;
+					ov5.o.nullproto = 0;
+					setplain(ov5.o, "@@protofn", pv);
+					markhidden(ov5.o, "@@protofn");
 				}
 			}
 		K_ADD_LOC =>
@@ -52686,13 +52827,19 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			if(mnm == "prototype" && ovm.tag == JsRead->VFUNC)
 				typethrow("Cannot redefine property: prototype");
 			if(mval.tag == JsRead->VFUNC){
-				if((fl2 & 3) == 1)
-					mval.f.name = "get " + dname;
-				else if((fl2 & 3) == 2)
-					mval.f.name = "set " + dname;
-				else
-					mval.f.name = dname;
-				setfprop(mval.f, "@@home", ovm);
+				if((fl2 & 8) != 0){
+					if(mval.f.name == "" &&
+					   (fl2 & 3) == 0)
+						mval.f.name = dname;
+				}else{
+					if((fl2 & 3) == 1)
+						mval.f.name = "get " + dname;
+					else if((fl2 & 3) == 2)
+						mval.f.name = "set " + dname;
+					else
+						mval.f.name = dname;
+					setfprop(mval.f, "@@home", ovm);
+				}
 			}
 			if((fl2 & 3) == 0){
 				if(ovm.tag == JsRead->VFUNC)
