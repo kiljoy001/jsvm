@@ -5750,6 +5750,16 @@ getprop(v: JsRead->V, name: string): JsRead->V
 				typethrow("caller and arguments are not accessible");
 			return mknull();
 		}
+		if(name != "@@species"){
+			svp := getfprop(v.f, "@@super");
+			if(svp.tag == JsRead->VOBJ ||
+			   svp.tag == JsRead->VFUNC ||
+			   svp.tag == VNATIVE){
+				rvp := getprop(svp, name);
+				if(rvp.tag != JsRead->VUNDEF)
+					return rvp;
+			}
+		}
 		# Function.prototype may be patched by the program
 		if(name != "prototype" && funcproto != nil){
 			pp0 := getplain(funcproto, name);
@@ -37632,6 +37642,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		}
 		if(recv.tag == JsRead->VOBJ){
 			o := recv.o;
+			if(o.nkind == OK_BOUND)
+				return getprotoofv(o.pval);
 			if(o == objproto || o.nullproto != 0)
 				return mknull();
 			if(o.proto != nil)
@@ -43930,7 +43942,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				return mkobj(abufproto);
 			}
 			if(o.nkind == OK_BOUND)
-				return mkobj(funcproto);
+				return getprotoofv(o.pval);
 			if(o.nkind == OK_DVIEW){
 				if(o.proto != nil)
 					return mkobj(o.proto);
@@ -53067,7 +53079,7 @@ getprotoofv(cur: JsRead->V): JsRead->V
 		if(o.nullproto != 0 || o == objproto)
 			return mknull();
 		if(o.nkind == OK_BOUND)
-			return mkobj(funcproto);
+			return getprotoofv(o.pval);
 		if(o.proto != nil)
 			return mkobj(o.proto);
 		if(o.nkind == OK_LIST){
@@ -54661,6 +54673,7 @@ reenter(fr: ref Frame, fv: JsRead->V, argv: array of JsRead->V, recv: JsRead->V)
 	fr.argcells = nil;
 	fr.env = fv.env;
 	fr.thisv = recv;
+	curstrict = nf.jsmode & 1;
 	return 1;
 }
 
@@ -54817,16 +54830,48 @@ copy_data_props(tgt: JsRead->V, src: JsRead->V, exc: JsRead->V)
 # super base's prototype chain, but a write lands on the receiver
 superset(base: JsRead->V, name: string, val: JsRead->V, recv: JsRead->V)
 {
-	if(base.tag == JsRead->VFUNC || base.tag == VNATIVE){
-		setprop(base, name, val);
-		return;
-	}
-	if(base.tag != JsRead->VOBJ)
-		typethrow("cannot set property on a primitive value");
-	q := base.o;
-	for(d := 0; d < 512 && q != nil; d++){
-		if(hasplain(q, name)){
-			raw := getplain(q, name);
+	found := 0;
+	nonwrite := 0;
+	if(base.tag == JsRead->VOBJ){
+		q := base.o;
+		for(d := 0; d < 512 && q != nil; d++){
+			if(q.nkind == OK_PROXY){
+				if(!proxy_set_rcv(mkobj(q), name, val, recv) &&
+				   curstrict != 0)
+					typethrow("attempt to set a readonly property");
+				return;
+			}
+			if(hasplain(q, name)){
+				raw := getplain(q, name);
+				if(raw.tag == JsRead->VOBJ &&
+				   raw.o.nkind == OK_ACCESSOR){
+					if(raw.o.sfn.tag == JsRead->VFUNC ||
+					   raw.o.sfn.tag == VNATIVE){
+						one := array[1] of JsRead->V;
+						one[0] = val;
+						callv(curg, currr,
+							raw.o.sfn, recv, one);
+						return;
+					}
+					if(curstrict != 0)
+						typethrow("property has no setter");
+					return;
+				}
+				found = 1;
+				if((pfget(q, name) & P_NONWRITE) != 0)
+					nonwrite = 1;
+				break;
+			}
+			if(q.proto != nil)
+				q = q.proto;
+			else if(q.nullproto == 0 && q != objproto)
+				q = objproto;
+			else
+				q = nil;
+		}
+	}else if(base.tag == JsRead->VFUNC){
+		if(hasfprop(base.f, name)){
+			raw := getfprop(base.f, name);
 			if(raw.tag == JsRead->VOBJ &&
 			   raw.o.nkind == OK_ACCESSOR){
 				if(raw.o.sfn.tag == JsRead->VFUNC ||
@@ -54841,23 +54886,118 @@ superset(base: JsRead->V, name: string, val: JsRead->V, recv: JsRead->V)
 					typethrow("property has no setter");
 				return;
 			}
-			if((pfget(q, name) & P_NONWRITE) != 0){
+			found = 1;
+			if((fpfget(base.f, name) & P_NONWRITE) != 0)
+				nonwrite = 1;
+		}
+	}else if(base.tag == VNATIVE){
+		if(nativeprops != nil && base.b >= 0 &&
+		   base.b < len nativeprops && nativeprops[base.b] != nil &&
+		   hasplain(nativeprops[base.b], name)){
+			raw := getplain(nativeprops[base.b], name);
+			if(raw.tag == JsRead->VOBJ &&
+			   raw.o.nkind == OK_ACCESSOR){
+				if(raw.o.sfn.tag == JsRead->VFUNC ||
+				   raw.o.sfn.tag == VNATIVE){
+					one := array[1] of JsRead->V;
+					one[0] = val;
+					callv(curg, currr, raw.o.sfn,
+						recv, one);
+					return;
+				}
+				if(curstrict != 0)
+					typethrow("property has no setter");
+				return;
+			}
+			found = 1;
+			if((propflags(nativeprops[base.b], name) &
+			    P_NONWRITE) != 0)
+				nonwrite = 1;
+		}
+	}
+	if(found != 0 && nonwrite != 0){
+		if(curstrict != 0)
+			typethrow("attempt to set a readonly property");
+		return;
+	}
+	if(recv.tag == JsRead->VOBJ){
+		o := recv.o;
+		if(o.nkind == OK_PROXY){
+			if(!proxy_set_rcv(recv, name, val, recv) &&
+			   curstrict != 0)
+				typethrow("attempt to set a readonly property");
+			return;
+		}
+		if(hasplain(o, name)){
+			raw := getplain(o, name);
+			fl := pfget(o, name);
+			if(raw.tag == JsRead->VOBJ &&
+			   raw.o.nkind == OK_ACCESSOR){
+				if(curstrict != 0)
+					typethrow("property has no setter");
+				return;
+			}
+			if((fl & P_NONWRITE) != 0){
 				if(curstrict != 0)
 					typethrow("attempt to set a readonly property");
 				return;
 			}
-			break;
+			setplain(o, name, val);
+			return;
 		}
-		if(q.proto != nil)
-			q = q.proto;
-		else if(q.nullproto == 0 && q != objproto)
-			q = objproto;
-		else
-			q = nil;
+		if(o.frozen != 0){
+			if(curstrict != 0)
+				typethrow("object is not extensible");
+			return;
+		}
+		if(o.nkind == OK_LIST){
+			dd := ref JsRead->Obj;
+			dd.nkind = OK_PLAIN;
+			setplain(dd, "value", val);
+			setplain(dd, "writable", mkbool(1));
+			setplain(dd, "enumerable", mkbool(1));
+			setplain(dd, "configurable", mkbool(1));
+			if(defpropobj(o, name, dd) == 0 &&
+			   curstrict != 0)
+				typethrow("Cannot define property");
+			return;
+		}
+		setplain(o, name, val);
+		return;
 	}
-	if(recv.tag != JsRead->VOBJ && recv.tag != JsRead->VFUNC)
+	if(recv.tag == JsRead->VFUNC){
+		f := recv.f;
+		if(hasfprop(f, name)){
+			raw := getfprop(f, name);
+			if(raw.tag == JsRead->VOBJ &&
+			   raw.o.nkind == OK_ACCESSOR){
+				if(curstrict != 0)
+					typethrow("property has no setter");
+				return;
+			}
+			if((fpfget(f, name) & P_NONWRITE) != 0){
+				if(curstrict != 0)
+					typethrow("attempt to set a readonly property");
+				return;
+			}
+			setfprop(f, name, val);
+			return;
+		}
+		if(vfrozenstate(recv) != 0){
+			if(curstrict != 0)
+				typethrow("object is not extensible");
+			return;
+		}
+		setfprop(f, name, val);
+		return;
+	}
+	if(recv.tag == VNATIVE){
+		if(curstrict != 0)
+			typethrow("cannot set property on a primitive value");
+		return;
+	}
+	if(curstrict != 0)
 		typethrow("cannot set property on a primitive value");
-	setprop(recv, name, val);
 }
 
 # push the enumerator slot for a for-of/for-await loop: an internal value
@@ -56794,8 +56934,53 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 		K_GET_SUPER_VALUE =>
 			kv := popv(fr);
 			pv := popv(fr);
-			popv(fr);
-			pushv(fr, getprop(pv, propekey(kv)));
+			rv := popv(fr);
+			nmsv := propekey(kv);
+			if(fr.f != nil){
+				hvsv := getfprop(fr.f, "@@home");
+				if(hvsv.tag == JsRead->VOBJ &&
+				   (hvsv.o.nullproto != 0 ||
+				    (hvsv.o.proto == nil &&
+				     hvsv.o != objproto)))
+					typethrow("cannot read property of super");
+			}
+			svv: JsRead->V;
+			if(pv.tag == JsRead->VOBJ &&
+			   pv.o.nkind == OK_PROXY)
+				svv = proxy_get_recv(pv, rv, nmsv);
+			else if(pv.tag == JsRead->VOBJ)
+				svv = getproprecv(pv.o, rv, nmsv);
+			else if(pv.tag == JsRead->VFUNC &&
+				hasfprop(pv.f, nmsv)){
+				rawsv := getfprop(pv.f, nmsv);
+				if(rawsv.tag == JsRead->VOBJ &&
+				   rawsv.o.nkind == OK_ACCESSOR){
+					if(rawsv.o.gfn.tag == JsRead->VFUNC ||
+					   rawsv.o.gfn.tag == VNATIVE)
+						svv = callv(g, rr,
+							rawsv.o.gfn, rv, nil);
+					else
+						svv = mkundef();
+				}else
+					svv = rawsv;
+			}else if(pv.tag == VNATIVE && nativeprops != nil &&
+			   pv.b >= 0 && pv.b < len nativeprops &&
+			   nativeprops[pv.b] != nil &&
+			   hasplain(nativeprops[pv.b], nmsv)){
+				rawsv2 := getplain(nativeprops[pv.b], nmsv);
+				if(rawsv2.tag == JsRead->VOBJ &&
+				   rawsv2.o.nkind == OK_ACCESSOR){
+					if(rawsv2.o.gfn.tag == JsRead->VFUNC ||
+					   rawsv2.o.gfn.tag == VNATIVE)
+						svv = callv(g, rr,
+							rawsv2.o.gfn, rv, nil);
+					else
+						svv = mkundef();
+				}else
+					svv = rawsv2;
+			}else
+				svv = getprop(pv, nmsv);
+			pushv(fr, svv);
 		K_PUT_SUPER_VALUE =>
 			val := popv(fr);
 			kv := popv(fr);

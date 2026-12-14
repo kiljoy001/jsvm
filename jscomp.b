@@ -136,6 +136,7 @@ blkHidden: array of string;
 blkStart: array of int;
 blkN: array of int;
 classdepth: int;
+classderive: int;
 asyncparse: int;
 genparse: int;
 inparams: int;
@@ -1198,8 +1199,16 @@ parseBindingPattern(): ref Node
 parseBindingTarget(): ref Node
 {
 	p := parseBindingPattern();
-	if(p != nil)
+	if(p != nil){
+		if(eatp("=")){
+			as := mknode(NK_ASSIGN);
+			as.s = "=";
+			as.a = p;
+			as.b = parseAssign();
+			return as;
+		}
 		return p;
+	}
 	name := expectid();
 	if(perr != "")
 		return mkid("");
@@ -1371,7 +1380,11 @@ parseClassElement(): ref Node
 	}
 	if(punc("(")){
 		oldce := evallow;
-		evallow = evallow | 16r240;
+		evallow = evallow | 16r340;
+		if(e.s == "constructor" && classderive != 0 &&
+		   kind == 0 && staticf == 0 &&
+		   (e.iv & CE_COMPUTED) == 0)
+			evallow = evallow | 16r80;
 		oldaspc := asyncparse;
 		oldgenc := genparse;
 		oldinpc := inparams;
@@ -1433,6 +1446,10 @@ parseClass(): ref Node
 		tp++;
 		n.a = parseAssign();
 	}
+	oldcd := classderive;
+	classderive = 0;
+	if(n.a != nil)
+		classderive = 1;
 	expectp("{");
 	while(perr == "" && tp < ntok && !punc("}")){
 		if(eatp(";"))
@@ -1467,6 +1484,7 @@ parseClass(): ref Node
 	expectp("}");
 	n.kids = els;
 	n.n = ne;
+	classderive = oldcd;
 	classdepth--;
 	return n;
 }
@@ -2066,6 +2084,42 @@ parsePostfix(e: ref Node): ref Node
 {
 	for(;;){
 		if(e == nil) return e;
+		if(cur().k == TK_TMPL){
+			tn := mknode(NK_CALL);
+			tn.a = e;
+			tn.kids = nil;
+			tn.n = 0;
+			arr := mknode(NK_ARRAY);
+			arr.kids = nil;
+			arr.n = 0;
+			subs: array of ref Node = nil;
+			ns := 0;
+			for(;;){
+				tt := cur();
+				if(tt.k != TK_TMPL){
+					perr = "SyntaxError: expected template";
+					break;
+				}
+				tp++;
+				arr.kids = listadd(arr.kids, arr.n,
+					mkstrn(tt.s));
+				arr.n++;
+				if(tt.iv == 0)
+					break;
+				ex := parseExpr();
+				if(perr != "")
+					break;
+				subs = listadd(subs, ns, ex);
+				ns++;
+			}
+			tn.kids = listadd(nil, 0, arr);
+			for(si := 0; si < ns; si++)
+				tn.kids = listadd(tn.kids, si + 1,
+					subs[si]);
+			tn.n = ns + 1;
+			e = tn;
+			continue;
+		}
 		if(punc(".") || punc("?.")){
 			tp++;
 			if(punc("#")){
@@ -4481,11 +4535,17 @@ emitHome(c: ref CC)
 {
 	(k, idx) := resolve(c, " <home>");
 	if(k == 1 || k == 2 || k == 3){
-		emitHome(c);
+		loadName(c, " <home>");
 		return;
 	}
 	if(has_evalhome != 0){
 		pushconstv(c, evalhomev);
+		return;
+	}
+	if(c.direct != 0){
+		emitopatom(c, "get_var", atomid(rc, "__dynget"));
+		pushstr(c, "<home_object>");
+		emitop(c, "call1");
 		return;
 	}
 	c.err = "SyntaxError: super property not allowed";
@@ -4794,6 +4854,77 @@ genUpdate(c: ref CC, n: ref Node, prefix: int)
 			else emitop(c, "post_dec");
 			# stack: old new
 			storeName(c, t.s, 0);	# stores new, pops it
+		}
+		return;
+	}
+	if(t != nil && t.k == NK_MEMBER && t.a.k == NK_SUPER){
+		loadName(c, "this");
+		emitHome(c);
+		emitop(c, "get_super");
+		emitopatom(c, "push_atom_value", atomid(rc, t.s));
+		emitop(c, "get_super_value");
+		if(prefix != 0){
+			if(n.s == "++") emitop(c, "inc");
+			else emitop(c, "dec");
+			putloc(c, c.t1);
+			loadName(c, "this");
+			emitHome(c);
+			emitop(c, "get_super");
+			emitopatom(c, "push_atom_value", atomid(rc, t.s));
+			getloc(c, c.t1);
+			emitop(c, "put_super_value");
+			getloc(c, c.t1);
+		}else{
+			otmp := newtemp(c);
+			putloc(c, otmp);
+			getloc(c, otmp);
+			if(n.s == "++") emitop(c, "inc");
+			else emitop(c, "dec");
+			putloc(c, c.t1);
+			loadName(c, "this");
+			emitHome(c);
+			emitop(c, "get_super");
+			emitopatom(c, "push_atom_value", atomid(rc, t.s));
+			getloc(c, c.t1);
+			emitop(c, "put_super_value");
+			getloc(c, otmp);
+		}
+		return;
+	}
+	if(t != nil && t.k == NK_INDEX && t.a.k == NK_SUPER){
+		loadName(c, "this");
+		emitHome(c);
+		emitop(c, "get_super");
+		putloc(c, c.t0);
+		genExpr(c, t.b);
+		putloc(c, c.t1);
+		loadName(c, "this");
+		getloc(c, c.t0);
+		getloc(c, c.t1);
+		emitop(c, "get_super_value");
+		if(prefix != 0){
+			if(n.s == "++") emitop(c, "inc");
+			else emitop(c, "dec");
+			putloc(c, c.t2);
+			loadName(c, "this");
+			getloc(c, c.t0);
+			getloc(c, c.t1);
+			getloc(c, c.t2);
+			emitop(c, "put_super_value");
+			getloc(c, c.t2);
+		}else{
+			otmp2 := newtemp(c);
+			putloc(c, otmp2);
+			getloc(c, otmp2);
+			if(n.s == "++") emitop(c, "inc");
+			else emitop(c, "dec");
+			putloc(c, c.t2);
+			loadName(c, "this");
+			getloc(c, c.t0);
+			getloc(c, c.t1);
+			getloc(c, c.t2);
+			emitop(c, "put_super_value");
+			getloc(c, otmp2);
 		}
 		return;
 	}
@@ -5886,8 +6017,8 @@ genClassFunc(c: ref CC, mfn: ref Node, kind: int, fivar: int): JsRead->V
 		fc.thislocal = thisidx + fc.nparam;
 		emitop(fc, "check_ctor");
 	}
-	if(kind == 0){
-		# method: initialize the home object local
+	{
+		# methods and constructors: initialize the home object local
 		h := addvar(fc, " <home>");
 		emitop(fc, "special_object");
 		emitb(fc, 4);
