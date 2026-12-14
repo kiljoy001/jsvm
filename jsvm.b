@@ -2508,17 +2508,17 @@ array_mutator(id: int, recv: JsRead->V, argv: array of JsRead->V): JsRead->V
 		for(i = 0; i < n / 2; i++){
 			j = n - 1 - i;
 			iok := arrpresenti(recv, i);
-			jok := tapresent(recv, sys->sprint("%d", j));
+			jok := arrpresenti(recv, j);
 			iv := getindex(recv, mkint(i));
 			jv := getindex(recv, mkint(j));
 			if(jok)
 				arrsetindex(recv, mkint(i), jv);
-			else
-				delprop(recv, mkstr(sys->sprint("%d", i)));
+			else if(delprop(recv, mkint(i)) == 0)
+				typethrow("Cannot delete property");
 			if(iok)
 				arrsetindex(recv, mkint(j), iv);
-			else
-				delprop(recv, mkstr(sys->sprint("%d", j)));
+			else if(delprop(recv, mkint(j)) == 0)
+				typethrow("Cannot delete property");
 		}
 		return recv;
 	}
@@ -6372,17 +6372,10 @@ getprop(v: JsRead->V, name: string): JsRead->V
 	}
 	if(v.tag != JsRead->VOBJ){
 		if(v.tag == JsRead->VSTR){
-			if(strproto != nil && hasplain(strproto, name)){
-				pv := getplain(strproto, name);
-				if(pv.tag == JsRead->VOBJ &&
-				   pv.o.nkind == OK_ACCESSOR){
-					if(pv.o.gfn.tag == JsRead->VFUNC ||
-					   pv.o.gfn.tag == VNATIVE)
-						return callv(curg, currr,
-							pv.o.gfn, v, nil);
-					return mkundef();
-				}
-				return pv;
+			if(strproto != nil){
+				pv := getproprecv(strproto, v, name);
+				if(pv.tag != JsRead->VUNDEF)
+					return pv;
 			}
 			if(name == "@@iterator"){
 				if(strproto != nil &&
@@ -31554,6 +31547,17 @@ frame_varenv(fr: ref Frame): ref JsRead->Obj
 	return varbest;
 }
 
+dynbase(): ref Frame
+{
+	if(curfr != nil && curfr.f != nil){
+		if((curfr.f.flags & (1 << 7)) != 0 ||
+		   curfr.f.name == "<eval>")
+			return evalparent;
+		return curfr;
+	}
+	return evalparent;
+}
+
 dynwith(fr: ref Frame, name: string): (int, JsRead->V)
 {
 	for(f := fr; f != nil; f = f.evalup){
@@ -45244,15 +45248,16 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		nm := "";
 		if(argv != nil && len argv >= 1)
 			nm = propekey(argv[0]);
-		(wk0, wv0) := dynwith(evalparent, nm);
+		base0 := dynbase();
+		(wk0, wv0) := dynwith(base0, nm);
 		if(wk0 != 0)
 			return wv0;
 		rootish := 0;
-		if(evalparent == nil || evalparent.f == rootfunc)
+		if(base0 == nil || base0.f == rootfunc)
 			rootish = 1;
 		if(rootish == 0 || find(g, nm) < 0 ||
 		   (evalrootscope != 0 && nevalvis > 0)){
-			(lk, lf, li) := dynlocate(evalparent, nm);
+			(lk, lf, li) := dynlocate(base0, nm);
 			if(lk == 1)
 				return dynslotget(lf, li);
 			if(lk == 2)
@@ -45269,15 +45274,16 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		nm := "";
 		if(argv != nil && len argv >= 1)
 			nm = propekey(argv[0]);
-		(wk1, wv1) := dynwith(evalparent, nm);
+		base1 := dynbase();
+		(wk1, wv1) := dynwith(base1, nm);
 		if(wk1 != 0)
 			return wv1;
 		rootish := 0;
-		if(evalparent == nil || evalparent.f == rootfunc)
+		if(base1 == nil || base1.f == rootfunc)
 			rootish = 1;
 		if(rootish == 0 || find(g, nm) < 0 ||
 		   (evalrootscope != 0 && nevalvis > 0)){
-			(lk, lf, li) := dynlocate(evalparent, nm);
+			(lk, lf, li) := dynlocate(base1, nm);
 			if(lk == 1)
 				return dynslotget(lf, li);
 			if(lk == 2)
@@ -45302,7 +45308,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			nm = propekey(argv[0]);
 		if(argv != nil && len argv >= 2)
 			v = argv[1];
-		(wk2, wv2) := dynwith(evalparent, nm);
+		base2 := dynbase();
+		(wk2, wv2) := dynwith(base2, nm);
 		if(wk2 != 0){
 			setok = 1;
 			setprop(wv2, nm, v);
@@ -45314,11 +45321,11 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		lf: ref Frame = nil;
 		li := -1;
 		rootish := 0;
-		if(evalparent == nil || evalparent.f == rootfunc)
+		if(base2 == nil || base2.f == rootfunc)
 			rootish = 1;
 		if(rootish == 0 || find(g, nm) < 0 ||
 		   (evalrootscope != 0 && nevalvis > 0))
-			(lk, lf, li) = dynlocate(evalparent, nm);
+			(lk, lf, li) = dynlocate(base2, nm);
 		if(lk == 1)
 			dynslotset(lf, li, v);
 		else if(lk == 2)
@@ -55398,6 +55405,16 @@ reenter(fr: ref Frame, fv: JsRead->V, argv: array of JsRead->V, recv: JsRead->V)
 	fr.argslots = na;
 	fr.argcells = nil;
 	fr.env = fv.env;
+	if((nf.jsmode & 1) == 0){
+		if(recv.tag == JsRead->VUNDEF || recv.tag == JsRead->VNULL)
+			recv = mkobj(curgobj);
+		else if(recv.tag == JsRead->VINT || recv.tag == JsRead->VREAL ||
+		   recv.tag == JsRead->VSTR || recv.tag == JsRead->VBOOL ||
+		   recv.tag == JsRead->VBIG ||
+		   (recv.tag == JsRead->VOBJ &&
+		    recv.o.nkind == OK_SYMBOL))
+			recv = mkboxprim(recv);
+	}
 	fr.thisv = recv;
 	curstrict = nf.jsmode & 1;
 	return 1;

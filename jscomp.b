@@ -580,6 +580,7 @@ lex(src: string): string
 			q := c;
 			i++;
 			out := "";
+			octf := 0;
 			while(i < n && src[i] != q){
 				ch := src[i];
 				if(ch == '\n' || ch == '\r')
@@ -593,7 +594,49 @@ lex(src: string): string
 					else if(e == 'b') out += "\b";
 					else if(e == 'f') out += "\f";
 					else if(e == 'v') out += "\v";
-					else if(e == '0') out += "\0";
+					else if(e == '0'){
+						oc := 0;
+						oj := i + 1;
+						okc := 1;
+						while(okc < 3 && oj < n &&
+						   src[oj] >= '0' &&
+						   src[oj] <= '7'){
+							oc = oc * 8 +
+								int src[oj] - '0';
+							oj++;
+							okc++;
+						}
+						if(oj > i + 1 || (i + 1 < n &&
+						   src[i+1] >= '8' &&
+						   src[i+1] <= '9'))
+							octf = 1;
+						out += sys->sprint("%c", oc);
+						if(oj > i + 1)
+							i = oj - 1;
+					}
+					else if(e >= '1' && e <= '7'){
+						octf = 1;
+						ov1 := int e - '0';
+						oj := i + 1;
+						ok1 := 1;
+						olim := 3;
+						if(e > '3')
+							olim = 2;
+						while(ok1 < olim && oj < n &&
+						   src[oj] >= '0' &&
+						   src[oj] <= '7'){
+							ov1 = ov1 * 8 +
+								int src[oj] - '0';
+							oj++;
+							ok1++;
+						}
+						out += sys->sprint("%c", ov1);
+						i = oj - 1;
+					}
+					else if(e == '8' || e == '9'){
+						octf = 1;
+						out += src[i:i+1];
+					}
 					else if(e == '\n') { }
 					else if(e == '\r'){
 						if(i + 1 < n && src[i+1] == '\n')
@@ -647,7 +690,7 @@ lex(src: string): string
 			if(i >= n)
 				return "SyntaxError: unterminated string literal";
 			i++;
-			puttok(TK_STR, out, 0, 0.0, nl);
+			puttok(TK_STR, out, octf, 0.0, nl);
 			nl = 0;
 			continue;
 		}
@@ -1600,12 +1643,25 @@ parseIf(): ref Node
 	n := mknode(NK_IF);
 	n.a = parseExpr();
 	expectp(")");
-	n.b = wrapDecl(parseStatement());
+	b0 := parseStatement();
+	if(b0 != nil && b0.k == NK_FUNCDECL)
+		n.iv = 1;
+	n.b = wrapDecl(b0);
 	if(ideq("else")){
 		tp++;
-		n.c = wrapDecl(parseStatement());
+		c0 := parseStatement();
+		if(c0 != nil && c0.k == NK_FUNCDECL)
+			n.iv = 1;
+		n.c = wrapDecl(c0);
 	}
 	return n;
+}
+
+rejectFuncStmt(s: ref Node): ref Node
+{
+	if(s != nil && s.k == NK_FUNCDECL)
+		perr = "SyntaxError: function declaration in statement position";
+	return wrapDecl(s);
 }
 
 parseWhile(): ref Node
@@ -1615,7 +1671,7 @@ parseWhile(): ref Node
 	n := mknode(NK_WHILE);
 	n.a = parseExpr();
 	expectp(")");
-	n.b = wrapDecl(parseStatement());
+	n.b = rejectFuncStmt(parseStatement());
 	return n;
 }
 
@@ -1626,7 +1682,7 @@ parseWith(): ref Node
 	n := mknode(NK_WITH);
 	n.a = parseExpr();
 	expectp(")");
-	n.b = wrapDecl(parseStatement());
+	n.b = rejectFuncStmt(parseStatement());
 	return n;
 }
 
@@ -1634,7 +1690,7 @@ parseDoWhile(): ref Node
 {
 	tp++;
 	n := mknode(NK_DOWHILE);
-	n.b = wrapDecl(parseStatement());
+	n.b = rejectFuncStmt(parseStatement());
 	if(!ideq("while")){
 		perr = "expected while";
 		return n;
@@ -1726,7 +1782,7 @@ parseFor(): ref Node
 			tp++;
 			n.b = parseExpr();
 			expectp(")");
-			n.d = wrapDecl(parseStatement());
+			n.d = rejectFuncStmt(parseStatement());
 			n.s = op;
 			n.k = NK_FORIN;
 			return n;
@@ -1746,7 +1802,7 @@ parseFor(): ref Node
 			tp++;
 			n.b = parseExpr();
 			expectp(")");
-			n.d = wrapDecl(parseStatement());
+			n.d = rejectFuncStmt(parseStatement());
 			n.a = e;
 			n.s = op;
 			n.k = NK_FORIN;
@@ -1761,7 +1817,7 @@ parseFor(): ref Node
 	if(!punc(")"))
 		n.c = parseExpr();
 	expectp(")");
-	n.d = wrapDecl(parseStatement());
+	n.d = rejectFuncStmt(parseStatement());
 	return n;
 }
 
@@ -2331,7 +2387,9 @@ parsePrimary(): ref Node
 	t := cur();
 	if(t.k == TK_NUM){
 		tp++;
-		return mknum(t.iv, t.rv);
+		n := mknum(t.iv, t.rv);
+		n.s = t.s;
+		return n;
 	}
 	if(t.k == TK_BIG){
 		tp++;
@@ -2342,7 +2400,9 @@ parsePrimary(): ref Node
 	}
 	if(t.k == TK_STR){
 		tp++;
-		return mkstrn(t.s);
+		n := mkstrn(t.s);
+		n.iv = t.iv;
+		return n;
 	}
 	if(t.k == TK_REG){
 		tp++;
@@ -3790,6 +3850,15 @@ checkNode(n: ref Node, strict: int): string
 		   badstrictname(n.s) != 0)
 			return "SyntaxError: reserved word as identifier";
 		return "";
+	NK_NUM =>
+		if(strict != 0 && len n.s >= 2 && n.s[0] == '0' &&
+		   n.s[1] >= '0' && n.s[1] <= '9')
+			return "SyntaxError: octal literals are not allowed in strict mode";
+		return "";
+	NK_STR =>
+		if(strict != 0 && (n.iv & 1) != 0)
+			return "SyntaxError: octal escape sequences are not allowed in strict mode";
+		return "";
 	NK_WITH =>
 		if(strict != 0)
 			return "SyntaxError: strict mode code may not include a with statement";
@@ -3813,12 +3882,30 @@ checkNode(n: ref Node, strict: int): string
 		if(strict != 0 && n.iv == 1)
 			return "SyntaxError: function declaration in labeled statement";
 		return checkNode(n.a, strict);
+	NK_IF =>
+		if(strict != 0 && n.iv != 0)
+			return "SyntaxError: function declaration in if statement";
+		eif := checkNode(n.a, strict);
+		if(eif != "")
+			return eif;
+		eif = checkNode(n.b, strict);
+		if(eif != "")
+			return eif;
+		return checkNode(n.c, strict);
 	NK_TRY =>
 		if(n.d != nil){
 			if(strict != 0 && patBadStrict(n.d) != 0)
 				return "SyntaxError: Unexpected eval or arguments in strict mode";
-			if(patBadStrict(n.d) != 0 && strict != 0)
-				return "SyntaxError: Unexpected eval or arguments in strict mode";
+			if(strict != 0 && (n.d.k == NK_ARRAY ||
+			   n.d.k == NK_OBJECT) && n.iv >= 0 &&
+			   n.iv < len catchStart){
+				for(ci0 := catchStart[n.iv];
+				    ci0 < catchStart[n.iv] + catchN[n.iv];
+				    ci0++)
+					if(ci0 < len catchOrig &&
+					   badstrictname(catchOrig[ci0]) != 0)
+						return "SyntaxError: Unexpected eval or arguments in strict mode";
+			}
 		}
 		e1 := checkNode(n.a, strict);
 		if(e1 != "")
@@ -6894,6 +6981,13 @@ compile(r: ref JsRead->R, src: string, mode: int,
 				st = 1;
 		}
 		break;
+	}
+	for(pi9 := 0; pi9 < prog.n; pi9++){
+		s9 := prog.kids[pi9];
+		if(s9 == nil || s9.k != NK_STR)
+			break;
+		if(s9.s == "use strict")
+			st = 1;
 	}
 	# a direct eval is strict when the calling code is strict
 	if(mode == 1 && parent != nil && (parent.jsmode & 1) != 0)
