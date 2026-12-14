@@ -33240,17 +33240,18 @@ iterclose(src: JsRead->V)
 # IteratorClose after an abrupt completion: errors from return are ignored
 iterclosequiet(src: JsRead->V)
 {
+	if(src.tag != JsRead->VOBJ && src.tag != JsRead->VFUNC)
+		return;
 	tgt := src;
 	if(src.tag == JsRead->VOBJ && src.o.nkind == OK_ITER &&
 	   src.o.etype == 20)
 		tgt = src.o.pval;
-	rv := getprop(tgt, "return");
-	if(rv.tag == JsRead->VFUNC || rv.tag == VNATIVE){
-		{
+	{
+		rv := getprop(tgt, "return");
+		if(rv.tag == JsRead->VFUNC || rv.tag == VNATIVE)
 			callv(curg, currr, rv, tgt, nil);
-		} exception e {
-		* => ;
-		}
+	} exception e {
+	* => ;
 	}
 }
 
@@ -36528,6 +36529,24 @@ runframe(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 	return rv;
 }
 
+# push the enumerator slot for a for-of/for-await loop: an internal value
+# that makes an exception unwinding past this point close the iterator
+# with a throw completion (7.4.6 IteratorClose)
+forofpush(g: ref G, fr: ref Frame)
+{
+	if(fr.ncatch < len fr.catchsp){
+		co := ref JsRead->Obj;
+		co.nkind = OK_CATCH;
+		co.off = -1;
+		co.refkind = 1;
+		pushv(fr, mkobj(co));
+		fr.catchpc[fr.ncatch] = -1;
+		fr.catchsp[fr.ncatch] = fr.sp;
+		fr.ncatch++;
+	}else
+		pushv(fr, mkundef());
+}
+
 runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 {
 	if(fr.rr != nil)
@@ -37361,14 +37380,16 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 						typethrow("iterator has no next method");
 					pushv(fr, it);
 					pushv(fr, nv);
-					pushv(fr, mkundef());
+					# an enumerator marker: unwinding past this
+					# point closes the iterator (7.4.6)
+					forofpush(g, fr);
 				}else{
 					nv := getprop(xv, "next");
 					if(nv.tag != JsRead->VFUNC && nv.tag != VNATIVE)
 						typethrow("value is not iterable");
 					pushv(fr, xv);
 					pushv(fr, nv);
-					pushv(fr, mkundef());
+					forofpush(g, fr);
 				}
 			}else
 				typethrow("value is not iterable");
@@ -37461,10 +37482,19 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			}
 			if(gen != 0 &&
 			   (itv.tag == JsRead->VOBJ || itv.tag == JsRead->VFUNC)){
-				res := callv(g, rr, nxt, itv, nil);
-				if(res.tag == JsRead->VOBJ){
-					val = getprop(res, "value");
-					done = truthy(getprop(res, "done"));
+				# IteratorStepValue: any abrupt completion while
+				# stepping marks the record done, so unwinding must
+				# not call return
+				{
+					res := callv(g, rr, nxt, itv, nil);
+					if(res.tag == JsRead->VOBJ){
+						val = getprop(res, "value");
+						done = truthy(getprop(res, "done"));
+					}
+				} exception fonx {
+				"*" =>
+					fr.stk[ioff] = mkundef();
+					raise fonx;
 				}
 			}
 			if(done)
@@ -37511,6 +37541,13 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			pushv(fr, mkbool(done));
 		K_ITER_CLOSE =>
 			itv := fr.stk[fr.sp-3];
+			# the third slot is the enumerator marker; leaving the
+			# loop normally retires it
+			if(fr.sp >= 1 && fr.stk[fr.sp-1].tag == JsRead->VOBJ &&
+			   fr.stk[fr.sp-1].o.nkind == OK_CATCH &&
+			   fr.stk[fr.sp-1].o.refkind == 1 &&
+			   fr.ncatch > 0 && fr.catchpc[fr.ncatch-1] < 0)
+				fr.ncatch--;
 			if(itv.tag == JsRead->VOBJ && itv.o.nkind == OK_ITER)
 				fr.sp -= 3;
 			else if(itv.tag == JsRead->VOBJ || itv.tag == JsRead->VFUNC){
@@ -38270,18 +38307,26 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				fr.ncatch++;
 			}
 		K_NIP_CATCH =>
-			if(fr.ncatch > 0){
-				fr.ncatch--;
-				if(fr.sp >= 2 && fr.stk[fr.sp-2].tag == JsRead->VOBJ &&
-				   fr.stk[fr.sp-2].o.nkind == OK_CATCH){
-					fr.stk[fr.sp-2] = fr.stk[fr.sp-1];
-					fr.sp--;
-				}else if(fr.sp >= 1 &&
-					fr.stk[fr.sp-1].tag == JsRead->VOBJ &&
-					fr.stk[fr.sp-1].o.nkind == OK_CATCH)
-					fr.sp--;
-				else
-					popv(fr);
+			# catch_offset ... ret_val -> ret_eval: keep the top
+			# value, drop everything down to the nearest catch offset
+			# (the for-of enumerator slot counts as one)
+			if(fr.sp > 0){
+				rv := fr.stk[fr.sp-1];
+				k := fr.sp - 2;
+				idx := -1;
+				while(k >= 0 && idx < 0){
+					if(fr.stk[k].tag == JsRead->VOBJ &&
+					   fr.stk[k].o.nkind == OK_CATCH)
+						idx = k;
+					else
+						k--;
+				}
+				if(idx >= 0){
+					fr.sp = idx + 1;
+					fr.stk[idx] = rv;
+					if(fr.ncatch > 0)
+						fr.ncatch--;
+				}
 			}
 		K_GOSUB =>
 			opos := fr.pc;
@@ -38673,7 +38718,8 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			fr.stk[fr.sp-1] = t;
 		K_DROP =>
 			dv := popv(fr);
-			if(dv.tag == JsRead->VOBJ && dv.o.nkind == OK_CATCH && fr.ncatch > 0)
+			if(dv.tag == JsRead->VOBJ && dv.o.nkind == OK_CATCH &&
+			   dv.o.refkind == 0 && fr.ncatch > 0)
 				fr.ncatch--;
 		* =>
 			vmabort(sys->sprint("js: opcode %d at %d", op, fr.pc - 1));
@@ -38688,12 +38734,30 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 	"vm:*" =>
 		raise e;
 	* =>
-		if(fr.ncatch == 0)
-			raise e;
-		fr.ncatch--;
-		fr.sp = fr.catchsp[fr.ncatch] - 1;
-		fr.pc = fr.catchpc[fr.ncatch];
-		pushv(fr, throwval);
+		# unwind: a for-of enumerator marker closes its iterator with
+		# a throw completion and keeps unwinding (7.4.6); a catch
+		# offset transfers to its handler
+		unwound := 0;
+		while(unwound == 0){
+			if(fr.ncatch == 0)
+				raise e;
+			fr.ncatch--;
+			if(fr.catchpc[fr.ncatch] < 0){
+				itv := fr.stk[fr.catchsp[fr.ncatch]-3];
+				fr.sp = fr.catchsp[fr.ncatch] - 1;
+				if(itv.tag == JsRead->VOBJ ||
+				   itv.tag == JsRead->VFUNC){
+					sv := throwval;
+					iterclosequiet(itv);
+					throwval = sv;
+				}
+			}else{
+				fr.sp = fr.catchsp[fr.ncatch] - 1;
+				fr.pc = fr.catchpc[fr.ncatch];
+				pushv(fr, throwval);
+				unwound = 1;
+			}
+		}
 	}
 }
 printv(v: JsRead->V)
