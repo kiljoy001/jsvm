@@ -23473,8 +23473,14 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(recv.tag != JsRead->VOBJ || recv.o.cls != TD_PDATE)
 				typethrow("not a PlainDate");
 			o := tdnew(TD_PMD);
-			o.boxed = tdcalv(recv.o);
-			o.ty = recv.o.ty; o.tm = recv.o.tm; o.td = recv.o.td;
+			cv9 := tdcalv(recv.o);
+			o.boxed = cv9;
+			o.tm = recv.o.tm; o.td = recv.o.td;
+			# the ISO reference year for a month-day is 1972
+			if(tdcalcanon(cv9) == "iso8601")
+				o.ty = 1972;
+			else
+				o.ty = recv.o.ty;
 			return mkobj(o);
 		}
 		if(id == N_TD_ZDT_STARTOFDAY){
