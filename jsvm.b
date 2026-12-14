@@ -218,7 +218,7 @@ N_WEAKREF_CTOR, N_WEAKREF_DEREF, N_FINREG_CTOR, N_FINREG_REGISTER,
 N_FINREG_UNREGISTER, N_FINREG_CLEANUP, N_AGGERR_CTOR,
 N_NUM_TOLOCALE, N_BIG_TOLOCALE, N_FUNC_TOSTRING, N_THROWTT,
 N_WMAP_GETORINSERT, N_WMAP_GETORINSERTCOMPUTED,
-N_BOOL_TOSTRING, N_BOOL_VALUEOF: con iota;
+N_BOOL_TOSTRING, N_BOOL_VALUEOF, N_FINWRAP, N_FINTHUNK: con iota;
 
 # Temporal instance classes (Obj.cls for OK_PLAIN instances)
 TD_NONE, TD_PDATE, TD_PTIME, TD_DATETIME, TD_DURATION, TD_INSTANT,
@@ -1347,6 +1347,20 @@ newpromisecap(cv: JsRead->V): (JsRead->V, JsRead->V, JsRead->V)
 	return (pv, resv, rejv);
 }
 
+promiseresolvev(cv: JsRead->V, v: JsRead->V): JsRead->V
+{
+	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_PROMISE){
+		c2 := getprop(v, "constructor");
+		if(sameval(c2, cv) != 0)
+			return v;
+	}
+	(p, res, rej) := newpromisecap(cv);
+	one := array[1] of JsRead->V;
+	one[0] = v;
+	callv(curg, currr, res, mkundef(), one);
+	return p;
+}
+
 combsub(pv: JsRead->V, onf: JsRead->V, onr: JsRead->V)
 {
 	if(pv.tag == JsRead->VOBJ && pv.o.nkind == OK_PROMISE){
@@ -1688,13 +1702,14 @@ promisespecies(thisv: JsRead->V): JsRead->V
 	cv := getprop(thisv, "constructor");
 	if(cv.tag == JsRead->VUNDEF)
 		return def;
-	if(!callable(cv))
+	if(cv.tag == JsRead->VNULL ||
+	   (cv.tag == JsRead->VOBJ && cv.o.nkind == OK_SYMBOL) ||
+	   (cv.tag != JsRead->VOBJ && cv.tag != JsRead->VFUNC &&
+	    cv.tag != VNATIVE))
 		typethrow("constructor is not an object");
 	sp := getprop(cv, "@@species");
 	if(sp.tag == JsRead->VUNDEF || sp.tag == JsRead->VNULL)
 		return def;
-	if(!callable(sp))
-		typethrow("species is not a constructor");
 	return sp;
 }
 
@@ -4126,13 +4141,6 @@ getprop(v: JsRead->V, name: string): JsRead->V
 			return tafn(nat(name, N_ARR_TOLOCALE), name);
 		if(name == "toString")
 			return nat(name, N_ARR_TOSTRING);
-	OK_PROMISE =>
-		if(name == "then")
-			return nat(name, N_THEN);
-		if(name == "catch")
-			return nat(name, N_CATCH);
-		if(name == "finally")
-			return nat(name, N_PROMISE_FINALLY);
 	OK_RESP =>
 		if(name == "text")
 			return nat(name, N_TEXT);
@@ -4226,7 +4234,7 @@ getprop(v: JsRead->V, name: string): JsRead->V
 		if(name == "length"){
 			if(o.off == -1)
 				return boundlength(o);
-			if(o.tstr == "revoke")
+			if(o.tstr == "revoke" || o.tstr == "finthunk")
 				return mkint(0);
 			if(o.tstr == "taguard")
 				return mkint(o.nelem);
@@ -20363,20 +20371,106 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		return p;
 	}
 	if(id == N_THEN){
-		if(recv.tag == JsRead->VOBJ && recv.o.nkind == OK_PROMISE &&
-		   argv != nil && len argv >= 1){
-			onr := mkundef();
-			if(len argv >= 2)
-				onr = argv[1];
-			return thenp2(recv, argv[0], onr, recv);
-		}
-		return newpromise();
+		if(recv.tag != JsRead->VOBJ ||
+		   recv.o.nkind != OK_PROMISE)
+			typethrow("not a Promise");
+		onf := argat(argv, 0);
+		onr := argat(argv, 1);
+		return thenp2(recv, onf, onr, recv);
 	}
 	if(id == N_CATCH){
-		if(recv.tag == JsRead->VOBJ && recv.o.nkind == OK_PROMISE &&
-		   argv != nil && len argv >= 1)
-			return thenp2(recv, mkundef(), argv[0], recv);
-		return newpromise();
+		if(recv.tag == JsRead->VUNDEF ||
+		   recv.tag == JsRead->VNULL)
+			typethrow("Promise.prototype.catch called on null or undefined");
+		thenv := getprop(recv, "then");
+		if(!callable(thenv))
+			typethrow("then is not callable");
+		two := array[2] of JsRead->V;
+		two[0] = mkundef();
+		two[1] = argat(argv, 0);
+		return callv(g, rr, thenv, recv, two);
+	}
+	if(id == N_PROMISE_FINALLY){
+		if(recv.tag == JsRead->VUNDEF ||
+		   recv.tag == JsRead->VNULL)
+			typethrow("Promise.prototype.finally called on null or undefined");
+		cv := getprop(recv, "constructor");
+		if(cv.tag == JsRead->VUNDEF || cv.tag == JsRead->VNULL){
+			cv = getg(curg, "Promise");
+		}else{
+			sp := getprop(cv, "@@species");
+			if(sp.tag != JsRead->VUNDEF &&
+			   sp.tag != JsRead->VNULL)
+				cv = sp;
+		}
+		if(!isctorv(cv))
+			typethrow("species is not a constructor");
+		onf := argat(argv, 0);
+		thenv := getprop(recv, "then");
+		if(!callable(thenv))
+			typethrow("then is not callable");
+		two := array[2] of JsRead->V;
+		if(callable(onf)){
+			c1 := ref JsRead->Obj;
+			c1.nkind = OK_PLAIN;
+			setplain(c1, "onf", onf);
+			setplain(c1, "c", cv);
+			setplain(c1, "kind", mkint(1));
+			c2 := ref JsRead->Obj;
+			c2.nkind = OK_PLAIN;
+			setplain(c2, "onf", onf);
+			setplain(c2, "c", cv);
+			setplain(c2, "kind", mkint(0));
+			bo1 := ref JsRead->Obj;
+			bo1.nkind = OK_BOUND;
+			bo1.pval = mknative(N_FINWRAP);
+			bo1.gfn = mkobj(c1);
+			bo1.tstr = "finwrap";
+			bo2 := ref JsRead->Obj;
+			bo2.nkind = OK_BOUND;
+			bo2.pval = mknative(N_FINWRAP);
+			bo2.gfn = mkobj(c2);
+			bo2.tstr = "finwrap";
+			two[0] = mkobj(bo1);
+			two[1] = mkobj(bo2);
+		}else{
+			two[0] = onf;
+			two[1] = onf;
+		}
+		return callv(g, rr, thenv, recv, two);
+	}
+	if(id == N_FINWRAP){
+		cap := recv.o;
+		onf := getplain(cap, "onf");
+		vv := argat(argv, 0);
+		res := callv(g, rr, onf, mkundef(), nil);
+		cvv := getplain(cap, "c");
+		pres := promiseresolvev(cvv, res);
+		cap2 := ref JsRead->Obj;
+		cap2.nkind = OK_PLAIN;
+		setplain(cap2, "kind", getplain(cap, "kind"));
+		setplain(cap2, "v", vv);
+		tho := ref JsRead->Obj;
+		tho.nkind = OK_BOUND;
+		tho.pval = mknative(N_FINTHUNK);
+		tho.gfn = mkobj(cap2);
+		tho.tstr = "finthunk";
+		th := mkobj(tho);
+		thenv := getprop(pres, "then");
+		if(!callable(thenv))
+			typethrow("then is not callable");
+		one := array[1] of JsRead->V;
+		one[0] = th;
+		return callv(g, rr, thenv, pres, one);
+	}
+	if(id == N_FINTHUNK){
+		cap := recv.o;
+		vv := getplain(cap, "v");
+		kind := getplain(cap, "kind");
+		if(kind.tag == JsRead->VINT && kind.b != 0)
+			return vv;
+		throwval = vv;
+		raise "js: throw";
 	}
 	if(id == N_TEXT){
 		if(recv.tag == JsRead->VOBJ && recv.o.nkind == OK_RESP)
@@ -26363,6 +26457,12 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			}
 			return mkint(-1);
 		}
+		if(id == N_ARR_TOSORTED){
+			cmpv8 := argat(argv, 0);
+			if(cmpv8.tag != JsRead->VUNDEF &&
+			   !callable(cmpv8))
+				typethrow("comparator is not a function");
+		}
 		if(recv.tag == JsRead->VUNDEF || recv.tag == JsRead->VNULL)
 			typethrow("Array.prototype method called on null or undefined");
 		orig2 := recv;
@@ -27064,7 +27164,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			id == N_COMBF);
 		return mkundef();
 	}
-	if(id >= N_PROMISE_RESOLVE && id <= N_PROMISE_FINALLY){
+	if(id >= N_PROMISE_RESOLVE && id <= N_PROMISE_REJECT){
 		if(recv.tag != JsRead->VOBJ || recv.o.nkind != OK_PROMISE)
 			typethrow("not a Promise");
 		if(id == N_PROMISE_RESOLVE){
@@ -29616,13 +29716,16 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			typethrow("Array.prototype method called on null or undefined");
 		if(id == N_ARR_TOREVERSED || id == N_ARR_TOSORTED ||
 		   id == N_ARR_TOSPLICED || id == N_ARR_WITH){
-			# these methods create a plain Array and never consult
-			# the species constructor
+			if(id == N_ARR_TOSORTED){
+				cmpv0 := argat(argv, 0);
+				if(cmpv0.tag != JsRead->VUNDEF &&
+				   !callable(cmpv0))
+					typethrow("comparator is not a function");
+			}
 			lv0 := getprop(recv, "length");
 			if(lv0.tag == JsRead->VREAL &&
 			   !isnanx(lv0.r) && lv0.r > 4294967295.0)
 				errthrow(E_RANGE, "invalid array length");
-
 		}
 		if(!(recv.tag == JsRead->VOBJ && recv.o.nkind == OK_LIST)){
 			if(recv.tag == JsRead->VBOOL ||
@@ -29647,7 +29750,13 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					   lr9 > 2147483647.0)
 						bigok = 1;
 				}
-				if(bigok == 0)
+				if(bigok == 0 &&
+				   !((id == N_ARR_TOREVERSED ||
+				      id == N_ARR_TOSORTED ||
+				      id == N_ARR_TOSPLICED ||
+				      id == N_ARR_WITH) &&
+				     recv.tag == JsRead->VOBJ &&
+				     recv.o.nkind == OK_PLAIN))
 					recv = mkobj(materialize(recv));
 			}
 			else
@@ -29725,8 +29834,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				   !callable(cmpv))
 					typethrow("comparator is not a function");
 			}
+			lenrt := alenv(recv);
 			no := newlist();
-			for(i = 0; i < o.nelem; i++)
+			for(i = 0; i < lenrt; i++)
 				listpush(no, getindex(recv, mkint(i)));
 			if(id == N_ARR_TOREVERSED){
 				np := newlist();
@@ -29759,6 +29869,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		}
 		if(id == N_ARR_TOSPLICED){
 			no := newlist();
+			lensp := alenv(recv);
 			argc4b := 0;
 			if(argv != nil)
 				argc4b = len argv;
@@ -29767,19 +29878,19 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(argc4b >= 1){
 				st = tointarg(argv[0], 0);
 				if(st < 0)
-					st += o.nelem;
+					st += lensp;
 				if(st < 0)
 					st = 0;
-				if(st > o.nelem)
-					st = o.nelem;
+				if(st > lensp)
+					st = lensp;
 				if(argc4b == 1)
-					dc = o.nelem - st;
+					dc = lensp - st;
 				else{
 					dc = tointarg(argv[1], 0);
 					if(dc < 0)
 						dc = 0;
-					if(dc > o.nelem - st)
-						dc = o.nelem - st;
+					if(dc > lensp - st)
+						dc = lensp - st;
 				}
 			}
 			for(i = 0; i < st; i++)
@@ -29787,7 +29898,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(argv != nil)
 				for(i = 2; i < len argv; i++)
 					listpush(no, argv[i]);
-			for(i = st+dc; i < o.nelem; i++)
+			for(i = st+dc; i < lensp; i++)
 				listpush(no, getindex(recv, mkint(i)));
 			return mkobj(no);
 		}
@@ -29815,13 +29926,14 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				tamkbuf(now);
 				return mkobj(now);
 			}
+			lenw2 := alenv(recv);
 			idx := tointarg(argat(argv, 0), 0);
 			if(idx < 0)
-				idx += o.nelem;
-			if(idx < 0 || idx >= o.nelem)
+				idx += lenw2;
+			if(idx < 0 || idx >= lenw2)
 				errthrow(E_RANGE, "index out of range");
 			no := newlist();
-			for(i = 0; i < o.nelem; i++){
+			for(i = 0; i < lenw2; i++){
 				if(i == idx)
 					listpush(no, argat(argv, 1));
 				else
