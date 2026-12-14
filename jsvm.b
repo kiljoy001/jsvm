@@ -7171,6 +7171,12 @@ setprop(v: JsRead->V, name: string, val: JsRead->V)
 				}
 			}
 		}
+		if(name == "length" && o.takind != 0){
+			setok = 0;
+			if(curstrict != 0)
+				typethrow("attempt to set a readonly property");
+			return;
+		}
 		if(name == "length" && o.takind == 0){
 			if(o.tstr == "@@args"){
 				if((pfget(o, "@@length") & P_NONWRITE) != 0 ||
@@ -29296,6 +29302,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					# when the view is out of bounds or the
 					# buffer has been detached
 					e = taelem(po, o.off);
+				else if(po.nprop != 0)
+					e = getprop(o.pval,
+						sys->sprint("%d", o.off));
 				else
 					e = po.elems[o.off];
 				if(o.etype == 1)
@@ -29317,6 +29326,40 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				val = mkstr(o.pval.s[o.off:o.off+1]);
 				o.off++;
 				done = 0;
+			}
+		}else if(o.pval.tag == JsRead->VOBJ ||
+			 o.pval.tag == JsRead->VFUNC ||
+			 o.pval.tag == VNATIVE){
+			if(o.etype != -1 && o.pval.tag != JsRead->VOBJ ||
+			   (o.pval.tag == JsRead->VOBJ &&
+			    o.pval.o.nkind != OK_SYMBOL &&
+			    o.etype != -1)){
+				plv := getprop(o.pval, "length");
+				px := numval(toprim(g, rr, plv,
+					"number"));
+				plim := 0;
+				if(!isnanx(px) && px > 0.0){
+					if(isinfx(px) || px > 1000000.0)
+						plim = 1000000;
+					else
+						plim = truncr(px);
+				}
+				if(o.off < plim){
+					e2 := getprop(o.pval,
+						sys->sprint("%d", o.off));
+					if(o.etype == 1)
+						val = mkint(o.off);
+					else if(o.etype == 2){
+						pair2 := newlist();
+						listpush(pair2, mkint(o.off));
+						listpush(pair2, e2);
+						val = mkobj(pair2);
+					}else
+						val = e2;
+					o.off++;
+					done = 0;
+				}else
+					o.etype = -1;
 			}
 		}
 		return mkresult(val, done);
@@ -34697,127 +34740,101 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(x.tag == JsRead->VUNDEF || x.tag == JsRead->VNULL)
 				typethrow("Array.from requires an array-like object");
 			mf := argat(argv, 1);
-			if(mf.tag != JsRead->VUNDEF && mf.tag != JsRead->VFUNC &&
-			   mf.tag != VNATIVE)
-				typethrow("Array.from: when provided, the second argument must be a function");
-			havemf := mf.tag == JsRead->VFUNC || mf.tag == VNATIVE;
+			havemf := 0;
+			if(mf.tag != JsRead->VUNDEF){
+				if(iscallablev(mf) == 0)
+					typethrow("Array.from: when provided, the second argument must be a function");
+				havemf = 1;
+			}
 			thv := argat(argv, 2);
-			no = newlist();
-			itar := 0;
-			# a constructor this value is run before the iterator is
-			# even looked up, so its errors come first
-			isctor := !(recv.tag == VNATIVE &&
-				recv.b == N_ARRAY_CTOR) &&
-				isctorv(recv) != 0;
-			apre: JsRead->V;
-			apre = mkundef();
-			if(isctor != 0)
-				apre = constructv(g, rr, recv, mkundef(), nil);
-			lastit: JsRead->V;
-			lastit = mkundef();
-			if(x.tag == JsRead->VOBJ && x.o.nkind == OK_LIST &&
-			   x.o.takind == 0 && isctor == 0){
-				# elements are read one at a time: the mapper may
-				# change the ones that follow
-				for(i = 0; i < x.o.nelem; i++){
-					v := x.o.elems[i];
-					if(havemf){
-						two := array[2] of JsRead->V;
-						two[0] = v;
-						two[1] = mkint(i);
-						v = callv(g, rr, mf, thv, two);
-					}
-					listpush(no, v);
-				}
-			}else if(x.tag == JsRead->VSTR){
-				itar = 1;
-				for(i = 0; i < len x.s; i++){
-					v := mkstr(x.s[i:i+1]);
-					if(havemf){
-						two := array[2] of JsRead->V;
-						two[0] = v;
-						two[1] = mkint(i);
-						v = callv(g, rr, mf, thv, two);
-					}
-					listpush(no, v);
-				}
-			}else{
-				xv := x;
-				if(x.tag != JsRead->VOBJ &&
-				   x.tag != JsRead->VFUNC &&
-				   x.tag != VNATIVE)
-					xv = mkboxprim(x);
-				iv := getprop(xv, "@@iterator");
-				if(getmeth(iv) != 0){
-					itar = 1;
-					it := callv(g, rr, iv, xv, nil);
-					lastit = it;
-					nv := getprop(it, "next");
-					# an abrupt completion closes the iterator
+			isctor := isctorv(recv) != 0;
+			xv := x;
+			if(x.tag != JsRead->VOBJ &&
+			   x.tag != JsRead->VFUNC &&
+			   x.tag != VNATIVE)
+				xv = mkboxprim(x);
+			iv := getprop(x, "@@iterator");
+			if(iv.tag != JsRead->VUNDEF && iv.tag != JsRead->VNULL){
+				if(iscallablev(iv) == 0)
+					typethrow("value is not a function");
+				av0: JsRead->V;
+				if(isctor != 0)
+					av0 = constructv(g, rr, recv,
+						mkundef(), nil);
+				else
+					av0 = mkobj(newlist());
+				it := callv(g, rr, iv, xv, nil);
+				if(isobjv(it) == 0)
+					typethrow("iterator is not an object");
+				nv0 := getprop(it, "next");
+				k0 := 0;
+				for(;;){
+					res := callv(g, rr, nv0, it, nil);
+					if(isobjv(res) == 0)
+						typethrow("iterator result is not an object");
+					if(truthy(getprop(res, "done")))
+						break;
+					v := getprop(res, "value");
 					{
-					for(;;){
-						res := callv(g, rr, nv, it, nil);
-						if(truthy(getprop(res, "done")))
-							break;
-						v := getprop(res, "value");
-						if(havemf){
-							two := array[2] of JsRead->V;
-							two[0] = v;
-							two[1] = mkint(no.nelem);
-							v = callv(g, rr, mf, thv, two);
-						}
-						listpush(no, v);
+					if(havemf){
+						two := array[2] of JsRead->V;
+						two[0] = v;
+						two[1] = mkint(k0);
+						v = callv(g, rr, mf, thv,
+							two);
 					}
+					cdefine(av0, k0, v);
 					} exception ex9 {
 					"*" =>
+						savedv := throwval;
 						iterclosequiet(it);
+						throwval = savedv;
 						raise ex9;
 					}
-				}else{
-					n := int numval(getprop(xv, "length"));
-					for(i = 0; i < n; i++){
-						v := getindex(xv, mkint(i));
-						if(havemf){
-							two := array[2] of JsRead->V;
-							two[0] = v;
-							two[1] = mkint(i);
-							v = callv(g, rr, mf, thv, two);
-						}
-						listpush(no, v);
-					}
+					k0++;
 				}
-			}
-			# when this is a constructor, build the result through it
-			if(isctor != 0){
-				av := array[1] of JsRead->V;
-				av[0] = mkint(no.nelem);
-				av2 := mkundef();
-				if(itar != 0){
-					av2 = apre;
-					# an abrupt completion closes the iterator
-					{
-					for(i = 0; i < no.nelem; i++)
-						cset(av2, i, no.elems[i]);
-					setprop(av2, "length",
-						mkint(no.nelem));
-					if(setok == 0)
-						typethrow("Cannot assign to read only property");
-					} exception exa {
-					"*" =>
-						iterclosequiet(lastit);
-						raise exa;
-					}
-					return av2;
-				}
-				av2 = constructv(g, rr, recv, mkundef(), av);
-				for(i = 0; i < no.nelem; i++)
-					cset(av2, i, no.elems[i]);
-				setprop(av2, "length", mkint(no.nelem));
+				setprop(av0, "length", mkint(k0));
 				if(setok == 0)
 					typethrow("Cannot assign to read only property");
-				return av2;
+				return av0;
 			}
-			return mkobj(no);
+			lv := getprop(xv, "length");
+			lnv := numval(toprim(g, rr, lv, "number"));
+			lenr: real;
+			if(isnanx(lnv) || lnv <= 0.0)
+				lenr = 0.0;
+			else if(isinfx(lnv) || lnv > 9007199254740991.0)
+				lenr = 9007199254740991.0;
+			else
+				lenr = real truncr(lnv);
+			if(lenr > 4294967295.0)
+				errthrow(E_RANGE, "Invalid array length");
+			alen0 := truncr(lenr);
+			avA: JsRead->V;
+			if(isctor != 0){
+				carg := array[1] of JsRead->V;
+				if(lenr > 2147483647.0)
+					carg[0] = mkreal(lenr);
+				else
+					carg[0] = mkint(alen0);
+				avA = constructv(g, rr, recv,
+					mkundef(), carg);
+			}else
+				avA = mkobj(newlist());
+			for(i = 0; i < alen0; i++){
+				v := getindex(xv, mkint(i));
+				if(havemf){
+					two := array[2] of JsRead->V;
+					two[0] = v;
+					two[1] = mkint(i);
+					v = callv(g, rr, mf, thv, two);
+				}
+				cdefine(avA, i, v);
+			}
+			setprop(avA, "length", mkint(alen0));
+			if(setok == 0)
+				typethrow("Cannot assign to read only property");
+			return avA;
 		}
 		if((id == N_ARR_REDUCE || id == N_ARR_REDUCER) &&
 		   !(recv.tag == JsRead->VOBJ &&
@@ -34937,11 +34954,25 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			}
 			return tgtf;
 		}
+		if(id == N_ARR_ENTRIES || id == N_ARR_KEYS ||
+		   id == N_ARR_VALUES){
+			mode := 0;
+			if(id == N_ARR_ENTRIES)
+				mode = 2;
+			else if(id == N_ARR_KEYS)
+				mode = 1;
+			io := ref JsRead->Obj;
+			io.nkind = OK_ITER;
+			io.pval = recv;
+			io.etype = mode;
+			io.off = 0;
+			if(arriterproto != nil)
+				io.proto = arriterproto;
+			return mkobj(io);
+		}
 		if(recv.tag == JsRead->VOBJ &&
 		   recv.o.nkind == OK_LIST &&
-		   recv.o.tstr == "@@args" &&
-		   !(id == N_ARR_ENTRIES || id == N_ARR_KEYS ||
-		     id == N_ARR_VALUES))
+		   recv.o.tstr == "@@args")
 			recv = mkobj(materialize(recv));
 		if(!(recv.tag == JsRead->VOBJ && recv.o.nkind == OK_LIST)){
 			if(recv.tag == JsRead->VBOOL ||
@@ -48302,20 +48333,8 @@ cdefine(tgt: JsRead->V, k: int, val: JsRead->V)
 		setindex(tgt, mkint(k), val);
 		return;
 	}
-	if(tgt.tag == JsRead->VOBJ && tgt.o.nkind == OK_LIST &&
-	   tgt.o.takind == 0){
+	if(tgt.tag == JsRead->VOBJ){
 		cset(tgt, k, val);
-		return;
-	}
-	if(tgt.tag == JsRead->VOBJ &&
-	   tgt.o.nkind == OK_PLAIN){
-		d := ref JsRead->Obj;
-		d.nkind = OK_PLAIN;
-		setplain(d, "value", val);
-		setplain(d, "writable", mkbool(1));
-		setplain(d, "enumerable", mkbool(1));
-		setplain(d, "configurable", mkbool(1));
-		defpropobj(tgt.o, sys->sprint("%d", k), d);
 		return;
 	}
 	setindex(tgt, mkint(k), val);
