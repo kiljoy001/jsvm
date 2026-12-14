@@ -50218,6 +50218,8 @@ refset(g: ref G, fr: ref Frame, rv: JsRead->V, val: JsRead->V)
 			gsetchk(g, nmr, val);
 	}else if(rv.o.refkind == 3)
 		vrefset(fr, rv.o.off, val);
+	else if(rv.o.refkind == 2)
+		argset(fr, rv.o.off, val);
 	else if(rv.o.off >= 0 && rv.o.off < len fr.loc)
 		locset(fr, rv.o.off, val);
 }
@@ -50245,6 +50247,8 @@ refget(g: ref G, fr: ref Frame, rv: JsRead->V): JsRead->V
 	}
 	if(rv.o.refkind == 3)
 		return vrefget(fr, rv.o.off);
+	if(rv.o.refkind == 2)
+		return argget(fr, rv.o.off);
 	if(rv.o.off >= 0 && rv.o.off < len fr.loc)
 		return locget(fr, rv.o.off);
 	return mkundef();
