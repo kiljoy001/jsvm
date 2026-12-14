@@ -40828,6 +40828,14 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(mf.tag != JsRead->VUNDEF && mf.tag != JsRead->VFUNC &&
 		   mf.tag != VNATIVE)
 			typethrow("mapper must be a function");
+		targetv: JsRead->V;
+		cone2: array of JsRead->V;
+		cres2: JsRead->V;
+		track2: int;
+		o: ref JsRead->Obj;
+		val: JsRead->V;
+		two: array of JsRead->V;
+		targetv = mkundef();
 		tmp := newlist();
 		iv := getprop(x, "@@iterator");
 		if(getmeth(iv) != 0){
@@ -40835,27 +40843,59 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			nv := getprop(it, "next");
 			for(;;){
 				res := callv(g, rr, nv, it, nil);
+				if(!((res.tag == JsRead->VOBJ &&
+				      res.o.nkind != OK_SYMBOL) ||
+				     res.tag == JsRead->VFUNC ||
+				     res.tag == VNATIVE))
+					typethrow("iterator result is not an object");
 				if(truthy(getprop(res, "done")))
 					break;
 				listpush(tmp, getprop(res, "value"));
 			}
 		}else{
 			n := alenv(x);
-			for(i := 0; i < n; i++)
-				listpush(tmp, agetv(x, i));
+			if(custom != 0){
+				cone2 = array[1] of JsRead->V;
+				cone2[0] = mkint(n);
+				cres2 = constructv(g, rr, recv,
+					mkundef(), cone2);
+				if(cres2.tag != JsRead->VOBJ ||
+				   cres2.o.nkind != OK_LIST ||
+				   cres2.o.takind == 0)
+					typethrow("constructor did not return a typed array");
+				if(!taoob(cres2) && talen(cres2.o) < n)
+					typethrow("typed array is too small");
+				targetv = cres2;
+			}else{
+				o = newtyped(k, n);
+				tamkbuf(o);
+				targetv = mkobj(o);
+			}
+			for(i := 0; i < n; i++){
+				val = agetv(x, i);
+				if(mf.tag == JsRead->VFUNC ||
+				   mf.tag == VNATIVE){
+					two = array[2] of JsRead->V;
+					two[0] = val;
+					two[1] = mkint(i);
+					val = callv(g, rr, mf,
+						argat(argv, 2), two);
+				}
+				setprop(targetv, sys->sprint("%d", i),
+					val);
+			}
+			return targetv;
 		}
-		targetv: JsRead->V;
-		targetv = mkundef();
 		if(custom != 0){
-			cone2 := array[1] of JsRead->V;
+			cone2 = array[1] of JsRead->V;
 			cone2[0] = mkint(tmp.nelem);
-			cres2 := constructv(g, rr, recv,
+			cres2 = constructv(g, rr, recv,
 				mkundef(), cone2);
 			if(cres2.tag != JsRead->VOBJ ||
 			   cres2.o.nkind != OK_LIST ||
 			   cres2.o.takind == 0)
 				typethrow("constructor did not return a typed array");
-			track2 := 0;
+			track2 = 0;
 			if(mf.tag != JsRead->VUNDEF && cres2.o.etype == 1 &&
 			   cres2.o.pval.tag == JsRead->VOBJ &&
 			   cres2.o.pval.o.nkind == OK_ABUF &&
@@ -40866,14 +40906,14 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				typethrow("typed array is too small");
 			targetv = cres2;
 		}else{
-			o := newtyped(k, tmp.nelem);
+			o = newtyped(k, tmp.nelem);
 			tamkbuf(o);
 			targetv = mkobj(o);
 		}
 		for(i := 0; i < tmp.nelem; i++){
-			val := tmp.elems[i];
+			val = tmp.elems[i];
 			if(mf.tag == JsRead->VFUNC || mf.tag == VNATIVE){
-				two := array[2] of JsRead->V;
+				two = array[2] of JsRead->V;
 				two[0] = val;
 				two[1] = mkint(i);
 				val = callv(g, rr, mf, argat(argv, 2), two);
