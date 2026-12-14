@@ -456,12 +456,61 @@ lex(src: string): string
 			nl = 0;
 			continue;
 		}
-		if(isalpha(c)){
+		if(isalpha(c) || (c == '\\' && i + 1 < n && src[i+1] == 'u')){
 			st := i;
-			i++;
-			while(i < n && isalnum(src[i]))
-				i++;
-			puttok(TK_ID, src[st:i], 0, 0.0, nl);
+			name := "";
+			for(; i < n; ){
+				if(isalnum(src[i])){
+					name += src[i:i+1];
+					i++;
+					continue;
+				}
+				if(src[i] == '\\' && i + 1 < n &&
+				   src[i+1] == 'u'){
+					j := i + 2;
+					h := 0;
+					ok := 0;
+					if(j < n && src[j] == '{'){
+						j++;
+						k := 0;
+						while(j < n && src[j] != '}'){
+							hv := hexval(src[j]);
+							if(hv < 0)
+								break;
+							h = h * 16 + hv;
+							j++;
+							k++;
+						}
+						if(k > 0 && j < n &&
+						   src[j] == '}'){
+							j++;
+							ok = 1;
+						}
+					}else{
+						ok = 1;
+						for(k := 0; k < 4; k++){
+							hv := -1;
+							if(j + k < n)
+								hv = hexval(src[j+k]);
+							if(hv < 0){
+								ok = 0;
+								break;
+							}
+							h = h * 16 + hv;
+						}
+						j += 4;
+					}
+					if(ok == 0 || h > 16r10FFFF)
+						return "SyntaxError: invalid Unicode escape sequence";
+					name += sys->sprint("%c", h);
+					i = j;
+					continue;
+				}
+				break;
+			}
+			if(name == "")
+				return "SyntaxError: invalid identifier";
+			puttok(TK_ID, name, 0, 0.0, nl);
 			nl = 0;
 			continue;
 		}
@@ -533,6 +582,8 @@ lex(src: string): string
 			out := "";
 			while(i < n && src[i] != q){
 				ch := src[i];
+				if(ch == '\n' || ch == '\r')
+					return "SyntaxError: unterminated string literal";
 				if(ch == '\\' && i + 1 < n){
 					i++;
 					e := src[i];
@@ -593,7 +644,9 @@ lex(src: string): string
 				out += src[i:i+1];
 				i++;
 			}
-			if(i < n) i++;
+			if(i >= n)
+				return "SyntaxError: unterminated string literal";
+			i++;
 			puttok(TK_STR, out, 0, 0.0, nl);
 			nl = 0;
 			continue;
@@ -812,9 +865,10 @@ kwd(s: string): int
 	if(s == "super" || s == "switch" || s == "this" || s == "throw" ||
 	   s == "true" || s == "try" || s == "typeof")
 		return 1;
-	if(s == "var" || s == "void" || s == "while" || s == "with" ||
-	   s == "yield")
+	if(s == "var" || s == "void" || s == "while" || s == "with")
 		return 1;
+	if(s == "yield")
+		return genparse;
 	return 0;
 }
 
@@ -875,6 +929,30 @@ parseBlock(): ref Node
 	return n;
 }
 
+parseLabelStmt(): ref Node
+{
+	lab := cur().s;
+	tp += 2;
+	body := parseStatement();
+	if(perr != "")
+		return nil;
+	if(body != nil){
+		if(body.k == NK_VAR && body.s != "var")
+			perr = "SyntaxError: lexical declaration in label";
+		else if(body.k == NK_CLASSDECL)
+			perr = "SyntaxError: class declaration in label";
+		else if(body.k == NK_FUNCDECL && body.a != nil &&
+		   (body.a.iv & (F_GEN | F_ASYNC)) != 0)
+			perr = "SyntaxError: invalid function declaration in label";
+	}
+	n := mknode(NK_LABEL);
+	n.s = lab;
+	n.a = wrapDecl(body);
+	if(body != nil && body.k == NK_FUNCDECL)
+		n.iv = 1;
+	return n;
+}
+
 parseStatement(): ref Node
 {
 	t := cur();
@@ -887,7 +965,14 @@ parseStatement(): ref Node
 		return mknode(NK_EMPTY);
 	}
 	if(t.k == TK_ID){
-		if(t.s == "var" || t.s == "let" || t.s == "const")
+		if(t.s == "let" && tp + 1 < ntok &&
+		   toks[tp+1].k == TK_PUNC && toks[tp+1].s == ":")
+			return parseLabelStmt();
+		if(t.s == "var" || t.s == "const" ||
+		   (t.s == "let" && tp + 1 < ntok &&
+		    (toks[tp+1].k == TK_ID ||
+		     (toks[tp+1].k == TK_PUNC &&
+		      (toks[tp+1].s == "[" || toks[tp+1].s == "{")))))
 			return parseVar(t.s);
 		if(t.s == "function")
 			return parseFunctionDecl();
@@ -933,15 +1018,9 @@ parseStatement(): ref Node
 			return d;
 		}
 		# label?
-		if(tp + 1 < ntok && toks[tp+1].k == TK_PUNC && toks[tp+1].s == ":"){
-			lab := t.s;
-			tp += 2;
-			body := wrapDecl(parseStatement());
-			n := mknode(NK_LABEL);
-			n.s = lab;
-			n.a = body;
-			return n;
-		}
+		if(tp + 1 < ntok && toks[tp+1].k == TK_PUNC &&
+		   toks[tp+1].s == ":")
+			return parseLabelStmt();
 	}
 	e := parseExpr();
 	semi();
@@ -3706,6 +3785,11 @@ checkNode(n: ref Node, strict: int): string
 	if(n == nil)
 		return "";
 	case n.k {
+	NK_IDENT =>
+		if(strict != 0 && n.s != "eval" && n.s != "arguments" &&
+		   badstrictname(n.s) != 0)
+			return "SyntaxError: reserved word as identifier";
+		return "";
 	NK_WITH =>
 		if(strict != 0)
 			return "SyntaxError: strict mode code may not include a with statement";
@@ -3723,6 +3807,12 @@ checkNode(n: ref Node, strict: int): string
 		return checkClassNode(n, strict);
 	NK_CLASSDECL =>
 		return checkClassNode(n.a, strict);
+	NK_LABEL =>
+		if(strict != 0 && badstrictname(n.s) != 0)
+			return "SyntaxError: Unexpected reserved word as label";
+		if(strict != 0 && n.iv == 1)
+			return "SyntaxError: function declaration in labeled statement";
+		return checkNode(n.a, strict);
 	NK_TRY =>
 		if(n.d != nil){
 			if(strict != 0 && patBadStrict(n.d) != 0)
@@ -4185,8 +4275,9 @@ genExpr(c: ref CC, n: ref Node)
 	case n.k {
 	NK_NUM =>
 		if(n.n == 2){
-			emitop(c, "push_bigint_i32");
-			emit32(c, 0);
+			emitopatom(c, "get_var", atomid(rc, " <big>"));
+			pushstr(c, n.s);
+			emitop(c, "call1");
 		}else if(n.n == 1 && n.iv >= -1 && n.iv <= 7 && real n.iv == n.rv){
 			if(n.iv == -1) emitop(c, "push_minus1");
 			else emitop(c, "push_" + sys->sprint("%d", n.iv));

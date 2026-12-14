@@ -228,7 +228,7 @@ N_PROMISE_ALLSETTLEDKEYED,
 N_DATE_LOCALEDATE, N_DATE_LOCALETIME,
 N_DATE_TOSTRING,
 N_SAB_BYTELEN, N_AGEN_NEXT, N_AGEN_RETURN, N_AGEN_THROW, N_REG_INPUT_SET, N_TMPLOBJ,
-N_PRIVGET, N_PRIVSET, N_PRIVIN, N_PRIVTARGET: con iota;
+N_PRIVGET, N_PRIVSET, N_PRIVIN, N_PRIVTARGET, N_BIGLIT: con iota;
 
 # Temporal instance classes (Obj.cls for OK_PLAIN instances)
 TD_NONE, TD_PDATE, TD_PTIME, TD_DATETIME, TD_DURATION, TD_INSTANT,
@@ -31292,10 +31292,14 @@ doeval(g: ref G, rr: ref JsRead->R, src: string, mode: int,
 	olds := dynstrict;
 	oldnt := newtargetv;
 	olda := evalargscope;
+	oldr := evalrootscope;
 	oldv := evalvisslots;
 	oldnv := nevalvis;
 	olddv: ref JsRead->Obj = nil;
 	didv := 0;
+	evalrootscope = 0;
+	if(mode == 1 && curfr != nil && curfr.f == rootfunc)
+		evalrootscope = 1;
 	if(mode == 1){
 		evalargscope = na;
 		evalvisslots = nav;
@@ -31337,6 +31341,7 @@ doeval(g: ref G, rr: ref JsRead->R, src: string, mode: int,
 		dynstrict = olds;
 		newtargetv = oldnt;
 		evalargscope = olda;
+		evalrootscope = oldr;
 		evalvisslots = oldv;
 		nevalvis = oldnv;
 		if(didv)
@@ -31349,6 +31354,7 @@ doeval(g: ref G, rr: ref JsRead->R, src: string, mode: int,
 		dynstrict = olds;
 		newtargetv = oldnt;
 		evalargscope = olda;
+		evalrootscope = oldr;
 		evalvisslots = oldv;
 		nevalvis = oldnv;
 		if(didv)
@@ -31489,6 +31495,24 @@ frame_varenv(fr: ref Frame): ref JsRead->Obj
 	return varbest;
 }
 
+dynwith(fr: ref Frame, name: string): (int, JsRead->V)
+{
+	for(f := fr; f != nil; f = f.evalup){
+		if(f.f == nil || fisqjs(f.f) == 0)
+			continue;
+		ns := floccount(f.f);
+		for(i := ns - 1; i >= 0; i--){
+			if(flocname(f.f, i) != "<with>")
+				continue;
+			wv := locget(f, i);
+			if(hasprop(wv, name, 0) != 0 &&
+			   scopable(wv, name) != 0)
+				return (1, getprop(wv, name));
+		}
+	}
+	return (0, mkundef());
+}
+
 dynfind(fr: ref Frame, name: string): int
 {
 	if(fr == nil)
@@ -31505,7 +31529,7 @@ dynfind(fr: ref Frame, name: string): int
 	for(i = 0; i < ns; i++){
 		if(i < len f.locals && (f.locals[i].flags & 4) != 0)
 			continue;
-		if(evalargscope != 0){
+		if(evalargscope != 0 || evalrootscope != 0){
 			vis := 0;
 			for(vi := 0; vi < nevalvis; vi++)
 				if(evalvisslots[vi] == i)
@@ -37454,6 +37478,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return mkbool(hasfprop(obj.f, key));
 		}
 		return mkbool(hasbrand(obj, bind));
+	}
+	if(id == N_BIGLIT){
+		return strbigv(strval(argat(argv, 0)));
 	}
 	if(id == N_TMPLOBJ){
 		srct := argat(argv, 0);
@@ -45158,10 +45185,14 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		nm := "";
 		if(argv != nil && len argv >= 1)
 			nm = propekey(argv[0]);
+		(wk0, wv0) := dynwith(evalparent, nm);
+		if(wk0 != 0)
+			return wv0;
 		rootish := 0;
 		if(evalparent == nil || evalparent.f == rootfunc)
 			rootish = 1;
-		if(rootish == 0 || find(g, nm) < 0){
+		if(rootish == 0 || find(g, nm) < 0 ||
+		   (evalrootscope != 0 && nevalvis > 0)){
 			(lk, lf, li) := dynlocate(evalparent, nm);
 			if(lk == 1)
 				return dynslotget(lf, li);
@@ -45179,10 +45210,14 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		nm := "";
 		if(argv != nil && len argv >= 1)
 			nm = propekey(argv[0]);
+		(wk1, wv1) := dynwith(evalparent, nm);
+		if(wk1 != 0)
+			return wv1;
 		rootish := 0;
 		if(evalparent == nil || evalparent.f == rootfunc)
 			rootish = 1;
-		if(rootish == 0 || find(g, nm) < 0){
+		if(rootish == 0 || find(g, nm) < 0 ||
+		   (evalrootscope != 0 && nevalvis > 0)){
 			(lk, lf, li) := dynlocate(evalparent, nm);
 			if(lk == 1)
 				return dynslotget(lf, li);
@@ -45208,13 +45243,22 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			nm = propekey(argv[0]);
 		if(argv != nil && len argv >= 2)
 			v = argv[1];
+		(wk2, wv2) := dynwith(evalparent, nm);
+		if(wk2 != 0){
+			setok = 1;
+			setprop(wv2, nm, v);
+			if(setok == 0 && dynstrict != 0)
+				typethrow("attempt to set a readonly property");
+			return v;
+		}
 		lk := 0;
 		lf: ref Frame = nil;
 		li := -1;
 		rootish := 0;
 		if(evalparent == nil || evalparent.f == rootfunc)
 			rootish = 1;
-		if(rootish == 0 || find(g, nm) < 0)
+		if(rootish == 0 || find(g, nm) < 0 ||
+		   (evalrootscope != 0 && nevalvis > 0))
 			(lk, lf, li) = dynlocate(evalparent, nm);
 		if(lk == 1)
 			dynslotset(lf, li, v);
@@ -49254,6 +49298,7 @@ nframepool: int;
 evalparent: ref Frame;
 pendingevalup: ref Frame;
 evalargscope: int;
+evalrootscope: int;
 evalargscopenext: int;
 evalvisslots: array of int;
 nevalvis: int;
@@ -55875,13 +55920,7 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 					evalargscopenext =
 						evalscope_is_arg(fr.f,
 							scopev);
-					if(evalargscopenext != 0)
-						evalscope_fill(fr.f,
-							scopev);
-					else{
-						evalvisslotsnext = nil;
-						nevalvisnext = 0;
-					}
+					evalscope_fill(fr.f, scopev);
 					pushv(fr, doeval(g, rr,
 						argv[0].s, 1, fr.thisv));
 				}
@@ -60483,6 +60522,7 @@ if(root.tag != JsRead->VFUNC){
 	setg(g, "__dyntypeof", mknative(N_DYNTYPEOF));
 	setg(g, "__gfnchk", mknative(N_GFNCHK));
 	setg(g, " <tmpl>", mknative(N_TMPLOBJ));
+	setg(g, " <big>", mknative(N_BIGLIT));
 	setg(g, "__privget", mknative(N_PRIVGET));
 	setg(g, "__privset", mknative(N_PRIVSET));
 	setg(g, "__privin", mknative(N_PRIVIN));
