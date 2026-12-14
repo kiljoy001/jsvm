@@ -218,7 +218,8 @@ N_WEAKREF_CTOR, N_WEAKREF_DEREF, N_FINREG_CTOR, N_FINREG_REGISTER,
 N_FINREG_UNREGISTER, N_FINREG_CLEANUP, N_AGGERR_CTOR,
 N_NUM_TOLOCALE, N_BIG_TOLOCALE, N_FUNC_TOSTRING, N_THROWTT,
 N_WMAP_GETORINSERT, N_WMAP_GETORINSERTCOMPUTED,
-N_BOOL_TOSTRING, N_BOOL_VALUEOF, N_FINWRAP, N_FINTHUNK: con iota;
+N_BOOL_TOSTRING, N_BOOL_VALUEOF, N_FINWRAP, N_FINTHUNK,
+N_SAB_BYTELEN: con iota;
 
 # Temporal instance classes (Obj.cls for OK_PLAIN instances)
 TD_NONE, TD_PDATE, TD_PTIME, TD_DATETIME, TD_DURATION, TD_INSTANT,
@@ -3191,9 +3192,9 @@ getprop(v: JsRead->V, name: string): JsRead->V
 				return mkstr(v.o.pval.s[bi:bi+1]);
 		}
 		if(v.o.proto != nil)
-			return getprop(mkobj(v.o.proto), name);
+			return getproprecv(v.o.proto, v, name);
 		if(objproto != nil && v.o != objproto)
-			return getprop(mkobj(objproto), name);
+			return getproprecv(objproto, v, name);
 		return mkundef();
 	}
 	if(v.tag == JsRead->VFUNC){
@@ -4348,16 +4349,13 @@ getprop(v: JsRead->V, name: string): JsRead->V
 				return mknative(N_SAB_CTOR);
 			return mknative(N_ABUF_CTOR);
 		}
-		if(name == "byteLength")
-			return mkint(o.off);
-		if(name == "maxByteLength")
-			return mkint(o.nelem);
+		if(name == "@@toStringTag"){
+			if(o.tstr == "shared")
+				return mkstr("SharedArrayBuffer");
+			return mkstr("ArrayBuffer");
+		}
 		if(name == "immutable")
 			return mkbool(o.tstr == "immutable");
-		if(name == "resizable")
-			return mkbool(o.refkind != 0 && o.tstr != "detached");
-		if(name == "detached")
-			return mkbool(o.tstr == "detached");
 		if(name == "resize")
 			return nat(name, N_ABUF_RESIZE);
 		if(name == "transfer")
@@ -4369,10 +4367,6 @@ getprop(v: JsRead->V, name: string): JsRead->V
 		if(o.tstr == "shared"){
 			if(name == "grow")
 				return nat(name, N_SAB_GROW);
-			if(name == "maxByteLength")
-				return nat(name, N_SAB_MAXLEN);
-			if(name == "growable")
-				return mkbool(o.refkind != 0);
 			if(name == "@@toStringTag")
 				return mkstr("SharedArrayBuffer");
 		}
@@ -4655,17 +4649,8 @@ getprop(v: JsRead->V, name: string): JsRead->V
 		* => q = objproto;
 		}
 	}
-	if(q != nil && q != o){
-		pvq := getprop(mkobj(q), name);
-		# accessors found on the prototype chain still see this object
-		if(pvq.tag == JsRead->VOBJ && pvq.o.nkind == OK_ACCESSOR){
-			gvq := pvq.o.gfn;
-			if(gvq.tag == JsRead->VFUNC || gvq.tag == VNATIVE)
-				return callv(curg, currr, gvq, v, nil);
-			return mkundef();
-		}
-		return pvq;
-	}
+	if(q != nil && q != o)
+		return getproprecv(q, v, name);
 	if(name == "toString")
 		return nat(name, N_TOSTRING);
 	if(name == "valueOf")
@@ -25429,6 +25414,11 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		o.nelem = max7;
 		o.refkind = gro7;
 		o.tstr = "shared";
+		sp7 := subproto();
+		if(sp7 != nil)
+			o.proto = sp7;
+		else if(sabproto != nil)
+			o.proto = sabproto;
 		return mkobj(o);
 	}
 	if(id == N_SAB_GROW){
@@ -25466,18 +25456,57 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(recv.tag != JsRead->VOBJ || recv.o.nkind != OK_ABUF ||
 		   recv.o.tstr != "shared")
 			typethrow("not a SharedArrayBuffer");
+		lenb := recv.o.off;
 		lo := tointarg(argat(argv, 0), 0);
-		hi := recv.o.off;
-		if(argv != nil && len argv >= 2)
-			hi = tointarg(argv[1], hi);
-		if(lo < 0) lo = 0;
-		if(hi > recv.o.off) hi = recv.o.off;
-		if(hi < lo) hi = lo;
-		o := ref JsRead->Obj;
-		o.nkind = OK_ABUF;
-		o.off = hi - lo;
-		o.tstr = "shared";
-		return mkobj(o);
+		if(lo < 0)
+			lo = lenb + lo;
+		if(lo < 0)
+			lo = 0;
+		if(lo > lenb)
+			lo = lenb;
+		hi := lenb;
+		if(argv != nil && len argv >= 2 &&
+		   argv[1].tag != JsRead->VUNDEF)
+			hi = tointarg(argv[1], lenb);
+		if(hi < 0)
+			hi = lenb + hi;
+		if(hi < 0)
+			hi = 0;
+		if(hi > lenb)
+			hi = lenb;
+		if(hi < lo)
+			hi = lo;
+		ctor := getprop(recv, "constructor");
+		sp := mkundef();
+		if(ctor.tag != JsRead->VUNDEF){
+			if(!(ctor.tag == JsRead->VOBJ ||
+			   ctor.tag == JsRead->VFUNC ||
+			   ctor.tag == VNATIVE) ||
+			   (ctor.tag == JsRead->VOBJ &&
+			    ctor.o.nkind == OK_SYMBOL))
+				typethrow("constructor is not an object");
+			sp = getprop(ctor, "@@species");
+		}
+		if(sp.tag == JsRead->VUNDEF || sp.tag == JsRead->VNULL)
+			sp = mknative(N_SAB_CTOR);
+		if(sp.tag != JsRead->VFUNC && sp.tag != VNATIVE)
+			typethrow("species is not a constructor");
+		nl := hi - lo;
+		spec := constructv(g, rr, sp, mkundef(),
+			array[1] of {* => mkint(nl)});
+		if(spec.tag != JsRead->VOBJ || spec.o.nkind != OK_ABUF)
+			typethrow("species did not return a SharedArrayBuffer");
+		if(spec.o.tstr != "shared")
+			typethrow("species did not return a SharedArrayBuffer");
+		if(spec.o == recv.o)
+			typethrow("species returned the same SharedArrayBuffer");
+		if(spec.o.off < nl)
+			typethrow("species returned a too-small SharedArrayBuffer");
+		tabytesof(recv.o);
+		tabytesof(spec.o);
+		for(i7s := 0; i7s < nl; i7s++)
+			spec.o.elems[i7s] = recv.o.elems[lo + i7s];
+		return spec;
 	}
 	if(id >= N_ATOMICS_ADD && id <= N_ATOMICS_PAUSE){
 		if(id == N_ATOMICS_PAUSE)
@@ -28287,9 +28316,12 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				typethrow("not an ArrayBuffer");
 			if(id == N_ABUF_DETACHED)
 				return mkbool(recv.o.tstr == "detached");
-			if(id == N_ABUF_MAXLEN)
+			if(id == N_ABUF_MAXLEN){
+				if(recv.o.tstr == "detached")
+					return mkint(0);
 				return mkint(recv.o.nelem);
-			return mkbool(recv.o.nelem > recv.o.off);
+			}
+			return mkbool(recv.o.refkind != 0);
 		}
 		if(id == N_ABUF_RESIZE || id == N_ABUF_TRANSFER ||
 		   id == N_ABUF_TRANSFERFIXED || id == N_ABUF_TRANSFERIMM){
@@ -28297,18 +28329,25 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			   recv.o.tstr == "shared")
 				typethrow("this value is not an ArrayBuffer");
 			bo := recv.o;
-			if(bo.tstr == "detached")
-				typethrow("ArrayBuffer is detached");
 			if(id == N_ABUF_RESIZE){
 				if(bo.refkind == 0)
 					typethrow("ArrayBuffer is not resizable");
-				n := int numval(toprim(g, rr, argat(argv, 0), "number"));
+				if(bo.tstr == "immutable")
+					typethrow("ArrayBuffer is immutable");
+				rg := numval(toprim(g, rr, argat(argv, 0),
+					"number"));
 				if(bo.tstr == "detached")
 					typethrow("ArrayBuffer is detached");
-				if(n < 0)
-					n = 0;
-				if(n > bo.nelem)
-					errthrow(E_RANGE, "invalid ArrayBuffer length");
+				n := 0;
+				if(!isnanx(rg)){
+					if(rg < 0.0 || isinfx(rg))
+						errthrow(E_RANGE,
+							"invalid ArrayBuffer length");
+					n = truncr(rg);
+					if(rg > real bo.nelem)
+						errthrow(E_RANGE,
+							"invalid ArrayBuffer length");
+				}
 				if(n > len bo.elems){
 					ne4 := array[n] of JsRead->V;
 					for(i4 := 0; i4 < len bo.elems; i4++)
@@ -28328,10 +28367,27 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			}
 			n := bo.off;
 			if(argv != nil && len argv >= 1 &&
-			   argat(argv, 0).tag != JsRead->VUNDEF)
-				n = int numval(toprim(g, rr, argat(argv, 0), "number"));
+			   argat(argv, 0).tag != JsRead->VUNDEF){
+				rg2 := numval(toprim(g, rr, argat(argv, 0),
+					"number"));
+				if(bo.tstr == "detached")
+					typethrow("ArrayBuffer is detached");
+				if(isnanx(rg2))
+					n = 0;
+				else{
+					if(rg2 < 0.0 || isinfx(rg2))
+						errthrow(E_RANGE,
+							"invalid ArrayBuffer length");
+					if(rg2 > 67108864.0)
+						errthrow(E_RANGE,
+							"invalid ArrayBuffer length");
+					n = truncr(rg2);
+				}
+			}
 			if(bo.tstr == "detached")
 				typethrow("ArrayBuffer is detached");
+			if(bo.tstr == "immutable")
+				typethrow("ArrayBuffer is immutable");
 			if(n < 0)
 				n = 0;
 			if(n > 67108864)
@@ -28341,19 +28397,21 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(id == N_ABUF_TRANSFERIMM)
 				no.tstr = "immutable";
 			no.off = n;
-			if(id == N_ABUF_TRANSFER)
+			if(id == N_ABUF_TRANSFER && bo.refkind != 0)
 				no.nelem = bo.nelem;
 			else
 				no.nelem = n;
-			if(id == N_ABUF_TRANSFER)
+			if(id == N_ABUF_TRANSFER && bo.refkind != 0)
 				no.refkind = bo.refkind;
+			if(abufproto != nil)
+				no.proto = abufproto;
 			no.elems = array[n] of JsRead->V;
-			no.takind = bo.takind;
+			no.takind = 0;
 			no.etype = n;
+			tabytesof(bo);
 			ncp := bo.off;
 			if(ncp > n)
 				ncp = n;
-			# the backing byte array may be lazily allocated
 			if(ncp > len bo.elems)
 				ncp = len bo.elems;
 			for(i5 := 0; i5 < ncp; i5++)
@@ -28371,6 +28429,28 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				typethrow("this value cannot be a SharedArrayBuffer");
 			if(recv.o.tstr == "detached")
 				typethrow("ArrayBuffer is detached");
+			lenb := recv.o.off;
+			lo := tointarg(argat(argv, 0), 0);
+			if(lo < 0)
+				lo = lenb + lo;
+			if(lo < 0)
+				lo = 0;
+			if(lo > lenb)
+				lo = lenb;
+			hi := lenb;
+			if(argv != nil && len argv >= 2 &&
+			   argv[1].tag != JsRead->VUNDEF)
+				hi = tointarg(argv[1], lenb);
+			if(hi < 0)
+				hi = lenb + hi;
+			if(hi < 0)
+				hi = 0;
+			if(hi > lenb)
+				hi = lenb;
+			if(hi < lo)
+				hi = lo;
+			if(recv.o.tstr == "detached")
+				typethrow("ArrayBuffer is detached");
 			ctor := getprop(recv, "constructor");
 			sp := mkundef();
 			if(ctor.tag != JsRead->VUNDEF){
@@ -28386,16 +28466,6 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				sp = mknative(N_ABUF_CTOR);
 			if(sp.tag != JsRead->VFUNC && sp.tag != VNATIVE)
 				typethrow("species is not a constructor");
-			lo := tointarg(argat(argv, 0), 0);
-			hi := recv.o.off;
-			if(argv != nil && len argv >= 2)
-				hi = tointarg(argv[1], hi);
-			if(lo < 0)
-				lo = 0;
-			if(hi > recv.o.off)
-				hi = recv.o.off;
-			if(hi < lo)
-				hi = lo;
 			nl := hi - lo;
 			spec := constructv(g, rr, sp, mkundef(),
 				array[1] of {* => mkint(nl)});
@@ -28410,12 +28480,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				typethrow("species returned a detached ArrayBuffer");
 			if(spec.o.off < nl)
 				typethrow("species returned a too-small ArrayBuffer");
-			spec.o.off = nl;
-			if(spec.o.elems == nil || spec.o.etype < nl){
-				spec.o.elems = array[nl] of JsRead->V;
-				spec.o.etype = nl;
-			}
-			spec.o.takind = recv.o.takind;
+			tabytesof(recv.o);
+			tabytesof(spec.o);
 			for(i7 := 0; i7 < nl; i7++)
 				spec.o.elems[i7] = recv.o.elems[lo + i7];
 			return spec;
@@ -28444,6 +28510,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		spa2 := subproto();
 		if(spa2 != nil)
 			o.proto = spa2;
+		else if(abufproto != nil)
+			o.proto = abufproto;
 		return mkobj(o);
 	}
 	if(id >= N_TA_INT8 && id <= N_TA_BIGUINT64){
@@ -29687,10 +29755,13 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return mkint(dvo.nelem);
 		return mkint(dvo.off);
 	}
-	if(id == N_ABUF_GETLEN){
-		if(recv.tag != JsRead->VOBJ || recv.o.nkind != OK_ABUF ||
-		   recv.o.tstr == "shared")
+	if(id == N_ABUF_GETLEN || id == N_SAB_BYTELEN){
+		if(recv.tag != JsRead->VOBJ || recv.o.nkind != OK_ABUF)
 			typethrow("not an ArrayBuffer");
+		if(id == N_ABUF_GETLEN && recv.o.tstr == "shared")
+			typethrow("not an ArrayBuffer");
+		if(id == N_SAB_BYTELEN && recv.o.tstr != "shared")
+			typethrow("not a SharedArrayBuffer");
 		return mkint(recv.o.off);
 	}
 	if(id >= N_ARR_FINDLAST && id <= N_ARR_TOSTRING){
@@ -31337,8 +31408,13 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				}
 				return mkobj(arrproto);
 			}
-			if(o.nkind == OK_ABUF)
+			if(o.nkind == OK_ABUF){
+				if(o.proto != nil)
+					return mkobj(o.proto);
+				if(o.tstr == "shared" && sabproto != nil)
+					return mkobj(sabproto);
 				return mkobj(abufproto);
+			}
 			if(o.nkind == OK_BOUND)
 				return mkobj(funcproto);
 			if(o.nkind == OK_DVIEW){
@@ -43439,10 +43515,12 @@ if(root.tag != JsRead->VFUNC){
 	sabb.nkind = OK_ACCESSOR;
 	sabb.gfn = mkn(N_SAB_GROWABLE, "get growable");
 	setplain(sabproto, "growable", mkobj(sabb));
-	sabc := ref JsRead->Obj;
-	sabc.nkind = OK_ACCESSOR;
-	sabc.gfn = mkn(N_SAB_TAG, "get [Symbol.toStringTag]");
-	setplain(sabproto, "@@toStringTag", mkobj(sabc));
+	setplain(sabproto, "@@toStringTag", mkstr("SharedArrayBuffer"));
+	pfset(sabproto, "@@toStringTag", P_NONENUM | P_NONWRITE, 1);
+	sabg := ref JsRead->Obj;
+	sabg.nkind = OK_ACCESSOR;
+	sabg.gfn = mkn(N_SAB_BYTELEN, "get byteLength");
+	setplain(sabproto, "byteLength", mkobj(sabg));
 	sabp := getnatprop(N_SAB_CTOR);
 	setplain(sabp, "prototype", mkobj(sabproto));
 	atom := ref JsRead->Obj;
@@ -43912,6 +43990,10 @@ if(root.tag != JsRead->VFUNC){
 	}
 	abufproto = ref JsRead->Obj;
 	abufproto.nkind = OK_PLAIN;
+	setplain(abufproto, "constructor",
+		mkn(N_ABUF_CTOR, "constructor"));
+	setplain(abufproto, "@@toStringTag", mkstr("ArrayBuffer"));
+	pfset(abufproto, "@@toStringTag", P_NONENUM | P_NONWRITE, 1);
 	setplain(abufproto, "slice", mkn(N_ABUF_SLICE, "slice"));
 	setplain(abufproto, "resize", mkn(N_ABUF_RESIZE, "resize"));
 	setplain(abufproto, "transfer", mkn(N_ABUF_TRANSFER, "transfer"));
