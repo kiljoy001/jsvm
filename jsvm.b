@@ -45685,7 +45685,12 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					}else if(hasplain(curgobj, nm))
 						setplain(curgobj, nm, v);
 				}
+				existedg := find(g, nm) >= 0;
 				setg(g, nm, v);
+				if(id == N_DYNSET && existedg == 0 &&
+				   curgobj != nil)
+					setplain(curgobj, "@@imp:" + nm,
+						mkbool(1));
 			}
 		}
 		return v;
