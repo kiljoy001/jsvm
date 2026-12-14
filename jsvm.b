@@ -7247,6 +7247,18 @@ setprop(v: JsRead->V, name: string, val: JsRead->V)
 			return;
 		}
 		setplain(o, name, val);
+		if(o == arrproto){
+			avp := arrayindexval(name);
+			if(avp >= 0.0 && avp + 1.0 >
+			   numval(getplain(o, "length"))){
+				if(avp + 1.0 > 2147483647.0)
+					setplain(o, "length",
+						mkreal(avp + 1.0));
+				else
+					setplain(o, "length",
+						mkint(truncr(avp + 1.0)));
+			}
+		}
 		if(isbuiltinproto(o) && (pfget(o, name) & P_NONENUM) == 0)
 			pfset(o, name, P_USER, 1);
 	* =>
@@ -8341,7 +8353,7 @@ setindex(v: JsRead->V, key: JsRead->V, val: JsRead->V)
 				ta_set_recv(o, knm, val, v);
 				return;
 			}
-		}else if(tc0 != 0){
+		}else if(arrayindexval(knm) >= 0.0){
 			aiL := arrayname(knm);
 			ownL := 0;
 			if(aiL >= 0){
@@ -8386,11 +8398,15 @@ setindex(v: JsRead->V, key: JsRead->V, val: JsRead->V)
 				return;
 		}
 		i := -1;
-		if(key.tag == JsRead->VINT)
-			i = key.b;
-		else if(key.tag == JsRead->VREAL)
-			i = int key.r;
-		else if(key.tag == JsRead->VSTR)
+		if(key.tag == JsRead->VINT){
+			if(key.b >= 0 && key.b < 1000000)
+				i = key.b;
+		}else if(key.tag == JsRead->VREAL){
+			if(!isnanx(key.r) && !isinfx(key.r) &&
+			   key.r >= 0.0 && key.r < 1000000.0 &&
+			   real (int key.r) == key.r)
+				i = int key.r;
+		}else if(key.tag == JsRead->VSTR)
 			i = arrayname(key.s);
 		if(i >= 0 && i < 1000000 && o.nprop == 0 &&
 		   o.frozen == 0){
@@ -8467,6 +8483,22 @@ setindex(v: JsRead->V, key: JsRead->V, val: JsRead->V)
 			delprop(mkobj(o), mkstr(holekey(i)));
 			return;
 		}
+		if(o.takind == 0){
+			rv := arrayindexval(knm);
+			if(rv >= 0.0){
+				setprop(v, knm, val);
+				if(setok != 0){
+					cur := real o.nelem;
+					if(hasplain(o, "@@alen"))
+						cur = numval(getplain(
+							o, "@@alen"));
+					if(rv + 1.0 > cur)
+						setplain(o, "@@alen",
+							mkreal(rv + 1.0));
+				}
+				return;
+			}
+		}
 	}
 	setprop(v, strval(key), val);
 }
@@ -8537,11 +8569,15 @@ faststore(ov: JsRead->V, key: JsRead->V, val: JsRead->V): int
 			return -1;
 	}
 	i := -1;
-	if(key.tag == JsRead->VINT)
-		i = key.b;
-	else if(key.tag == JsRead->VREAL)
-		i = int key.r;
-	else if(key.tag == JsRead->VSTR)
+	if(key.tag == JsRead->VINT){
+		if(key.b >= 0 && key.b < 1000000)
+			i = key.b;
+	}else if(key.tag == JsRead->VREAL){
+		if(!isnanx(key.r) && !isinfx(key.r) &&
+		   key.r >= 0.0 && key.r < 1000000.0 &&
+		   real (int key.r) == key.r)
+			i = int key.r;
+	}else if(key.tag == JsRead->VSTR)
 		i = arrayname(key.s);
 	if(i < 0 || i >= 1000000)
 		return -1;
@@ -29270,7 +29306,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 	}
 	if(id == N_OBJ_TOSTRING){
 		tag := "Object";
-		case recv.tag {
+		if(recv.tag == JsRead->VOBJ && recv.o == arrproto)
+			tag = "Array";
+		else case recv.tag {
 		JsRead->VUNDEF => tag = "Undefined";
 		JsRead->VNULL => tag = "Null";
 		JsRead->VBOOL => tag = "Boolean";
@@ -34189,7 +34227,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			   recv.b < len nativeprops && nativeprops[recv.b] != nil &&
 			   getplain(nativeprops[recv.b], nm).tag != JsRead->VUNDEF)
 				return mkbool(1);
-			if(objproto == nil || !hasplain(objproto, nm))
+			if((objproto == nil || !hasplain(objproto, nm)) &&
+			   (funcproto == nil || !hasplain(funcproto, nm)))
 				if(getprop(recv, nm).tag != JsRead->VUNDEF)
 					return mkbool(1);
 			return mkbool(0);
@@ -54036,6 +54075,7 @@ if(root.tag != JsRead->VFUNC){
 		spp.gfn = mkn(N_SPECIES_GET,
 			"get [Symbol.species]");
 		setplain(scvo, "@@species", mkobj(spp));
+		pfset(scvo, "@@species", P_NONENUM, 1);
 	}
 	setg(g, "Promise", mknative(N_PROMISE_CTOR));
 	prc := getnatprop(N_PROMISE_CTOR);
@@ -54043,6 +54083,7 @@ if(root.tag != JsRead->VFUNC){
 	spa.nkind = OK_ACCESSOR;
 	spa.gfn = mkn(N_SPECIES_GET, "get [Symbol.species]");
 	setplain(prc, "@@species", mkobj(spa));
+	pfset(prc, "@@species", P_NONENUM, 1);
 	# @@species accessors for the remaining built-in constructors
 	natlen[N_SPECIES_GET] = 0;
 	for(spj := 0; spj < 7; spj++){
@@ -54065,6 +54106,7 @@ if(root.tag != JsRead->VFUNC){
 		spv2.nkind = OK_ACCESSOR;
 		spv2.gfn = mkn(N_SPECIES_GET, "get [Symbol.species]");
 		setplain(scv, "@@species", mkobj(spv2));
+		pfset(scv, "@@species", P_NONENUM, 1);
 	}
 	for(spk := N_TA_INT8 + 1; spk <= N_TA_BIGUINT64; spk++){
 		scv2 := getnatprop(spk);
