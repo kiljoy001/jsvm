@@ -3231,6 +3231,31 @@ checkClassNode(cn: ref Node, outerstrict: int): string
 	return "";
 }
 
+hasTopReturn(n: ref Node): int
+{
+	if(n == nil)
+		return 0;
+	case n.k {
+	NK_RETURN =>
+		return 1;
+	NK_FUNC or NK_ARROW or NK_CLASSDECL or NK_CLASS =>
+		return 0;
+	}
+	if(hasTopReturn(n.a) != 0)
+		return 1;
+	if(hasTopReturn(n.b) != 0)
+		return 1;
+	if(hasTopReturn(n.c) != 0)
+		return 1;
+	if(hasTopReturn(n.d) != 0)
+		return 1;
+	if(n.kids != nil)
+		for(i := 0; i < len n.kids; i++)
+			if(hasTopReturn(n.kids[i]) != 0)
+				return 1;
+	return 0;
+}
+
 checkNode(n: ref Node, strict: int): string
 {
 	if(n == nil)
@@ -3638,7 +3663,14 @@ gen(c: ref CC, n: ref Node)
 		cptreset(c);
 		if(n.iv > 0)
 			pushLexAliases(c, n.iv - 1);
-		if(n.a != nil) gen(c, n.a);
+		if(n.a != nil){
+			if(n.a.k == NK_VAR)
+				gen(c, n.a);
+			else{
+				genExpr(c, n.a);
+				emitop(c, "drop");
+			}
+		}
 		top := c.ncode;
 		ctrlpush(c, 1);
 		jf := -1;
@@ -3648,7 +3680,10 @@ gen(c: ref CC, n: ref Node)
 		}
 		gen(c, n.d);
 		c.ctrls[c.nctrl-1].ctarget = c.ncode;
-		if(n.c != nil) genExpr(c, n.c);
+		if(n.c != nil){
+			genExpr(c, n.c);
+			emitop(c, "drop");
+		}
 		emitjumpback(c, "goto", top);
 		if(jf >= 0) patch(c, jf);
 		ctrlpop(c);
@@ -5871,6 +5906,8 @@ compile(r: ref JsRead->R, src: string, mode: int,
 						"SyntaxError: redeclaration of " +
 						names[i]);
 	}
+	if(hasTopReturn(prog) != 0)
+		return (nil, "SyntaxError: return not in function");
 	verr := checkNode(prog, st);
 	if(verr != "")
 		return (nil, verr);
