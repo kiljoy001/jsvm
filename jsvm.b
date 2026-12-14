@@ -9110,20 +9110,57 @@ u16prefix(s: string, n: int): string
 
 strcmp2(a: string, b: string): int
 {
-	n := len a;
-	if(len b < n)
-		n = len b;
-	for(i := 0; i < n; i++){
-		if(a[i] < b[i])
+	ia := 0;
+	ib := 0;
+	asur := 0;
+	bsur := 0;
+	alo := 0;
+	blo := 0;
+	ac := 0;
+	bc := 0;
+	for(;;){
+		if(asur != 0){
+			ac = alo;
+			asur = 0;
+		}else if(ia < len a){
+			av := int a[ia];
+			ia++;
+			if(av > 16rFFFF){
+				av = av - 16r10000;
+				ac = 16rD800 + (av >> 10);
+				alo = 16rDC00 + (av & 1023);
+				asur = 1;
+			}else
+				ac = av;
+		}else
+			ac = -1;
+		if(bsur != 0){
+			bc = blo;
+			bsur = 0;
+		}else if(ib < len b){
+			bv := int b[ib];
+			ib++;
+			if(bv > 16rFFFF){
+				bv = bv - 16r10000;
+				bc = 16rD800 + (bv >> 10);
+				blo = 16rDC00 + (bv & 1023);
+				bsur = 1;
+			}else
+				bc = bv;
+		}else
+			bc = -1;
+		if(ac < 0){
+			if(bc < 0)
+				return 0;
 			return -1;
-		if(a[i] > b[i])
+		}
+		if(bc < 0)
+			return 1;
+		if(ac < bc)
+			return -1;
+		if(ac > bc)
 			return 1;
 	}
-	if(len a < len b)
-		return -1;
-	if(len a > len b)
-		return 1;
-	return 0;
 }
 
 veq(a: JsRead->V, b: JsRead->V): int
@@ -31174,6 +31211,12 @@ frnewtarget(fr: ref Frame): JsRead->V
 doeval(g: ref G, rr: ref JsRead->R, src: string, mode: int,
        recv: JsRead->V): JsRead->V
 {
+	na := evalargscopenext;
+	evalargscopenext = 0;
+	nav := evalvisslotsnext;
+	nan := nevalvisnext;
+	evalvisslotsnext = nil;
+	nevalvisnext = 0;
 	if(evalsrctrivial(src) != 0)
 		return mkundef();
 	if(jc == nil){
@@ -31197,8 +31240,20 @@ doeval(g: ref G, rr: ref JsRead->R, src: string, mode: int,
 	oldp := evalparent;
 	olds := dynstrict;
 	oldnt := newtargetv;
+	olda := evalargscope;
+	oldv := evalvisslots;
+	oldnv := nevalvis;
 	olddv: ref JsRead->Obj = nil;
 	didv := 0;
+	if(mode == 1){
+		evalargscope = na;
+		evalvisslots = nav;
+		nevalvis = nan;
+	}else{
+		evalargscope = 0;
+		evalvisslots = nil;
+		nevalvis = 0;
+	}
 	if(mode == 1 && curfr != nil){
 		if(curfr.dynenv == nil){
 			curfr.dynenv = frame_varenv(curfr);
@@ -31230,6 +31285,9 @@ doeval(g: ref G, rr: ref JsRead->R, src: string, mode: int,
 		evalparent = oldp;
 		dynstrict = olds;
 		newtargetv = oldnt;
+		evalargscope = olda;
+		evalvisslots = oldv;
+		nevalvis = oldnv;
 		if(didv)
 			curfr.dynenv = nil;
 		return rv;
@@ -31239,6 +31297,9 @@ doeval(g: ref G, rr: ref JsRead->R, src: string, mode: int,
 		evalparent = oldp;
 		dynstrict = olds;
 		newtargetv = oldnt;
+		evalargscope = olda;
+		evalvisslots = oldv;
+		nevalvis = oldnv;
 		if(didv)
 			curfr.dynenv = nil;
 		raise e;
@@ -31278,6 +31339,54 @@ flocname(f: ref JsRead->Func, slot: int): string
 	if(slot >= 0 && slot < len f.locals)
 		return f.locals[slot].name;
 	return "";
+}
+
+floclevel(f: ref JsRead->Func, slot: int): int
+{
+	if(f == nil || fisqjs(f) == 0)
+		return 0;
+	j := f.nargs + slot;
+	if(j >= 0 && j < len f.locals)
+		return f.locals[j].level;
+	return 0;
+}
+
+# does a serialized quickjs eval scope operand select the argument scope?
+evalscope_is_arg(f: ref JsRead->Func, scopev: int): int
+{
+	if(f == nil || fisqjs(f) == 0)
+		return 0;
+	i := scopev - 2;
+	for(it := 0; it < 1024 && i >= 0; it++){
+		j := f.nargs + i;
+		if(j < 0 || j >= len f.locals)
+			return 0;
+		i = f.locals[j].next - 1;
+	}
+	if(i == -2)
+		return 1;
+	return 0;
+}
+
+evalscope_fill(f: ref JsRead->Func, scopev: int)
+{
+	evalvisslotsnext = nil;
+	nevalvisnext = 0;
+	if(f == nil || fisqjs(f) == 0)
+		return;
+	i := scopev - 2;
+	for(it := 0; it < 1024 && i >= 0; it++){
+		j := f.nargs + i;
+		if(j < 0 || j >= len f.locals)
+			break;
+		na := array[nevalvisnext + 1] of int;
+		for(k := 0; k < nevalvisnext; k++)
+			na[k] = evalvisslotsnext[k];
+		na[nevalvisnext] = i;
+		evalvisslotsnext = na;
+		nevalvisnext++;
+		i = f.locals[j].next - 1;
+	}
 }
 
 dynslotget(fr: ref Frame, idx: int): JsRead->V
@@ -31345,6 +31454,14 @@ dynfind(fr: ref Frame, name: string): int
 	for(i = 0; i < ns; i++){
 		if(i < len f.locals && (f.locals[i].flags & 4) != 0)
 			continue;
+		if(evalargscope != 0){
+			vis := 0;
+			for(vi := 0; vi < nevalvis; vi++)
+				if(evalvisslots[vi] == i)
+					vis = 1;
+			if(vis == 0)
+				continue;
+		}
 		if(flocname(f, i) == name)
 			best = f.nargs + i;
 	}
@@ -49072,6 +49189,12 @@ framepool: array of ref Frame;
 nframepool: int;
 evalparent: ref Frame;
 pendingevalup: ref Frame;
+evalargscope: int;
+evalargscopenext: int;
+evalvisslots: array of int;
+nevalvis: int;
+evalvisslotsnext: array of int;
+nevalvisnext: int;
 dynstrict: int;
 rootfunc: ref JsRead->Func;
 gbase: int;
@@ -55673,6 +55796,7 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			}
 		K_EVAL =>
 			argc := op16(fr.f.code, fr.pc);
+			scopev := op16(fr.f.code, fr.pc + 2);
 			fr.pc += 4;
 			argv := array[argc] of JsRead->V;
 			for(i := argc - 1; i >= 0; i--)
@@ -55683,8 +55807,20 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 					pushv(fr, mkundef());
 				else if(argv[0].tag != JsRead->VSTR)
 					pushv(fr, argv[0]);
-				else
-					pushv(fr, doeval(g, rr, argv[0].s, 1, fr.thisv));
+				else{
+					evalargscopenext =
+						evalscope_is_arg(fr.f,
+							scopev);
+					if(evalargscopenext != 0)
+						evalscope_fill(fr.f,
+							scopev);
+					else{
+						evalvisslotsnext = nil;
+						nevalvisnext = 0;
+					}
+					pushv(fr, doeval(g, rr,
+						argv[0].s, 1, fr.thisv));
+				}
 			}else
 				pushv(fr, callv(g, rr, fv, mkundef(), argv));
 		K_PUT_VAR_STRICT =>
