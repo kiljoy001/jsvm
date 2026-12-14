@@ -21080,6 +21080,8 @@ rxcanon(c: int, uni: int): int
 		if(up >= 0 && up != c){
 			if(up >= 'A' && up <= 'Z')
 				return up + 32;
+			if(up >= 16rC0 && up <= 16rDE && up != 16rD7)
+				return up + 32;
 			return up;
 		}
 		return c;
@@ -23151,9 +23153,9 @@ rxatom(text: string, pos: int, ai: int): int
 					hit7 = 1;
 				if(hit7 == 0 && ccan < 128)
 					hit7 = rxinrange(ai, ccan);
-				if(hit7 == 0)
-					hit7 = rxinrangeci(ai, cp, uni7);
 			}
+			if(hit7 == 0 && rxcnt[ai] <= 32)
+				hit7 = rxinrangeci(ai, cp, uni7);
 		}
 		if(rxneg[ai])
 			hit7 = !hit7;
