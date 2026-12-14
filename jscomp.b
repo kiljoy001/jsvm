@@ -2683,6 +2683,7 @@ parsePrimary(): ref Node
 		n.kids = nil;
 		n.n = 0;
 		while(perr == "" && tp < ntok && !punc("}")){
+			propstart := toks[tp].p0;
 			computed := 0;
 			kind := 0;
 			gen := 0;
@@ -2749,6 +2750,9 @@ parsePrimary(): ref Node
 				mfn.kids = params;
 				mfn.n = len params;
 				mfn.a = mbody;
+				if(tp > 0 && tp - 1 < ntok &&
+				   propstart <= toks[tp-1].p1)
+					mfn.src = srcs[propstart:toks[tp-1].p1];
 				mfn.iv = mfn.iv | F_METHOD;
 				if(gen != 0)
 					mfn.iv = mfn.iv | F_GEN;
