@@ -3139,6 +3139,14 @@ getprop(v: JsRead->V, name: string): JsRead->V
 	}
 	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_BOX){
 		pv0 := getplain(v.o, name);
+		if(pv0.tag == JsRead->VOBJ &&
+		   pv0.o.nkind == OK_ACCESSOR){
+			gv0 := pv0.o.gfn;
+			if(gv0.tag == JsRead->VFUNC ||
+			   gv0.tag == VNATIVE)
+				return callv(curg, currr, gv0, v, nil);
+			return mkundef();
+		}
 		if(pv0.tag != JsRead->VUNDEF)
 			return pv0;
 		if(v.o.pval.tag == JsRead->VSTR){
@@ -19171,6 +19179,37 @@ intldateparts(ms: real): (int, int, int, int, int, int, int, int)
 	return dateparts(ms);
 }
 
+intldvhaszone(dv: JsRead->V): int
+{
+	if(dv.tag == JsRead->VOBJ && dv.o.nkind == OK_DATE)
+		return 1;
+	if(dv.tag == JsRead->VOBJ &&
+	   dv.o.nkind == OK_PLAIN && dv.o.cls == TD_INSTANT)
+		return 1;
+	if(dv.tag == JsRead->VOBJ &&
+	   dv.o.nkind == OK_PLAIN && dv.o.cls == TD_ZDT)
+		return 1;
+	if(dv.tag == JsRead->VSTR || dv.tag == JsRead->VINT ||
+	   dv.tag == JsRead->VREAL)
+		return 1;
+	return 0;
+}
+
+intltzdisplay(style: string, zone: string): string
+{
+	if(zone == "" )
+		zone = "UTC";
+	if(zone == "UTC"){
+		if(style == "short" || style == "shortOffset" ||
+		   style == "shortGeneric")
+			return "UTC";
+		if(style == "longOffset")
+			return "GMT";
+		return "Coordinated Universal Time";
+	}
+	return zone;
+}
+
 intlformatdate(o: ref JsRead->Obj, dv: JsRead->V): string
 {
 	ms := 0.0;
@@ -19330,6 +19369,16 @@ intlformatdate(o: ref JsRead->Obj, dv: JsRead->V): string
 			out += ", ";
 		out += t;
 	}
+	tzns := intlstr(o, "timeZoneName", "");
+	if(tzns != "" && intldvhaszone(dv) != 0){
+		zone := intlstr(o, "timeZone", "");
+		if(zone == "" && dv.tag == JsRead->VOBJ &&
+		   dv.o.nkind == OK_PLAIN && dv.o.cls == TD_ZDT)
+			zone = dv.o.tstr;
+		if(out != "")
+			out += ", ";
+		out += intltzdisplay(tzns, zone);
+	}
 	return out;
 }
 
@@ -19359,6 +19408,10 @@ intlpartsdate(o: ref JsRead->Obj, dv: JsRead->V): JsRead->V
 				dd.th * 3600 + dd.tmi * 60 + dd.ts) * 1000.0 +
 				real dd.tms;
 	}
+	else if(dv.tag == JsRead->VSTR)
+		ms = parseiso(dv.s);
+	else if(dv.tag != JsRead->VOBJ)
+		ms = numval(toprim(curg, currr, dv, "number"));
 	if(dv.tag == JsRead->VOBJ && dv.o.nkind == OK_PLAIN &&
 	   (dv.o.cls == TD_INSTANT || dv.o.cls == TD_ZDT)){
 		zone := intlstr(o, "timeZone", "");
@@ -19493,6 +19546,15 @@ intlpartsdate(o: ref JsRead->Obj, dv: JsRead->V): JsRead->V
 		if(h >= 12)
 			dp2 = "PM";
 		intlpushpart(no, "dayPeriod", dp2);
+	}
+	tznp := intlstr(o, "timeZoneName", "");
+	if(tznp != "" && intldvhaszone(dv) != 0){
+		zone2 := intlstr(o, "timeZone", "");
+		if(zone2 == "" && dv.tag == JsRead->VOBJ &&
+		   dv.o.nkind == OK_PLAIN && dv.o.cls == TD_ZDT)
+			zone2 = dv.o.tstr;
+		intlpushpart(no, "timeZoneName",
+			intltzdisplay(tznp, zone2));
 	}
 	return mkobj(no);
 }
@@ -26827,11 +26889,17 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			thisv := argat(argv, 1);
 			av := argat(argv, 2);
 			args: array of JsRead->V;
-			if(av.tag == JsRead->VOBJ && av.o.nkind == OK_LIST){
-				args = array[av.o.nelem] of JsRead->V;
-				for(i = 0; i < av.o.nelem; i++)
-					args[i] = av.o.elems[i];
-			}
+			if(av.tag == JsRead->VUNDEF ||
+			   av.tag == JsRead->VNULL)
+				typethrow("argumentsList is not an object");
+			if(av.tag == JsRead->VOBJ &&
+			   av.o.nkind == OK_SYMBOL)
+				typethrow("argumentsList is not an object");
+			if(av.tag != JsRead->VOBJ &&
+			   av.tag != JsRead->VFUNC &&
+			   av.tag != VNATIVE)
+				typethrow("argumentsList is not an object");
+			args = arglist(av);
 			return callv(g, rr, fv, thisv, args);
 		}
 		if(id == N_REFLECT_CONSTRUCT){
@@ -30193,6 +30261,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		}
 		if(id == N_OBJ_SYMBOLS){
 			sv0 := argat(argv, 0);
+			if(sv0.tag == JsRead->VUNDEF ||
+			   sv0.tag == JsRead->VNULL)
+				typethrow("Object operation on non-object");
 			if(sv0.tag != JsRead->VOBJ)
 				return mkobj(newlist());
 			ka0 := objkeysall(sv0.o);
@@ -38833,15 +38904,27 @@ arglist(av: JsRead->V): array of JsRead->V
 {
 	if(av.tag == JsRead->VUNDEF || av.tag == JsRead->VNULL)
 		return array[0] of JsRead->V;
-	if(av.tag == JsRead->VOBJ && av.o.nkind == OK_LIST){
+	if(av.tag == JsRead->VOBJ && av.o.nkind == OK_SYMBOL)
+		typethrow("CreateListFromArrayLike called on non-object");
+	if(av.tag != JsRead->VOBJ && av.tag != JsRead->VFUNC &&
+	   av.tag != VNATIVE)
+		typethrow("CreateListFromArrayLike called on non-object");
+	if(av.tag == JsRead->VOBJ && av.o.nkind == OK_LIST &&
+	   av.o.takind == 0){
 		rv := array[av.o.nelem] of JsRead->V;
 		for(i := 0; i < av.o.nelem; i++)
 			rv[i] = av.o.elems[i];
 		return rv;
 	}
-	n := int numval(getprop(av, "length"));
-	if(n < 0)
+	lv := getprop(av, "length");
+	x := numval(toprim(curg, currr, lv, "number"));
+	n := 0;
+	if(isnanx(x) || x <= 0.0)
 		n = 0;
+	else if(isinfx(x) || x > 1000000.0)
+		errthrow(E_RANGE, "too many arguments");
+	else
+		n = truncr(x);
 	rv2 := array[n] of JsRead->V;
 	for(i := 0; i < n; i++)
 		rv2[i] = getprop(av, sys->sprint("%d", i));
