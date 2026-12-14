@@ -35,7 +35,8 @@ NK_DOWHILE, NK_FOR, NK_FORIN, NK_BLOCK, NK_RETURN, NK_BREAK,
 NK_CONTINUE, NK_THROW, NK_TRY, NK_EMPTY, NK_PROGRAM, NK_SWITCH,
 NK_CASE, NK_LABEL, NK_DIMPORT, NK_ARROW, NK_CLASS, NK_CELT,
 NK_CLASSDECL, NK_SUPERCALL, NK_FIELDINIT, NK_GETTHIS,
-NK_SUPER, NK_NEWTARGET, NK_PRIVMEMBER, NK_WITH, NK_REST, NK_REGEX: con iota;
+NK_SUPER, NK_NEWTARGET, NK_PRIVMEMBER, NK_WITH, NK_REST, NK_REGEX,
+NK_SPREAD: con iota;
 
 Node: adt {
 	k:	int;
@@ -1883,10 +1884,16 @@ parsePostfix(e: ref Node): ref Node
 			while(perr == "" && tp < ntok && !punc(")")){
 				if(punc("...")){
 					tp++;
+					sv := parseAssign();
+					sp := mknode(NK_SPREAD);
+					sp.a = sv;
+					n.kids = listadd(n.kids, n.n, sp);
+					n.n++;
+				}else{
+					arg := parseAssign();
+					n.kids = listadd(n.kids, n.n, arg);
+					n.n++;
 				}
-				arg := parseAssign();
-				n.kids = listadd(n.kids, n.n, arg);
-				n.n++;
 				if(!eatp(",")) break;
 			}
 			expectp(")");
@@ -4115,6 +4122,35 @@ emitSuperCtor(c: ref CC)
 	c.err = "SyntaxError: super call not allowed";
 }
 
+hasspread(n: ref Node): int
+{
+	for(i := 0; i < n.n; i++)
+		if(n.kids[i] != nil && n.kids[i].k == NK_SPREAD)
+			return 1;
+	return 0;
+}
+
+genArgsArray(c: ref CC, n: ref Node)
+{
+	emitop(c, "array_from");
+	emit16(c, 0);
+	emitop(c, "push_0");
+	for(i := 0; i < n.n; i++){
+		kid := n.kids[i];
+		if(kid != nil && kid.k == NK_SPREAD){
+			genExpr(c, kid.a);
+			emitop(c, "append");
+		}else{
+			genExpr(c, kid);
+			emitop(c, "define_array_el");
+			emitop(c, "drop");
+			emitop(c, "push_1");
+			emitop(c, "add");
+		}
+	}
+	emitop(c, "drop");
+}
+
 genCall(c: ref CC, n: ref Node)
 {
 	if(n.a != nil && n.a.k == NK_SUPER){
@@ -4177,6 +4213,26 @@ genCall(c: ref CC, n: ref Node)
 		emit16(c, n.n);
 		return;
 	}
+	if(n.a != nil && n.a.k == NK_INDEX){
+		if(hasspread(n) != 0){
+			genExpr(c, n.a.a);
+			genExpr(c, n.a.b);
+			emitop(c, "get_array_el2");
+			emitop(c, "swap");
+			genArgsArray(c, n);
+			emitop(c, "apply");
+			emit16(c, 0);
+		}else{
+			genExpr(c, n.a.a);
+			genExpr(c, n.a.b);
+			emitop(c, "get_array_el2");
+			for(i := 0; i < n.n; i++)
+				genExpr(c, n.kids[i]);
+			emitop(c, "call_method");
+			emit16(c, n.n);
+		}
+		return;
+	}
 	if(n.a != nil && n.a.k == NK_IDENT && n.a.s == "eval"){
 		(k, idx) := resolve(c, "eval");
 		if(k == 0 || k == 4){
@@ -4207,12 +4263,29 @@ genCall(c: ref CC, n: ref Node)
 		return;
 	}
 	if(n.a != nil && n.a.k == NK_MEMBER){
+		if(hasspread(n) != 0){
+			genExpr(c, n.a.a);
+			emitopatom(c, "get_field2", atomid(rc, n.a.s));
+			emitop(c, "swap");
+			genArgsArray(c, n);
+			emitop(c, "apply");
+			emit16(c, 0);
+			return;
+		}
 		genExpr(c, n.a.a);
 		emitopatom(c, "get_field2", atomid(rc, n.a.s));
 		for(i := 0; i < n.n; i++)
 			genExpr(c, n.kids[i]);
 		emitop(c, "call_method");
 		emit16(c, n.n);
+		return;
+	}
+	if(hasspread(n) != 0){
+		genExpr(c, n.a);
+		emitop(c, "undefined");
+		genArgsArray(c, n);
+		emitop(c, "apply");
+		emit16(c, 0);
 		return;
 	}
 	genExpr(c, n.a);
