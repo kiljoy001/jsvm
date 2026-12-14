@@ -4310,7 +4310,7 @@ getprop(v: JsRead->V, name: string): JsRead->V
 		if(name == "hasIndices")
 			return mkbool((o.off & 64) != 0);
 		if(name == "lastIndex")
-			return mkint(o.nelem);
+			return mkint(0);
 		if(name == "test")
 			return nat(name, N_REGEX_TEST);
 		if(name == "exec")
@@ -4808,16 +4808,6 @@ setprop(v: JsRead->V, name: string, val: JsRead->V)
 		setg(curg, name, val);
 		return;
 	}
-	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_REGEX){
-		if(name == "lastIndex"){
-			n := int numval(toprim(curg, currr, val, "number"));
-			if(n < 0)
-				n = 0;
-			v.o.nelem = n;
-		}else
-			setplain(v.o, name, val);
-		return;
-	}
 	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_PROXY){
 		tr := proxytrap(v, "set");
 		if(tr.tag == JsRead->VFUNC || tr.tag == VNATIVE){
@@ -5174,6 +5164,50 @@ setprop(v: JsRead->V, name: string, val: JsRead->V)
 			if(curstrict != 0)
 				typethrow("object is not extensible");
 			return;
+		}
+		setplain(o, name, val);
+	OK_REGEX =>
+		pv := getplain(o, name);
+		if(pv.tag == JsRead->VOBJ && pv.o.nkind == OK_ACCESSOR){
+			sv := pv.o.sfn;
+			if(sv.tag == JsRead->VFUNC || sv.tag == VNATIVE){
+				callv(curg, currr, sv, v, array[1] of {* => val});
+				return;
+			}
+			if(curstrict != 0)
+				typethrow("property has no setter");
+			return;
+		}
+		if(hasplain(o, name) && (pfget(o, name) & P_NONWRITE) != 0){
+			setok = 0;
+			if(curstrict != 0)
+				typethrow("attempt to set a readonly property");
+			return;
+		}
+		if(!hasplain(o, name) && o.proto != nil){
+			q := o.proto;
+			for(depth := 0; depth < 32 && q != nil; depth++){
+				pp := getplain(q, name);
+				if(pp.tag == JsRead->VOBJ && pp.o.nkind == OK_ACCESSOR){
+					sv := pp.o.sfn;
+					if(sv.tag == JsRead->VFUNC ||
+					   sv.tag == VNATIVE)
+						callv(curg, currr, sv, v,
+							array[1] of {* => val});
+					if(curstrict != 0)
+						typethrow("property has no setter");
+					return;
+				}
+				if(pp.tag != JsRead->VUNDEF){
+					if((pfget(q, name) & P_NONWRITE) != 0){
+						if(curstrict != 0)
+							typethrow("attempt to set a readonly property");
+						return;
+					}
+					break;
+				}
+				q = q.proto;
+			}
 		}
 		setplain(o, name, val);
 	OK_PLAIN =>
@@ -18318,7 +18352,38 @@ mkregex(src: string, flags: string): JsRead->V
 	o.off = bits;
 	o.proto = regexproto;
 	o.nelem = 0;
+	setplain(o, "lastIndex", mkint(0));
+	pfset(o, "lastIndex", P_NONENUM | P_NONCONF, 1);
 	return mkobj(o);
+}
+
+regex_tolength(v: JsRead->V): real
+{
+	if(v.tag == JsRead->VUNDEF)
+		return 0.0;
+	x := numval(toprim(curg, currr, v, "number"));
+	if(isnanx(x) || x <= 0.0)
+		return 0.0;
+	if(isinfx(x) || x >= 9007199254740991.0)
+		return 9007199254740991.0;
+	if(mt != nil)
+		return mt->floor(x);
+	return real int x;
+}
+
+regexsetidxreal(recv: JsRead->V, n: real)
+{
+	old := curstrict;
+	curstrict = 0;
+	setprop(recv, "lastIndex", mkreal(n));
+	curstrict = old;
+	if(setok == 0)
+		typethrow("Cannot assign to read only property 'lastIndex'");
+}
+
+regexsetidx(recv: JsRead->V, n: int)
+{
+	regexsetidxreal(recv, real n);
 }
 
 rxfind(text: string, from: int): (int, int)
@@ -23122,11 +23187,25 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return mkstr("/" + o.boxed + "/" + rxflagsstr(o.off));
 		rxparse(o.boxed, o.off);
 		text := symstr(argat(argv, 0));
+		liR := regex_tolength(getprop(recv, "lastIndex"));
+		isG := (o.off & 1) != 0;
+		isY := (o.off & 32) != 0;
+		li := 0;
+		if(liR > 2147483647.0)
+			li = 2147483647;
+		else
+			li = truncr(liR);
+		if((isG || isY) && liR > real len text){
+			regexsetidx(recv, 0);
+			if(id == N_REGEX_TEST)
+				return mkbool(0);
+			return mknull();
+		}
 		from := 0;
-		if((o.off & 33) != 0)
-			from = o.nelem;
+		if(isG || isY)
+			from = li;
 		(st, en) := rxfind(text, from);
-		if((o.off & 32) != 0 && st != from)
+		if(isY && st != from)
 			st = -1;
 		if(st >= 0){
 			rxinput = text;
@@ -23134,31 +23213,20 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			rxleft = text[0:st];
 			rxright = text[en:];
 		}
-		if(id == N_REGEX_TEST || id == N_REGEX_EXEC){
-			gst := (o.off & 33) != 0;
-			if(gst && hasplain(o, "lastIndex")){
-				rlx := getplain(o, "lastIndex");
-				if((rlx.tag == JsRead->VOBJ &&
-				    rlx.o.nkind == OK_ACCESSOR &&
-				    !(rlx.o.sfn.tag == JsRead->VFUNC ||
-				      rlx.o.sfn.tag == VNATIVE)) ||
-				   (pfget(o, "lastIndex") & P_NONWRITE) != 0)
-					typethrow("lastIndex is not writable");
-			}
-		}
 		if(id == N_REGEX_TEST){
-			if(st >= 0 && (o.off & 1) != 0)
-				o.nelem = en;
-			else if(st < 0)
-				o.nelem = 0;
+			if(st >= 0 && (isG || isY))
+				regexsetidx(recv, en);
+			else if(st < 0 && (isG || isY))
+				regexsetidx(recv, 0);
 			return mkbool(st >= 0);
 		}
 		if(st < 0){
-			o.nelem = 0;
+			if(isG || isY)
+				regexsetidx(recv, 0);
 			return mknull();
 		}
-		if((o.off & 1) != 0 || (o.off & 32) != 0)
-			o.nelem = en;
+		if(isG || isY)
+			regexsetidx(recv, en);
 		no := newlist();
 		listpush(no, mkstr(text[st:en]));
 		for(gi := 1; gi < rxng && gi < 64; gi++){
@@ -34597,6 +34665,14 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 	}
 	if(id == N_REGEX_SYM_MATCH){
 		sx := strval(toprim(g, rr, argat(argv, 0), "string"));
+		flv := getprop(recv, "flags");
+		flm := strval(toprim(g, rr, flv, "string"));
+		funiM := 0;
+		for(fim := 0; fim < len flm; fim++){
+			cM := int flm[fim];
+			if(cM == 'u' || cM == 'v')
+				funiM = 1;
+		}
 		glob := truthy(getprop(recv, "global"));
 		if(!glob){
 			ex := getprop(recv, "exec");
@@ -34618,18 +34694,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return native(N_REGEX_EXEC, g, rr, recv, one);
 		}
 		# global: collect matches through RegExpExec
-		lv := getprop(recv, "lastIndex");
-		li := 0;
-		if(lv.tag == JsRead->VINT)
-			li = lv.b;
-		else if(lv.tag == JsRead->VREAL){
-			r9 := lv.r;
-			if(r9 > 0.0)
-				li = int r9;
-		}
-		if(li < 0)
-			li = 0;
-		setprop(recv, "lastIndex", mkint(0));
+		regexsetidx(recv, 0);
 		out9 := newlist();
 		n9 := 0;
 		for(;;){
@@ -34653,18 +34718,28 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(res9.tag == JsRead->VNULL)
 				break;
 			msv := getprop(res9, "0");
-			ms := strval(msv);
+			ms := strval(toprim(g, rr, msv, "string"));
 			listpush(out9, mkstr(ms));
 			n9++;
-			if(n9 > len sx + 1)
+			if(n9 > len sx + 2)
 				break;
 			if(ms == ""){
 				cur9 := getprop(recv, "lastIndex");
+				ciR := regex_tolength(cur9);
 				ci9 := 0;
-				if(cur9.tag == JsRead->VINT)
-					ci9 = cur9.b;
-				ci9++;
-				setprop(recv, "lastIndex", mkint(ci9));
+				if(ciR > 2147483647.0)
+					ci9 = 2147483647;
+				else
+					ci9 = truncr(ciR);
+				if(ci9 > len sx)
+					ci9 = len sx;
+				nx9 := ci9 + 1;
+				if(funiM != 0 && ci9 + 1 < len sx){
+					c0 := int sx[ci9];
+					if(c0 >= 55296 && c0 <= 56319)
+						nx9 = ci9 + 2;
+				}
+				regexsetidx(recv, nx9);
 			}
 		}
 		if(n9 == 0)
