@@ -101,6 +101,7 @@ N_WMAP_SET, N_WMAP_GET, N_WMAP_HAS, N_WMAP_DELETE,
 N_WSET_ADD, N_WSET_HAS, N_WSET_DELETE, N_MAP_SIZE, N_SET_SIZE,
 N_ITER_RETURN, N_ARR_FROMASYNC, N_FA_STEP, N_FA_VAL,
 N_FA_REJ, N_FA_ANEXT, N_FA_ASTEP,
+N_AFS_NEXT, N_AFS_RETURN, N_AFS_THROW, N_AFS_FUL, N_AFS_REJ,
 N_REFLECT_GET, N_REFLECT_SET, N_REFLECT_HAS, N_REFLECT_DELETE,
 N_REFLECT_OWNKEYS, N_REFLECT_DEFINE, N_REFLECT_DESC, N_REFLECT_GETPROTO,
 N_REFLECT_SETPROTO, N_REFLECT_ISEXT, N_REFLECT_PREVENT, N_REFLECT_APPLY,
@@ -430,6 +431,7 @@ tzlloaded: int;
 mseed: big = big 20171019;
 funcproto: ref JsRead->Obj;
 asynitproto: ref JsRead->Obj;	# %AsyncIteratorPrototype%
+afsproto: ref JsRead->Obj;	# %AsyncFromSyncIteratorPrototype%
 agenproto: ref JsRead->Obj;	# %AsyncGeneratorPrototype%
 agfproto: ref JsRead->Obj;	# %AsyncGeneratorFunction.prototype%
 agfctor: JsRead->V;		# %AsyncGeneratorFunction%
@@ -6998,7 +7000,7 @@ getprop(v: JsRead->V, name: string): JsRead->V
 			return nat(name, N_GEN_THROW);
 		if(name == "@@iterator")
 			return nat(name, N_VALUEOF);
-		if(name == "@@asyncIterator")
+		if(name == "@@asyncIterator" && o.tstr == "async")
 			return nat(name, N_VALUEOF);
 		if(iterproto != nil)
 			return getprop(mkobj(iterproto), name);
@@ -29350,6 +29352,124 @@ vfrozenok(v: JsRead->V, frozen: int): int
 	return 1;
 }
 
+afs_call(g: ref G, rr: ref JsRead->R, w: ref JsRead->Obj,
+         magic: int, argv: array of JsRead->V): JsRead->V
+{
+	p := newpromise();
+	sync := getplain(w, "@@sync");
+	passed := 0;
+	arg := mkundef();
+	if(argv != nil && len argv >= 1){
+		passed = 1;
+		arg = argv[0];
+	}
+	method: JsRead->V;
+	method = mkundef();
+	if(magic == 0)
+		method = getplain(w, "@@next");
+	else{
+		nm := "return";
+		if(magic == 2)
+			nm = "throw";
+		{
+			method = getprop(sync, nm);
+		} exception ex {
+		"js: throw" =>
+			ev := throwval;
+			throwval.tag = JsRead->VUNDEF;
+			rejectp(p, ev);
+			return p;
+		"*" =>
+			raise ex;
+		}
+		if(method.tag == JsRead->VUNDEF ||
+		   method.tag == JsRead->VNULL){
+			if(magic == 1){
+				resolvep(p, mkresult(arg, 1));
+				return p;
+			}
+			{
+				iterclose(sync);
+			} exception ex {
+			"js: throw" =>
+				ev2 := throwval;
+				throwval.tag = JsRead->VUNDEF;
+				rejectp(p, ev2);
+				return p;
+			"*" =>
+				raise ex;
+			}
+			rejectp(p, mkerr(E_TYPE,
+				"throw is not a method"));
+			return p;
+		}
+	}
+	res: JsRead->V;
+	res = mkundef();
+	done := 0;
+	val: JsRead->V;
+	val = mkundef();
+	{
+		if(callable(method) == 0)
+			typethrow("iterator method is not a function");
+		if(passed != 0)
+			res = callv(g, rr, method, sync,
+				array[1] of {* => arg});
+		else
+			res = callv(g, rr, method, sync, nil);
+		if(isobjv(res) == 0)
+			typethrow("iterator must return an object");
+		done = truthy(getprop(res, "done"));
+		val = getprop(res, "value");
+	} exception ex {
+	"js: throw" =>
+		ev3 := throwval;
+		throwval.tag = JsRead->VUNDEF;
+		rejectp(p, ev3);
+		return p;
+	"*" =>
+		raise ex;
+	}
+	vw: JsRead->V;
+	vw = mkundef();
+	{
+		nativep := 0;
+		if(val.tag == JsRead->VOBJ &&
+		   val.o.nkind == OK_PROMISE){
+			cv := getprop(val, "constructor");
+			if(cv.tag == VNATIVE && cv.b == N_PROMISE_CTOR)
+				nativep = 1;
+		}
+		if(nativep != 0)
+			vw = val;
+		else{
+			ap := newpromise();
+			resolvep(ap, val);
+			vw = ap;
+		}
+	} exception ex {
+	"js: throw" =>
+		ev4 := throwval;
+		throwval.tag = JsRead->VUNDEF;
+		if(done == 0 && magic != 1)
+			iterclosequiet(sync);
+		rejectp(p, ev4);
+		return p;
+	"*" =>
+		raise ex;
+	}
+	S := ref JsRead->Obj;
+	S.nkind = OK_PLAIN;
+	setplain(S, "@@p", p);
+	setplain(S, "@@sync", sync);
+	setplain(S, "@@done", mkint(done));
+	setplain(S, "@@magic", mkint(magic));
+	onf := bindfn(mknative(N_AFS_FUL), mkobj(S));
+	onr := bindfn(mknative(N_AFS_REJ), mkobj(S));
+	attach(vw, onf, onr, mkundef());
+	return p;
+}
+
 native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsRead->V): JsRead->V
 {
 	# one-shot: true only when this very native invocation is a [[Construct]]
@@ -36318,6 +36438,34 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		return afl_start(g, rr, recv, argv);
 	if(id >= N_FA_STEP && id <= N_FA_ASTEP)
 		return afl_handle(g, rr, id, recv, argv);
+	if(id == N_AFS_NEXT || id == N_AFS_RETURN ||
+	   id == N_AFS_THROW){
+		mag := 0;
+		if(id == N_AFS_RETURN)
+			mag = 1;
+		else if(id == N_AFS_THROW)
+			mag = 2;
+		if(recv.tag != JsRead->VOBJ ||
+		   recv.o.tstr != "@@afs")
+			typethrow("not an Async-from-Sync Iterator");
+		return afs_call(g, rr, recv.o, mag, argv);
+	}
+	if(id == N_AFS_FUL){
+		S := recv.o;
+		resolvep(getplain(S, "@@p"),
+			mkresult(argat(argv, 0),
+				int numval(getplain(S, "@@done"))));
+		return mkundef();
+	}
+	if(id == N_AFS_REJ){
+		S := recv.o;
+		ev := argat(argv, 0);
+		if(int numval(getplain(S, "@@done")) == 0 &&
+		   int numval(getplain(S, "@@magic")) != 1)
+			iterclosequiet(getplain(S, "@@sync"));
+		rejectp(getplain(S, "@@p"), ev);
+		return mkundef();
+	}
 	if(0){
 		items := argat(argv, 0);
 		mf := mkundef();
@@ -52929,11 +53077,8 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			raise "g:ystar";
 		K_ASYNC_YIELD_STAR =>
 			yieldval = popv(fr);
-			if(fr.ayitsync != 0){
-				fr.aystar = 1;
-				raise "g:ystarsync";
-			}
-			raise "g:ystar";
+			fr.aystar = 1;
+			raise "g:ystarsync";
 		K_INITIAL_YIELD =>
 			raise "g:initial";
 		K_AWAIT =>
@@ -53041,7 +53186,8 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				typethrow("value is not iterable");
 		K_FOR_AWAIT_OF_START =>
 			xv2 := popv(fr);
-			if(xv2.tag != JsRead->VOBJ && xv2.tag != JsRead->VFUNC)
+			if(xv2.tag == JsRead->VUNDEF ||
+			   xv2.tag == JsRead->VNULL)
 				typethrow("value is not async iterable");
 			mv2 := getprop(xv2, "@@asyncIterator");
 			fr.ayitsync = 0;
@@ -53054,50 +53200,40 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				if(mv2.tag != JsRead->VUNDEF &&
 				   mv2.tag != JsRead->VNULL && !callable(mv2))
 					typethrow("@@iterator is not a function");
+				if(!callable(mv2))
+					typethrow("value is not async iterable");
+				syncit := callv(g, rr, mv2, xv2, nil);
+				if(isobjv(syncit) == 0)
+					typethrow("iterator is not an object");
+				nextm := getprop(syncit, "next");
+				it2 := ref JsRead->Obj;
+				it2.nkind = OK_PLAIN;
+				it2.tstr = "@@afs";
+				if(afsproto != nil)
+					it2.proto = afsproto;
+				setplain(it2, "@@sync", syncit);
+				setplain(it2, "@@next", nextm);
+				itv := mkobj(it2);
+				nv2 := getprop(itv, "next");
+				pushv(fr, itv);
+				pushv(fr, nv2);
+				pushv(fr, mkundef());
+			}else{
+				it2 := callv(g, rr, mv2, xv2, nil);
+				if(isobjv(it2) == 0)
+					typethrow("iterator is not an object");
+				nv2 := getprop(it2, "next");
+				if(!callable(nv2))
+					typethrow("iterator has no next method");
+				pushv(fr, it2);
+				pushv(fr, nv2);
+				pushv(fr, mkundef());
 			}
-			if(!callable(mv2))
-				typethrow("value is not async iterable");
-			it2 := callv(g, rr, mv2, xv2, nil);
-			if(isobjv(it2) == 0)
-				typethrow("iterator is not an object");
-			nv2 := getprop(it2, "next");
-			if(nv2.tag != JsRead->VFUNC && nv2.tag != VNATIVE)
-				typethrow("iterator has no next method");
-			pushv(fr, it2);
-			pushv(fr, nv2);
-			pushv(fr, mkundef());
 		K_FOR_AWAIT_OF_NEXT =>
 			aitv := fr.stk[fr.sp-3];
 			anxt := fr.stk[fr.sp-2];
 			ares := callv(g, rr, anxt, aitv, nil);
-			if(ares.tag == JsRead->VOBJ &&
-			   ares.o.nkind == OK_PROMISE){
-				pushv(fr, ares);
-			}else{
-				# sync iterator: for-await awaits the yielded value
-				av := mkundef();
-				ad := 0;
-				if(ares.tag == JsRead->VOBJ){
-					av = getprop(ares, "value");
-					ad = truthy(getprop(ares, "done"));
-				}
-				if(!ad && av.tag == JsRead->VOBJ &&
-				   av.o.nkind == OK_PROMISE){
-					if(av.o.pstate == 2){
-						throwval = av.o.pval;
-						raise "js: throw";
-					}
-					if(av.o.pstate == 1)
-						av = av.o.pval;
-					else
-						av = mkundef();
-				}
-				ro := ref JsRead->Obj;
-				ro.nkind = OK_PLAIN;
-				setplain(ro, "value", av);
-				setplain(ro, "done", mkbool(ad));
-				pushv(fr, mkobj(ro));
-			}
+			pushv(fr, ares);
 		K_FOR_OF_NEXT =>
 			delta := int fr.f.code[fr.pc];
 			fr.pc++;
@@ -54025,9 +54161,14 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				throwval = mkerr(E_TYPE, nm + " is read-only");
 			else if(ty == 1)
 				throwval = mkerr(E_SYNTAX, nm + " redeclared");
-			else
+			else if(ty == 2)
 				throwval = mkerr(E_REF, nm + " is not initialized");
-			raise "js: throw_error";
+			else if(ty == 4)
+				throwval = mkerr(E_TYPE,
+					"iterator does not have a throw method");
+			else
+				throwval = mkerr(E_REF, nm + " is not supported");
+			raise "js: throw";
 		K_CATCH =>
 			opos := fr.pc;
 			diff := op32(fr.f.code, fr.pc);
@@ -56269,6 +56410,18 @@ if(root.tag != JsRead->VFUNC){
 	setplain(asynitproto, "@@asyncDispose",
 		mkn(N_ITER_ADISPOSE, "[Symbol.asyncDispose]"));
 	pfset(asynitproto, "@@asyncDispose", P_NONENUM, 1);
+	afsproto = ref JsRead->Obj;
+	afsproto.nkind = OK_PLAIN;
+	afsproto.proto = asynitproto;
+	setplain(afsproto, "next", mkn(N_AFS_NEXT, "next"));
+	setplain(afsproto, "return", mkn(N_AFS_RETURN, "return"));
+	setplain(afsproto, "throw", mkn(N_AFS_THROW, "throw"));
+	setplain(afsproto, "@@toStringTag",
+		mkstr("Async-from-Sync Iterator"));
+	pfset(afsproto, "next", P_NONENUM, 1);
+	pfset(afsproto, "return", P_NONENUM, 1);
+	pfset(afsproto, "throw", P_NONENUM, 1);
+	pfset(afsproto, "@@toStringTag", P_NONENUM | P_NONWRITE, 1);
 	agfproto = ref JsRead->Obj;
 	agfproto.nkind = OK_PLAIN;
 	agfproto.proto = funcproto;
