@@ -22494,14 +22494,14 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(largest == "")
 				largest = "auto";
 			a := recv.o;
+			qinc2 := tdoptinc(opts);
+			qmode2 := tdoptstr(opts, "roundingMode", "trunc");
 			qsmallest := tdnormunit(tdoptstr(opts, "smallestUnit", "day"));
 			largest = tdautolargest(largest, qsmallest, "day");
 			qlr := tdunitrank(largest);
 			qsr := tdunitrank(qsmallest);
 			if(qlr < 7 || qlr > 10 || qsr < 7 || qsr > 10 || qsr > qlr)
 				errthrow(E_RANGE, "invalid unit");
-			qinc2 := tdoptinc(opts);
-			qmode2 := tdoptstr(opts, "roundingMode", "trunc");
 			if(id == N_TD_PDATE_SINCE)
 				qmode2 = tdnegmode(qmode2);
 			rv: JsRead->V;
