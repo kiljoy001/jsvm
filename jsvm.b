@@ -37317,7 +37317,22 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			val := popv(fr);
 			nmv := popv(fr);
 			base := popv(fr);
-			if(base.tag == JsRead->VOBJ && base.o.nkind == OK_REF)
+			if(base.tag == JsRead->VOBJ &&
+			   nmv.tag == JsRead->VSTR &&
+			   len nmv.s > 7 &&
+			   nmv.s[0:7] == "@@with:"){
+				# a with-binding: PutValue re-checks HasProperty,
+				# and strict code throws when it has gone
+				wnm2 := nmv.s[7:];
+				if(hasprop(base, wnm2, 0) == 0 &&
+				   (fr.f.jsmode & 1) != 0){
+					throwval = mkerr(E_REF,
+						wnm2 + " is not defined");
+					raise "js: throw";
+				}
+				setprop(base, wnm2, val);
+			}else if(base.tag == JsRead->VOBJ &&
+			   base.o.nkind == OK_REF)
 				refset(g, fr, base, val);
 			else if(base.tag == JsRead->VUNDEF){
 				nm := strval(nmv);
@@ -37652,7 +37667,7 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				}else if(k == K_WITH_DELETE_VAR)
 					fr.stk[fr.sp - 1] = mkbool(delprop(wobj, mkstr(wnm)));
 				else if(k == K_WITH_MAKE_REF)
-					pushv(fr, mkstr(wnm));
+					pushv(fr, mkstr("@@with:" + wnm));
 				else
 					pushv(fr, getprop(wobj, wnm));
 				fr.pc = base + wdiff + 4;
