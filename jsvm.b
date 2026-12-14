@@ -49537,6 +49537,7 @@ Frame: adt {
 };
 
 curfr: ref Frame;
+callDepth: int;
 framepool: array of ref Frame;
 nframepool: int;
 evalparent: ref Frame;
@@ -55723,6 +55724,9 @@ closurize(fr: ref Frame, fv: JsRead->V): JsRead->V
 runframe(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 {
 	rv: JsRead->V;
+	if(callDepth >= 4000)
+		typethrow("Maximum call stack size exceeded");
+	callDepth++;
 	old := curstrict;
 	oldfr := curfr;
 	fr.caller = oldfr;
@@ -55732,11 +55736,13 @@ runframe(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 		rv = runframe0(g, rr, fr);
 	} exception e {
 	"*" =>
+		callDepth--;
 		curstrict = old;
 		curfr = oldfr;
 		newtargetv = fr.newt;
 		raise e;
 	}
+	callDepth--;
 	curstrict = old;
 	curfr = oldfr;
 	newtargetv = fr.newt;
@@ -58553,6 +58559,30 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			for(i := argc - 1; i >= 0; i--)
 				argv[i] = popv(fr);
 			fv := popv(fr);
+			tailok := 0;
+			catchok := 1;
+			for(ci := 0; ci < fr.ncatch; ci++){
+				cp := fr.catchpc[ci];
+				if(cp < 0 || cp >= len fr.f.code ||
+				   kind[int fr.f.code[cp]] != K_THROW)
+					catchok = 0;
+			}
+			if(catchok != 0 && fr.pc < len fr.f.code){
+				tn := kind[int fr.f.code[fr.pc]];
+				if(tn == K_RETURN)
+					tailok = 1;
+				else if(tn == K_NIP_CATCH &&
+				   fr.pc + 1 < len fr.f.code &&
+				   kind[int fr.f.code[fr.pc + 1]] ==
+				   K_RETURN)
+					tailok = 1;
+			}
+			if(tailok != 0){
+				if(reenter(fr, fv, argv, mkundef()))
+					continue;
+				return callv(g, rr, fv, mkundef(),
+					argv);
+			}
 			pushv(fr, callv(g, rr, fv, mkundef(), argv));
 		K_RETURN =>
 			return popv(fr);
