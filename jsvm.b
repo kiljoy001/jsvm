@@ -498,6 +498,7 @@ arityof(name: string): int
 	   name == "getWeekInfo" || name == "maximize" || name == "minimize")
 		return 0;
 	if(name == "parse" || name == "parseInt" || name == "Proxy" ||
+	   name == "RegExp" ||
 	   name == "revocable" || name == "slice" || name == "splice" ||
 	   name == "copyWithin" || name == "toSpliced" ||
 	   name == "with" || name == "substring" || name == "substr" ||
@@ -6887,58 +6888,11 @@ getprop(v: JsRead->V, name: string): JsRead->V
 			return pv;
 		}
 		if(o.proto != nil){
-			pv9 := protochainget(o.proto, name, v);
+			pv9 := getproprecv(o.proto, v, name);
 			if(pv9.tag != JsRead->VUNDEF)
 				return pv9;
-			if(regexproto != nil &&
-			   hasplain(regexproto, name))
-				return mkundef();
 		}
-		if(name == "source")
-			return mkstr(rxescapepat(o.boxed));
-		if(name == "flags")
-			return mkstr(regflagsstr(v));
-		if(name == "toString")
-			return nat(name, N_REGEX_TOSTRING);
-		if(name == "global")
-			return mkbool((o.off & 1) != 0);
-		if(name == "ignoreCase")
-			return mkbool((o.off & 2) != 0);
-		if(name == "multiline")
-			return mkbool((o.off & 4) != 0);
-		if(name == "dotAll")
-			return mkbool((o.off & 8) != 0);
-		if(name == "unicode")
-			return mkbool((o.off & 16) != 0);
-		if(name == "unicodeSets")
-			return mkbool((o.off & 128) != 0);
-		if(name == "sticky")
-			return mkbool((o.off & 32) != 0);
-		if(name == "hasIndices")
-			return mkbool((o.off & 64) != 0);
-		if(name == "lastIndex")
-			return mkint(0);
-		if(name == "test")
-			return nat(name, N_REGEX_TEST);
-		if(name == "exec")
-			return nat(name, N_REGEX_EXEC);
-		if(name == "toString")
-			return nat(name, N_REGEX_TOSTRING);
-		if(name == "@@match" &&
-		   (regexproto == nil || hasplain(regexproto, name)))
-			return nat(name, N_REGEX_SYM_MATCH);
-		if(name == "@@replace" &&
-		   (regexproto == nil || hasplain(regexproto, name)))
-			return nat(name, N_REGEX_SYM_REPLACE);
-		if(name == "@@search" &&
-		   (regexproto == nil || hasplain(regexproto, name)))
-			return nat(name, N_REGEX_SYM_SEARCH);
-		if(name == "@@split" &&
-		   (regexproto == nil || hasplain(regexproto, name)))
-			return nat(name, N_REGEX_SYM_SPLIT);
-		if(name == "@@matchAll" &&
-		   (regexproto == nil || hasplain(regexproto, name)))
-			return nat(name, N_REGEX_SYM_MATCHALL);
+		return mkundef();
 	OK_ABUF =>
 		if(hasplain(o, name)){
 			pv := getplain(o, name);
@@ -20435,6 +20389,7 @@ rxlazy: array of int;
 rxsave: array of int;
 rxend: array of int;
 rxng: int;
+rxngtot: int;
 rxgstack: array of int;
 rxgsn: int;
 rxnogroup: int;
@@ -20672,6 +20627,13 @@ rxesc(s: string, i: int): (int, int)
 {
 	e := int s[i];
 	nx := i + 1;
+	if(e == 'c' && i + 1 < len s){
+		cc := int s[i+1];
+		if((cc >= 'a' && cc <= 'z') ||
+		   (cc >= 'A' && cc <= 'Z') ||
+		   (cc >= '0' && cc <= '9') || cc == '_')
+			return (cc % 32, i + 2);
+	}
 	if(e == 'n') return ('\n', nx);
 	if(e == 't') return ('\t', nx);
 	if(e == 'r') return ('\r', nx);
@@ -21084,18 +21046,201 @@ rxqlen(pat: string, i: int): int
 	return 0;
 }
 
+rxncaps(pat: string): int
+{
+	n := 0;
+	i := 0;
+	incl := 0;
+	while(i < len pat){
+		c := pat[i];
+		if(c == '\\'){
+			i += 2;
+			continue;
+		}
+		if(incl != 0){
+			if(c == ']')
+				incl = 0;
+			i++;
+			continue;
+		}
+		if(c == '['){
+			incl = 1;
+			i++;
+			continue;
+		}
+		if(c == '('){
+			if(i + 1 < len pat && pat[i+1] == '?'){
+				if(i + 2 < len pat && pat[i+2] == '<' &&
+				   i + 3 < len pat &&
+				   pat[i+3] != '=' && pat[i+3] != '!')
+					n++;
+			}else
+				n++;
+		}
+		i++;
+	}
+	return n;
+}
+
 # early syntax validation: balanced groups/classes, legal quantifier use
 rxchecksyntax(pat: string, flags: int)
 {
 	i := 0;
 	prev := 0;	# 0 = nothing to repeat, 1 = atom, 2 = quantifier
 	depth := 0;
+	ngroups := rxncaps(pat);
+	ga := array[256] of int;
 	while(i < len pat){
 		c := pat[i];
 		if(c == '\\'){
 			if(i + 1 >= len pat)
 				errthrow(E_SYNTAX, "trailing backslash");
 			e := int pat[i+1];
+			if((flags & (16 | 128)) != 0){
+				if(e == 'p' || e == 'P' ||
+				   (e == 'q' && (flags & 128) != 0)){
+					if(i + 2 >= len pat ||
+					   pat[i+2] != '{')
+						errthrow(E_SYNTAX,
+						  "invalid property escape");
+					j := i + 3;
+					while(j < len pat && pat[j] != '}')
+						j++;
+					if(j >= len pat || j == i + 3)
+						errthrow(E_SYNTAX,
+						  "invalid property escape");
+					i = j + 1;
+					prev = 1;
+					continue;
+				}
+				if(e == 'x'){
+					if(i + 3 >= len pat ||
+					   hexdig(int pat[i+2]) < 0 ||
+					   hexdig(int pat[i+3]) < 0)
+						errthrow(E_SYNTAX,
+						  "invalid hex escape");
+					i += 4;
+					prev = 1;
+					continue;
+				}
+				if(e == 'u'){
+					if(i + 2 < len pat &&
+					   pat[i+2] == '{'){
+						j := i + 3;
+						hx := 0;
+						while(j < len pat &&
+						      pat[j] != '}'){
+							d := hexdig(
+							 int pat[j]);
+							if(d < 0)
+								errthrow(E_SYNTAX,
+								  "invalid unicode escape");
+							hx = hx * 16 + d;
+							if(hx > 16r10FFFF)
+								errthrow(E_SYNTAX,
+								  "invalid unicode escape");
+							j++;
+						}
+						if(j >= len pat ||
+						   j == i + 3)
+							errthrow(E_SYNTAX,
+							  "invalid unicode escape");
+						i = j + 1;
+						prev = 1;
+						continue;
+					}
+					if(i + 5 >= len pat)
+						errthrow(E_SYNTAX,
+						  "invalid unicode escape");
+					okux := 1;
+					for(kx := 0; kx < 4; kx++)
+						if(hexdig(int
+						   pat[i+2+kx]) < 0)
+							okux = 0;
+					if(okux == 0)
+						errthrow(E_SYNTAX,
+						  "invalid unicode escape");
+					i += 6;
+					prev = 1;
+					continue;
+				}
+				if(e == 'c'){
+					if(i + 2 >= len pat)
+						errthrow(E_SYNTAX,
+						  "invalid control escape");
+					cc := int pat[i+2];
+					if(!((cc >= 'a' && cc <= 'z') ||
+					    (cc >= 'A' && cc <= 'Z')))
+						errthrow(E_SYNTAX,
+						  "invalid control escape");
+					i += 3;
+					prev = 1;
+					continue;
+				}
+				if(e == '0'){
+					if(i + 2 < len pat &&
+					   int pat[i+2] >= '0' &&
+					   int pat[i+2] <= '9')
+						errthrow(E_SYNTAX,
+						  "invalid decimal escape");
+					i += 2;
+					prev = 1;
+					continue;
+				}
+				if(e >= '1' && e <= '9'){
+					v0 := 0;
+					j := i + 1;
+					while(j < len pat &&
+					      int pat[j] >= '0' &&
+					      int pat[j] <= '9'){
+						v0 = v0 * 10 +
+						 (int pat[j] - '0');
+						j++;
+					}
+					if(v0 > ngroups)
+						errthrow(E_SYNTAX,
+						  "invalid decimal escape");
+					i = j;
+					prev = 1;
+					continue;
+				}
+				if(e == 'k'){
+					if(i + 2 >= len pat ||
+					   pat[i+2] != '<')
+						errthrow(E_SYNTAX,
+						  "invalid named backreference");
+					j := i + 3;
+					while(j < len pat &&
+					      pat[j] != '>')
+						j++;
+					if(j >= len pat || j == i + 3)
+						errthrow(E_SYNTAX,
+						  "invalid named backreference");
+					i = j + 1;
+					prev = 1;
+					continue;
+				}
+				escok := e == 'd' || e == 'D' ||
+					e == 's' || e == 'S' ||
+					e == 'w' || e == 'W' ||
+					e == 'f' || e == 'n' ||
+					e == 'r' || e == 't' ||
+					e == 'v' || e == 'b' ||
+					e == 'B' || e == '/' ||
+					e == '^' || e == '$' ||
+					e == '\\' || e == '.' ||
+					e == '*' || e == '+' ||
+					e == '?' || e == '(' ||
+					e == ')' || e == '[' ||
+					e == ']' || e == '{' ||
+					e == '}' || e == '|';
+				if(escok == 0)
+					errthrow(E_SYNTAX,
+					  "invalid identity escape");
+				i += 2;
+				prev = 1;
+				continue;
+			}
 			if((e == 'p' || e == 'P' || e == 'u' ||
 			    e == 'q') &&
 			   i + 2 < len pat && pat[i+2] == '{'){
@@ -21111,6 +21256,9 @@ rxchecksyntax(pat: string, flags: int)
 			i += 2;
 			prev = 1;
 			continue;
+		}
+		if((flags & (16 | 128)) != 0 && (c == ']' || c == '}')){
+			errthrow(E_SYNTAX, "invalid pattern character");
 		}
 		if(c == '['){
 			j := i + 1;
@@ -21129,18 +21277,138 @@ rxchecksyntax(pat: string, flags: int)
 			cdepth := 0;
 			while(j < len pat){
 				if(pat[j] == '\\'){
-					if((flags & (16 | 128)) != 0 &&
-					   j + 1 < len pat){
+					if((flags & (16 | 128)) != 0){
+						if(j + 1 >= len pat)
+							errthrow(E_SYNTAX,
+							  "trailing backslash");
 						e := int pat[j+1];
+						nj := j + 2;
+						if(e == 'p' || e == 'P' ||
+						   (e == 'q' &&
+						    (flags & 128) != 0)){
+							if(j + 2 >= len pat ||
+							   pat[j+2] != '{')
+								errthrow(E_SYNTAX,
+								  "invalid property escape");
+							k := j + 3;
+							while(k < len pat &&
+							      pat[k] != '}')
+								k++;
+							if(k >= len pat ||
+							   k == j + 3)
+								errthrow(E_SYNTAX,
+								  "invalid property escape");
+							nj = k + 1;
+						}else if(e == 'x'){
+							if(j + 3 >= len pat ||
+							   hexdig(int
+							    pat[j+2]) < 0 ||
+							   hexdig(int
+							    pat[j+3]) < 0)
+								errthrow(E_SYNTAX,
+								  "invalid hex escape");
+							nj = j + 4;
+						}else if(e == 'u'){
+							if(j + 2 < len pat &&
+							   pat[j+2] == '{'){
+								k := j + 3;
+								hx := 0;
+								while(k < len pat &&
+								      pat[k] != '}'){
+									d := hexdig(
+									 int pat[k]);
+									if(d < 0)
+										errthrow(E_SYNTAX,
+										  "invalid unicode escape");
+									hx = hx * 16 + d;
+									if(hx > 16r10FFFF)
+										errthrow(E_SYNTAX,
+										  "invalid unicode escape");
+									k++;
+								}
+								if(k >= len pat ||
+								   k == j + 3)
+									errthrow(E_SYNTAX,
+									  "invalid unicode escape");
+								nj = k + 1;
+							}else{
+								if(j + 5 >= len pat)
+									errthrow(E_SYNTAX,
+									  "invalid unicode escape");
+								okux2 := 1;
+								for(kx2 := 0;
+								    kx2 < 4; kx2++)
+									if(hexdig(int
+									   pat[j+2+kx2]) < 0)
+										okux2 = 0;
+								if(okux2 == 0)
+									errthrow(E_SYNTAX,
+									  "invalid unicode escape");
+								nj = j + 6;
+							}
+						}else if(e == 'c'){
+							if(j + 2 >= len pat)
+								errthrow(E_SYNTAX,
+								  "invalid control escape");
+							cc := int pat[j+2];
+							if(!((cc >= 'a' &&
+							     cc <= 'z') ||
+							    (cc >= 'A' &&
+							     cc <= 'Z')))
+								errthrow(E_SYNTAX,
+								  "invalid control escape");
+							nj = j + 3;
+						}else if(e == '0'){
+							if(j + 2 < len pat &&
+							   int pat[j+2] >= '0' &&
+							   int pat[j+2] <= '9')
+								errthrow(E_SYNTAX,
+								  "invalid decimal escape");
+							nj = j + 2;
+						}else if(e >= '1' && e <= '9'){
+							errthrow(E_SYNTAX,
+							  "invalid decimal escape");
+						}else{
+							escok2 := e == 'd' ||
+								e == 'D' ||
+								e == 's' ||
+								e == 'S' ||
+								e == 'w' ||
+								e == 'W' ||
+								e == 'f' ||
+								e == 'n' ||
+								e == 'r' ||
+								e == 't' ||
+								e == 'v' ||
+								e == 'b' ||
+								e == '/' ||
+								e == '-' ||
+								e == '^' ||
+								e == '$' ||
+								e == '\\' ||
+								e == '.' ||
+								e == '*' ||
+								e == '+' ||
+								e == '?' ||
+								e == '(' ||
+								e == ')' ||
+								e == '[' ||
+								e == ']' ||
+								e == '{' ||
+								e == '}' ||
+								e == '|';
+							if(escok2 == 0)
+								errthrow(E_SYNTAX,
+								  "invalid class escape");
+						}
 						cesc := e == 'd' || e == 'D' ||
 							e == 's' || e == 'S' ||
 							e == 'w' || e == 'W' ||
 							e == 'p' || e == 'P';
 						if(cesc){
-							if(j + 2 < len pat &&
-							   pat[j+2] == '-' &&
-							   j + 3 < len pat &&
-							   pat[j+3] != ']')
+							if(nj + 1 < len pat &&
+							   pat[nj] == '-' &&
+							   pat[nj+1] != ']')
 								errthrow(E_SYNTAX,
 								  "invalid class range");
 							if(j > i + 1 &&
@@ -21148,6 +21416,9 @@ rxchecksyntax(pat: string, flags: int)
 								errthrow(E_SYNTAX,
 								  "invalid class range");
 						}
+						prevch = -1;
+						j = nj;
+						continue;
 					}
 					prevch = -1;
 					j += 2;
@@ -21191,17 +21462,25 @@ rxchecksyntax(pat: string, flags: int)
 			continue;
 		}
 		if(c == '('){
+			isassert := 0;
 			depth++;
+			if(depth < 256)
+				ga[depth] = 0;
 			i++;
 			if(i < len pat && pat[i] == '?'){
 				i++;
 				if(i < len pat && (pat[i] == ':' ||
 				   pat[i] == '=' || pat[i] == '!')){
+					if((pat[i] == '=' || pat[i] == '!') &&
+					   (flags & (16 | 128)) != 0)
+						isassert = 1;
 					i++;
 				}else if(i < len pat && pat[i] == '<'){
 					i++;
 					if(i < len pat && (pat[i] == '=' ||
 					   pat[i] == '!')){
+						if((flags & (16 | 128)) != 0)
+							isassert = 1;
 						i++;
 					}else{
 						while(i < len pat && pat[i] != '>'){
@@ -21266,6 +21545,8 @@ rxchecksyntax(pat: string, flags: int)
 						  "invalid regexp modifier");
 				}
 			}
+			if(depth < 256)
+				ga[depth] = isassert;
 			prev = 0;
 			continue;
 		}
@@ -21273,9 +21554,13 @@ rxchecksyntax(pat: string, flags: int)
 			if(depth == 0)
 				errthrow(E_SYNTAX,
 					"unmatched closing parenthesis");
+			if((flags & (16 | 128)) != 0 &&
+			   depth < 256 && ga[depth] != 0)
+				prev = 0;
+			else
+				prev = 1;
 			depth--;
 			i++;
-			prev = 1;
 			continue;
 		}
 		if(c == '|'){
@@ -21334,6 +21619,7 @@ rxchecksyntax(pat: string, flags: int)
 rxparse(pat: string, flags: int): int
 {
 	rxchecksyntax(pat, flags);
+	rxngtot = rxncaps(pat);
 	rxn = 0;
 	rxng = 1;
 	rxgsn = 0;
@@ -21743,18 +22029,25 @@ rxparse_seq(pat: string): int
 					continue;
 				}
 			}
-			if(pat[i+1] >= '1' && pat[i+1] <= '9' &&
-			   (i + 2 >= len pat || pat[i+2] < '0' || pat[i+2] > '9')){
-				dg := int pat[i+1] - '0';
-				rxadd(11, 0, 0, "", 1, 1);
-				rxoff[rxn-1] = dg;
-				i += 2;
-				(mnq, mxq, niq, lzq) := rxquant2(pat, i);
-				i = niq;
-				rxmin[rxn-1] = mnq;
-				rxmax[rxn-1] = mxq;
-				rxlazy[rxn-1] = lzq;
-				continue;
+			if(pat[i+1] >= '1' && pat[i+1] <= '9'){
+				dg := 0;
+				dj := i + 1;
+				while(dj < len pat && pat[dj] >= '0' &&
+				      pat[dj] <= '9'){
+					dg = dg * 10 + int pat[dj] - '0';
+					dj++;
+				}
+				if(dg <= rxngtot){
+					rxadd(11, 0, 0, "", 1, 1);
+					rxoff[rxn-1] = dg;
+					i = dj;
+					(mnq, mxq, niq, lzq) := rxquant2(pat, i);
+					i = niq;
+					rxmin[rxn-1] = mnq;
+					rxmax[rxn-1] = mxq;
+					rxlazy[rxn-1] = lzq;
+					continue;
+				}
 			}
 			i++;
 			e := int pat[i];
@@ -22602,22 +22895,56 @@ rxescapepat(s: string): string
 	if(s == "")
 		return "(?:)";
 	out := "";
+	inclass := 0;
 	for(i := 0; i < len s; i++){
 		c := int s[i];
-		if(c == '/'){
-			out += "\\/";
+		if(c == '\\'){
+			if(i + 1 < len s){
+				n := int s[i+1];
+				if(n == '\n'){
+					out += "\\n";
+					i++;
+					continue;
+				}
+				if(n == '\r'){
+					out += "\\r";
+					i++;
+					continue;
+				}
+				if(n == 16r2028){
+					out += "\\u2028";
+					i++;
+					continue;
+				}
+				if(n == 16r2029){
+					out += "\\u2029";
+					i++;
+					continue;
+				}
+				out += "\\" + s[i+1:i+2];
+				i++;
+				continue;
+			}
+			out += "\\";
+		}else if(c == '/'){
+			if(inclass != 0)
+				out += "/";
+			else
+				out += "\\/";
+		}else if(c == '[' && inclass == 0){
+			inclass = 1;
+			out += "[";
+		}else if(c == ']' && inclass != 0){
+			inclass = 0;
+			out += "]";
 		}else if(c == '\n'){
 			out += "\\n";
 		}else if(c == '\r'){
 			out += "\\r";
-		}else if(c == 16rE2 && i + 2 < len s &&
-		   int s[i+1] == 16r80 &&
-		   (int s[i+2] == 16rA8 || int s[i+2] == 16rA9)){
-			if(int s[i+2] == 16rA8)
-				out += "\\u2028";
-			else
-				out += "\\u2029";
-			i += 2;
+		}else if(c == 16r2028){
+			out += "\\u2028";
+		}else if(c == 16r2029){
+			out += "\\u2029";
 		}else
 			out += s[i:i+1];
 	}
@@ -23289,8 +23616,7 @@ rxsplitg(g: ref G, rr: ref JsRead->R, rx: JsRead->V, sx: string,
 		return no;
 	fl := "";
 	fv := getprop(rx, "flags");
-	if(fv.tag != JsRead->VUNDEF)
-		fl = strval(toprim(g, rr, fv, "string"));
+	fl = strval(toprim(g, rr, fv, "string"));
 	uni := 0;
 	hasy := 0;
 	for(fi := 0; fi < len fl; fi++){
@@ -31110,9 +31436,6 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(recv.tag != JsRead->VOBJ ||
 		   recv.o.nkind != OK_REGEX)
 			typethrow("compile requires a RegExp");
-		cv0 := getprop(recv, "constructor");
-		if(cv0.tag != VNATIVE || cv0.b != N_REGEX_CTOR)
-			typethrow("compile called on a subclass");
 		src := "";
 		fl := "";
 		pv := argat(argv, 0);
@@ -31131,21 +31454,81 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				fl = strval(toprim(curg, currr, fv, "string"));
 		}
 		rv := mkregex(src, fl);
-		if(hasplain(recv.o, "lastIndex") &&
-		   (pfget(recv.o, "lastIndex") & P_NONWRITE) != 0)
-			typethrow("lastIndex is not writable");
 		recv.o.boxed = rv.o.boxed;
 		recv.o.off = rv.o.off;
 		recv.o.nelem = 0;
+		if(hasplain(recv.o, "lastIndex") &&
+		   (pfget(recv.o, "lastIndex") & P_NONWRITE) != 0)
+			typethrow("lastIndex is not writable");
 		setplain(recv.o, "lastIndex", mkint(0));
 		return recv;
 	}
-	if(id == N_REGEX_TEST || id == N_REGEX_EXEC || id == N_REGEX_TOSTRING){
+	if(id == N_REGEX_TOSTRING){
+		if(recv.tag != JsRead->VOBJ && recv.tag != JsRead->VFUNC &&
+		   recv.tag != VNATIVE)
+			typethrow("RegExp.prototype.toString called on non-object");
+		if(recv.tag == JsRead->VOBJ && recv.o.nkind == OK_SYMBOL)
+			typethrow("RegExp.prototype.toString called on non-object");
+		sv := getprop(recv, "source");
+		sstr := symstr(sv);
+		fv2 := getprop(recv, "flags");
+		fstr := symstr(fv2);
+		return mkstr("/" + sstr + "/" + fstr);
+	}
+	if(id == N_REGEX_TEST){
+		if(recv.tag != JsRead->VOBJ && recv.tag != JsRead->VFUNC &&
+		   recv.tag != VNATIVE)
+			typethrow("not an object");
+		if(recv.tag == JsRead->VOBJ && recv.o.nkind == OK_SYMBOL)
+			typethrow("not an object");
+		sx1 := symstr(argat(argv, 0));
+		exv := getprop(recv, "exec");
+		if(callable(exv) != 0){
+			one1 := array[1] of JsRead->V;
+			one1[0] = mkstr(sx1);
+			r1 := callv(g, rr, exv, recv, one1);
+			if(r1.tag != JsRead->VOBJ && r1.tag != JsRead->VFUNC &&
+			   r1.tag != VNATIVE && r1.tag != JsRead->VNULL)
+				typethrow("exec result is not an object");
+			return mkbool(r1.tag != JsRead->VNULL);
+		}
 		if(recv.tag != JsRead->VOBJ || recv.o.nkind != OK_REGEX)
 			typethrow("not a RegExp");
 		o := recv.o;
-		if(id == N_REGEX_TOSTRING)
-			return mkstr("/" + o.boxed + "/" + rxflagsstr(o.off));
+		rxparse(o.boxed, o.off);
+		text := sx1;
+		liR := regex_tolength(getprop(recv, "lastIndex"));
+		isG := (o.off & 1) != 0;
+		isY := (o.off & 32) != 0;
+		li := 0;
+		if(liR > 2147483647.0)
+			li = 2147483647;
+		else
+			li = truncr(liR);
+		st := 0;
+		en := 0;
+		if(isG || isY){
+			if(liR > real len text){
+				regexsetidx(recv, 0);
+				return mkbool(0);
+			}
+			from := li;
+			(st, en) = rxfind(text, from);
+			if(isY && st != from)
+				st = -1;
+			if(st >= 0)
+				regexsetidx(recv, en);
+			else
+				regexsetidx(recv, 0);
+			return mkbool(st >= 0);
+		}
+		(st, en) = rxfind(text, 0);
+		return mkbool(st >= 0);
+	}
+	if(id == N_REGEX_EXEC){
+		if(recv.tag != JsRead->VOBJ || recv.o.nkind != OK_REGEX)
+			typethrow("not a RegExp");
+		o := recv.o;
 		rxparse(o.boxed, o.off);
 		text := symstr(argat(argv, 0));
 		liR := regex_tolength(getprop(recv, "lastIndex"));
@@ -31158,8 +31541,6 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			li = truncr(liR);
 		if((isG || isY) && liR > real len text){
 			regexsetidx(recv, 0);
-			if(id == N_REGEX_TEST)
-				return mkbool(0);
 			return mknull();
 		}
 		from := 0;
@@ -31173,13 +31554,6 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			rxlast = text[st:en];
 			rxleft = text[0:st];
 			rxright = text[en:];
-		}
-		if(id == N_REGEX_TEST){
-			if(st >= 0 && (isG || isY))
-				regexsetidx(recv, en);
-			else if(st < 0 && (isG || isY))
-				regexsetidx(recv, 0);
-			return mkbool(st >= 0);
 		}
 		if(st < 0){
 			if(isG || isY)
@@ -43628,19 +44002,28 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		sx := strval(toprim(g, rr, argat(argv, 0), "string"));
 		prev := getprop(recv, "lastIndex");
 		if(!(prev.tag == JsRead->VINT && prev.b == 0)){
+			okw := 1;
 			if(recv.tag == JsRead->VOBJ &&
 			   hasplain(recv.o, "lastIndex")){
 				pvl := getplain(recv.o, "lastIndex");
 				if(pvl.tag == JsRead->VOBJ &&
-				   pvl.o.nkind == OK_ACCESSOR &&
-				   !(pvl.o.sfn.tag == JsRead->VFUNC ||
-				     pvl.o.sfn.tag == VNATIVE))
-					typethrow("lastIndex is not writable");
-			}else if(recv.tag == JsRead->VOBJ &&
-			         (pfget(recv.o, "lastIndex") &
-			          P_NONWRITE) != 0)
+				   pvl.o.nkind == OK_ACCESSOR){
+					if(!(pvl.o.sfn.tag == JsRead->VFUNC ||
+					     pvl.o.sfn.tag == VNATIVE))
+						okw = 0;
+				}
+				if((pfget(recv.o, "lastIndex") &
+				    P_NONWRITE) != 0)
+					okw = 0;
+			}
+			if(okw != 0){
+				setok = 1;
+				setprop(recv, "lastIndex", mkint(0));
+				if(setok == 0)
+					okw = 0;
+			}
+			if(okw == 0)
 				typethrow("lastIndex is not writable");
-			setprop(recv, "lastIndex", mkint(0));
 		}
 		ex := getprop(recv, "exec");
 		res: JsRead->V;
@@ -43664,6 +44047,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		}
 		cur := getprop(recv, "lastIndex");
 		if(sameval(cur, prev) == 0){
+			okw2 := 1;
 			if(recv.tag == JsRead->VOBJ &&
 			   hasplain(recv.o, "lastIndex")){
 				pv2 := getplain(recv.o, "lastIndex");
@@ -43671,12 +44055,19 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				   pv2.o.nkind == OK_ACCESSOR &&
 				   !(pv2.o.sfn.tag == JsRead->VFUNC ||
 				     pv2.o.sfn.tag == VNATIVE))
-					typethrow("lastIndex is not writable");
+					okw2 = 0;
 				if((pfget(recv.o, "lastIndex") &
 				    P_NONWRITE) != 0)
-					typethrow("lastIndex is not writable");
+					okw2 = 0;
 			}
-			setprop(recv, "lastIndex", prev);
+			if(okw2 != 0){
+				setok = 1;
+				setprop(recv, "lastIndex", prev);
+				if(setok == 0)
+					okw2 = 0;
+			}
+			if(okw2 == 0)
+				typethrow("lastIndex is not writable");
 		}
 		if(res.tag == JsRead->VNULL)
 			return mkint(-1);
