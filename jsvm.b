@@ -207,7 +207,7 @@ N_TA_GETLEN,
 N_TA_GETBYTELEN, N_TA_GETBYTEOFF, N_TA_GETBUF, N_NUM_TOFIXED,
 N_NUM_TOEXP, N_NUM_TOPREC, N_STR_ITER, N_BIGINT_TOSTRING,
 N_NUM_ISINTEGER, N_NUM_ISSAFE, N_DATE_TOTEMPORALINSTANT, N_SYM_TOPRIM,
-N_OBJ_GROUPBY, N_DATE_TOJSON, N_NUM_TOSTRING,
+N_OBJ_GROUPBY, N_DATE_TOJSON, N_NUM_TOSTRING, N_NUM_VALUEOF,
 N_NF_RANGE, N_NF_RANGEPARTS, N_PLURAL_SELECTRANGE, N_SEG_CONTAINING,
 N_TA_TOHEX, N_TA_SETFROMHEX, N_TA_FROMHEX, N_TA_TOB64,
 N_TA_SETFROMB64, N_TA_FROMB64, N_REGEX_COMPILE,
@@ -479,7 +479,7 @@ arityof(name: string): int
 	   name == "getTimeZones" || name == "getTextInfo" ||
 	   name == "getWeekInfo" || name == "maximize" || name == "minimize")
 		return 0;
-	if(name == "parse" || name == "Proxy" ||
+	if(name == "parse" || name == "parseInt" || name == "Proxy" ||
 	   name == "revocable" || name == "slice" || name == "splice" ||
 	   name == "copyWithin" || name == "toSpliced" ||
 	   name == "with" || name == "substring" || name == "substr" ||
@@ -3096,7 +3096,11 @@ getprop(v: JsRead->V, name: string): JsRead->V
 			if(bi >= 0 && bi < len v.o.pval.s)
 				return mkstr(v.o.pval.s[bi:bi+1]);
 		}
-		return getprop(v.o.pval, name);
+		if(v.o.proto != nil)
+			return getprop(mkobj(v.o.proto), name);
+		if(objproto != nil && v.o != objproto)
+			return getprop(mkobj(objproto), name);
+		return mkundef();
 	}
 	if(v.tag == JsRead->VFUNC){
 		# a generator or async function looks up its own
@@ -7093,13 +7097,13 @@ jvalue(j: ref J): JsRead->V
 	return jnumber(j);
 }
 
-mathv(v: JsRead->V): real
+mathv(g: ref G, rr: ref JsRead->R, v: JsRead->V): real
 {
-	if(v.tag == JsRead->VINT)
-		return real v.b;
-	if(v.tag == JsRead->VREAL)
-		return v.r;
-	return 0.0;
+	if(v.tag == JsRead->VOBJ || v.tag == JsRead->VFUNC)
+		v = toprim(g, rr, v, "number");
+	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_SYMBOL)
+		typethrow("Cannot convert a Symbol to a number");
+	return numval(v);
 }
 
 applycb(g: ref G, rr: ref JsRead->R, cb: JsRead->V)
@@ -25030,14 +25034,52 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 	}
 	if(id == N_OBJ_ISPROTO){
 		av := argat(argv, 0);
+		if(av.tag != JsRead->VOBJ && av.tag != JsRead->VFUNC &&
+		   av.tag != VNATIVE)
+			return mkbool(0);
+		if(recv.tag != JsRead->VOBJ && recv.tag != JsRead->VFUNC &&
+		   recv.tag != VNATIVE)
+			return mkbool(0);
+		if(av.tag == JsRead->VFUNC || recv.tag == JsRead->VFUNC){
+			if(av.tag == JsRead->VFUNC && recv.tag == JsRead->VFUNC){
+				qf := getfprop(av.f, "@@super");
+				for(df := 0; df < 32 && qf.tag != JsRead->VUNDEF; df++){
+					if(qf.tag == JsRead->VFUNC){
+						if(qf.f == recv.f)
+							return mkbool(1);
+						qf = getfprop(qf.f, "@@super");
+					}else break;
+				}
+				return mkbool(recv.tag == JsRead->VFUNC &&
+					qf.tag == JsRead->VFUNC &&
+					qf.f == recv.f);
+			}
+			if(av.tag == JsRead->VFUNC && recv.tag == JsRead->VOBJ &&
+			   recv.o == funcproto)
+				return mkbool(1);
+			if(recv.tag == JsRead->VFUNC && av.tag == JsRead->VOBJ &&
+			   av.o == funcproto)
+				return mkbool(0);
+		}
+		if(av.tag == VNATIVE){
+			if(recv.tag == JsRead->VOBJ && recv.o == funcproto)
+				return mkbool(1);
+			if(recv.tag == JsRead->VOBJ && recv.o == objproto)
+				return mkbool(0);
+			return mkbool(0);
+		}
 		if(av.tag != JsRead->VOBJ)
 			return mkbool(0);
-		if(recv.tag != JsRead->VOBJ)
-			return mkbool(0);
-		if(recv.o == arrproto)
-			return mkbool(av.o.nkind == OK_LIST);
-		if(recv.o == objproto)
-			return mkbool(1);
+		q := av.o.proto;
+		for(di := 0; di < 32 && q != nil; di++){
+			if(recv.tag == JsRead->VOBJ && q == recv.o)
+				return mkbool(1);
+			if(recv.tag == JsRead->VFUNC &&
+			   getfprop(recv.f, "@@super").tag == JsRead->VOBJ &&
+			   getfprop(recv.f, "@@super").o == q)
+				return mkbool(1);
+			q = q.proto;
+		}
 		return mkbool(0);
 	}
 	if(id == N_OBJ_DEFGETTER || id == N_OBJ_DEFSETTER){
@@ -30956,6 +30998,59 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		return mkreal(acc9);
 	}
 	if(id >= N_MATH_SIN && id <= N_MATH_ATANH){
+		if(id == N_MATH_HYPOT){
+			if(argv == nil || len argv == 0)
+				return mkreal(0.0);
+			hanh := 0;
+			infh := 0;
+			acch := 0.0;
+			for(ah := 0; ah < len argv; ah++){
+				vh := mathv(g, rr, argv[ah]);
+				if(isnanx(vh))
+					hanh = 1;
+				else if(isinfx(vh))
+					infh = 1;
+				else
+					acch += vh * vh;
+			}
+			if(infh != 0)
+				return mkreal(infval());
+			if(hanh != 0)
+				return mkreal(nanval());
+			if(mt != nil)
+				return mkreal(mt->sqrt(acch));
+			return mkreal(acch);
+		}
+		if(id == N_MATH_CLZ32){
+			u8z := toint32v(argat(argv, 0));
+			ubz := big u8z;
+			if(ubz < big 0)
+				ubz += big 16r100000000;
+			if(ubz == big 0)
+				return mkint(32);
+			cz := 0;
+			for(bz := 31; bz >= 0; bz--){
+				if((ubz & (big 1 << bz)) != big 0)
+					break;
+				cz++;
+			}
+			return mkint(cz);
+		}
+		if(id == N_MATH_IMUL){
+			a8 := toint32v(argat(argv, 0));
+			b8 := toint32v(argat(argv, 1));
+			ab8 := big a8;
+			if(a8 < 0)
+				ab8 = big a8 + big 16r100000000;
+			bb8 := big b8;
+			if(b8 < 0)
+				bb8 = big b8 + big 16r100000000;
+			u8b := (ab8 * bb8) & big 16rFFFFFFFF;
+			r8 := int u8b;
+			if(u8b >= big 16r80000000)
+				r8 = int (u8b - big 16r100000000);
+			return mkint(r8);
+		}
 		x := numval(toprim(g, rr, argat(argv, 0), "number"));
 		y := 0.0;
 		if(argv != nil && len argv >= 2)
@@ -30985,12 +31080,18 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		N_MATH_ACOSH => return mkreal(mt->acosh(x));
 		N_MATH_ATANH => return mkreal(mt->atanh(x));
 		N_MATH_TRUNC =>
-			if(isnanx(x) || isinfx(x))
+			if(isnanx(x) || isinfx(x) || x == 0.0)
 				return mkreal(x);
+			if(mt != nil){
+				if(x > 0.0)
+					return mkreal(mt->floor(x));
+				return mkreal(mt->ceil(x));
+			}
 			n8 := int x;
-			if(real n8 > x)
-				n8--;
-			if(real n8 < x)
+			if(x > 0.0){
+				if(real n8 > x)
+					n8--;
+			}else if(real n8 < x)
 				n8++;
 			return mkreal(real n8);
 		N_MATH_SIGN =>
@@ -31225,14 +31326,67 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		return mkobj(o5);
 	}
 	if(id == N_NUM_TOFIXED || id == N_NUM_TOEXP || id == N_NUM_TOPREC){
-		x := numval(recv);
+		nvn := recv;
+		if(nvn.tag == JsRead->VOBJ && nvn.o.nkind == OK_BOX)
+			nvn = nvn.o.pval;
+		if(nvn.tag != JsRead->VINT && nvn.tag != JsRead->VREAL)
+			typethrow("not a number");
+		x := numval(nvn);
 		d := 0;
 		have := 0;
 		if(argv != nil && len argv >= 1 &&
 		   argv[0].tag != JsRead->VUNDEF){
-			d = int numval(toprim(g, rr, argv[0], "number"));
+			d = tointarg(argv[0], 0);
 			have = 1;
 		}
+		if(id == N_NUM_TOFIXED){
+			if(d < 0 || d > 100)
+				errthrow(E_RANGE,
+					"toFixed digits out of range");
+			if(isnanx(x))
+				return mkstr("NaN");
+			if(isinfx(x)){
+				if(x > 0.0)
+					return mkstr("Infinity");
+				return mkstr("-Infinity");
+			}
+			if(x >= 1.0e21 || x <= -1.0e21)
+				return mkstr(strval(mkreal(x)));
+			if(d > 20){
+				sb0 := sys->sprint("%.*f", 20, x);
+				return mkstr(sb0 + zerosn(d - 20));
+			}
+			return mkstr(sys->sprint("%.*f", d, x));
+		}
+		if(id == N_NUM_TOEXP){
+			if(isnanx(x))
+				return mkstr("NaN");
+			if(isinfx(x)){
+				if(x > 0.0)
+					return mkstr("Infinity");
+				return mkstr("-Infinity");
+			}
+			if(have != 0 && (d < 0 || d > 100))
+				errthrow(E_RANGE,
+					"precision out of range");
+			if(x == 0.0)
+				x = 0.0;
+			if(have != 0){
+				if(d > 20){
+					sbb := sys->sprint("%.*e", 20, x);
+					eb := indexof(sbb, "e");
+					return mkstr(sbb[0:eb] +
+						zerosn(d - 20) +
+						normexp(sbb[eb:]));
+				}
+				return mkstr(normexp(sys->sprint(
+					"%.*e", d, x)));
+			}
+			return mkstr(trimexp(sys->sprint(
+				"%.15e", x)));
+		}
+		if(have == 0)
+			return mkstr(strval(mkreal(x)));
 		if(isnanx(x))
 			return mkstr("NaN");
 		if(isinfx(x)){
@@ -31240,18 +31394,65 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				return mkstr("Infinity");
 			return mkstr("-Infinity");
 		}
-		if(id == N_NUM_TOFIXED){
-			if(d < 0 || d > 100)
-				errthrow(E_RANGE, "toFixed digits out of range");
-			return mkstr(sys->sprint("%.*f", d, x));
-		}
 		if(d < 1 || d > 100)
 			errthrow(E_RANGE, "precision out of range");
-		if(id == N_NUM_TOEXP)
-			return mkstr(sys->sprint("%.*e", d - 1, x));
-		if(!have)
-			return mkstr(sys->sprint("%g", x));
-		return mkstr(sys->sprint("%.*g", d, x));
+		if(x == 0.0){
+			if(d == 1)
+				return mkstr("0");
+			return mkstr("0." + zerosn(d - 1));
+		}
+		sc := sys->sprint("%.*e", d - 1, x);
+		if(d > 21){
+			ep0 := indexof(sc, "e");
+			sc = sc[0:ep0] + zerosn(d - 21) +
+				sc[ep0:];
+		}
+		ep := indexof(sc, "e");
+		e := 0;
+		eneg := 0;
+		ei := ep + 1;
+		if(ei < len sc && (sc[ei] == '-' || sc[ei] == '+')){
+			if(sc[ei] == '-')
+				eneg = 1;
+			ei++;
+		}
+		for(; ei < len sc; ei++)
+			e = e * 10 + int sc[ei] - '0';
+		if(eneg != 0)
+			e = -e;
+		neg := 0;
+		si := 0;
+		if(len sc > 0 && sc[0] == '-'){
+			neg = 1;
+			si = 1;
+		}
+		md := "";
+		for(k := si; k < ep; k++)
+			if(sc[k] != '.')
+				md += sc[k:k+1];
+		if(e < -6 || e >= d){
+			res := md[0:1];
+			if(d > 1)
+				res += "." + md[1:];
+			if(eneg != 0)
+				res += "e-" + inttostr(-e, 10);
+			else
+				res += "e+" + inttostr(e, 10);
+			if(neg != 0)
+				return mkstr("-" + res);
+			return mkstr(res);
+		}
+		body := "";
+		if(e >= 0){
+			if(e + 1 >= d)
+				body = md + zerosn(e + 1 - d);
+			else
+				body = md[0:e+1] + "." + md[e+1:];
+		}else
+			body = "0." + zerosn(-e - 1) + md;
+		if(neg != 0)
+			return mkstr("-" + body);
+		return mkstr(body);
 	}
 	if(id == N_NUM_ISINTEGER || id == N_NUM_ISSAFE){
 		ov := argat(argv, 0);
@@ -31267,20 +31468,49 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		return mkbool(1);
 	}
 	if(id == N_NUM_ISNAN || id == N_NUM_ISFINITE){
-		x := 0.0;
-		if(argv != nil && len argv >= 1 && argv[0].tag != JsRead->VSTR){
-			ov := argv[0];
-			if(ov.tag == JsRead->VOBJ && ov.o.nkind == OK_BOX)
-				ov = ov.o.pval;
-			if(ov.tag == JsRead->VUNDEF || ov.tag == JsRead->VNULL ||
-			   (ov.tag == JsRead->VOBJ))
-				return mkbool(0);
-			x = numval(ov);
-		}else if(argv != nil && len argv >= 1 && argv[0].tag == JsRead->VSTR)
+		if(argv == nil || len argv < 1)
 			return mkbool(0);
+		ov := argv[0];
+		if(ov.tag != JsRead->VINT && ov.tag != JsRead->VREAL)
+			return mkbool(0);
+		x := numval(ov);
 		if(id == N_NUM_ISNAN)
 			return mkbool(isnanx(x));
-		return mkbool(!isnanx(x) && x > -infval() && x < infval());
+		return mkbool(!isnanx(x) && !isinfx(x));
+	}
+	if(id == N_NUM_TOSTRING){
+		nv := recv;
+		if(nv.tag == JsRead->VOBJ && nv.o.nkind == OK_BOX)
+			nv = nv.o.pval;
+		if(nv.tag != JsRead->VINT && nv.tag != JsRead->VREAL)
+			typethrow("not a number");
+		rd := 10;
+		if(argv != nil && len argv >= 1 &&
+		   argv[0].tag != JsRead->VUNDEF)
+			rd = tointarg(argv[0], 10);
+		if(rd < 2 || rd > 36)
+			errthrow(E_RANGE, "radix out of range");
+		if(rd == 10)
+			return mkstr(strval(nv));
+		if(nv.tag == JsRead->VINT)
+			return mkstr(inttostr(nv.b, rd));
+		xr := nv.r;
+		if(isnanx(xr) || isinfx(xr) ||
+		   (mt != nil && xr != mt->floor(xr)))
+			return mkstr(strval(nv));
+		if(xr == 0.0)
+			return mkstr("0");
+		if(xr < -2147483647.0 || xr > 2147483647.0)
+			return mkstr(strval(nv));
+		return mkstr(inttostr(truncr(xr), rd));
+	}
+	if(id == N_NUM_VALUEOF){
+		nv := recv;
+		if(nv.tag == JsRead->VOBJ && nv.o.nkind == OK_BOX)
+			nv = nv.o.pval;
+		if(nv.tag != JsRead->VINT && nv.tag != JsRead->VREAL)
+			typethrow("not a number");
+		return nv;
 	}
 	if(id == N_NUM_TOSTRING)
 		id = N_TOSTRING;
@@ -31341,7 +31571,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 	if(id == N_ISNAN){
 		if(argv == nil || len argv < 1)
 			return mkbool(0);
-		x := mathv(argv[0]);
+		x := mathv(g, rr, argv[0]);
 		return mkbool(isnanx(x));
 	}
 	if(id >= N_ERROR && id <= N_URIERROR){
@@ -31658,40 +31888,51 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		raise "test: " + msg;
 	}
 	if(id == N_PARSEINT){
-		t := trim(strval(argv[0]));
-		radix := 10;
+		t := trim(symstr(argat(argv, 0)));
+		radix := 0;
 		if(argv != nil && len argv >= 2)
-			radix = tointarg(argv[1], 10);
-		sign := 1;
+			radix = toint32v(argv[1]);
+		sign := 1.0;
 		i := 0;
 		if(len t > 0 && (t[0] == '-' || t[0] == '+')){
 			if(t[0] == '-')
-				sign = -1;
+				sign = -1.0;
 			i = 1;
 		}
-		if(radix == 16 && i + 1 < len t && t[i] == '0' &&
-		   (t[i+1] == 'x' || t[i+1] == 'X'))
-			i += 2;
-		n := 0;
+		if(i + 1 < len t && t[i] == '0' &&
+		   (t[i+1] == 'x' || t[i+1] == 'X')){
+			if(radix == 0 || radix == 16){
+				radix = 16;
+				i += 2;
+			}
+		}else if(radix == 0)
+			radix = 10;
+		if(radix < 2 || radix > 36)
+			return mkreal(nanval());
+		n := 0.0;
+		seen := 0;
 		for(; i < len t; i++){
 			c := int t[i];
 			d := -1;
 			if(c >= '0' && c <= '9')
 				d = c - '0';
-			else if(c >= 'a' && c <= 'f')
+			else if(c >= 'a' && c <= 'z')
 				d = c - 'a' + 10;
-			else if(c >= 'A' && c <= 'F')
+			else if(c >= 'A' && c <= 'Z')
 				d = c - 'A' + 10;
 			if(d < 0 || d >= radix)
 				break;
-			n = n * radix + d;
+			n = n * real radix + real d;
+			seen = 1;
 		}
-		return mkint(sign * n);
+		if(seen == 0)
+			return mkreal(nanval());
+		return mkreal(sign * n);
 	}
 	if(id == N_PARSEFLOAT){
 		if(argv == nil || len argv < 1)
 			return mkreal(nanval());
-		t := trim(strval(argv[0]));
+		t := trim(symstr(argv[0]));
 		i := 0;
 		sign := 1.0;
 		if(len t > 0 && (t[0] == '-' || t[0] == '+')){
@@ -31699,23 +31940,11 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				sign = -1.0;
 			i = 1;
 		}
-		x := 0.0;
-		seen := 0;
-		for(; i < len t && t[i] >= '0' && t[i] <= '9'; i++){
-			x = x * 10.0 + real (int t[i] - '0');
-			seen = 1;
-		}
-		if(i < len t && t[i] == '.'){
-			i++;
-			scale := 0.1;
-			for(; i < len t && t[i] >= '0' && t[i] <= '9'; i++){
-				x += real (int t[i] - '0') * scale;
-				scale = scale / 10.0;
-				seen = 1;
-			}
-		}
-		if(!seen)
-			return mkreal(0.0);
+		if(i + 8 <= len t && t[i:i+8] == "Infinity")
+			return mkreal(sign * infval());
+		(x, endf, okf) := decparse(t, i);
+		if(okf == 0)
+			return mkreal(nanval());
 		return mkreal(sign * x);
 	}
 	if(id == N_OBJ_KEYS){
@@ -31853,63 +32082,118 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		return v;
 	}
 	if(id >= N_MATH_ABS && id <= N_MATH_POW){
-		a := 0.0;
+		if(id == N_MATH_MAX || id == N_MATH_MIN){
+			if(argv == nil || len argv == 0){
+				if(id == N_MATH_MAX)
+					return mkreal(-infval());
+				return mkreal(infval());
+			}
+			resm := 0.0;
+			havem := 0;
+			hnan := 0;
+			for(am := 0; am < len argv; am++){
+				vm := mathv(g, rr, argv[am]);
+				if(isnanx(vm)){
+					hnan = 1;
+					continue;
+				}
+				if(havem == 0){
+					resm = vm;
+					havem = 1;
+				}else if(id == N_MATH_MAX){
+					if(vm > resm)
+						resm = vm;
+					else if(vm == 0.0 && resm == 0.0 &&
+					   1.0 / vm > 0.0)
+						resm = 0.0;
+				}else{
+					if(vm < resm)
+						resm = vm;
+					else if(vm == 0.0 && resm == 0.0 &&
+					   1.0 / vm < 0.0)
+						resm = -0.0;
+				}
+			}
+			if(hnan != 0)
+				return mkreal(nanval());
+			return mkreal(resm);
+		}
+		a := mathv(g, rr, argat(argv, 0));
 		b := 0.0;
-		if(argv != nil && len argv >= 1)
-			a = mathv(argv[0]);
 		if(argv != nil && len argv >= 2)
-			b = mathv(argv[1]);
+			b = mathv(g, rr, argv[1]);
 		x: real;
 		case id {
-		N_MATH_ABS => x = a;
-			if(x < 0.0)
-				x = -x;
+		N_MATH_ABS =>
+			if(mt != nil)
+				x = mt->fabs(a);
+			else if(a < 0.0)
+				x = -a;
+			else
+				x = a;
 		N_MATH_FLOOR =>
-			# Limbo's real->int conversion rounds, so correct it
-			n := int a;
-			if(real n > a)
-				n--;
-			x = real n;
+			if(mt != nil)
+				x = mt->floor(a);
+			else if(isnanx(a) || isinfx(a))
+				x = a;
+			else{
+				n := int a;
+				if(real n > a)
+					n--;
+				x = real n;
+			}
 		N_MATH_CEIL =>
-			n := int a;
-			if(real n < a)
-				n++;
-			x = real n;
+			if(mt != nil)
+				x = mt->ceil(a);
+			else if(isnanx(a) || isinfx(a))
+				x = a;
+			else{
+				n := int a;
+				if(real n < a)
+					n++;
+				x = real n;
+			}
 		N_MATH_ROUND =>
-			x = real int a;
-		N_MATH_MAX =>
-			if(a > b)
+			if(isnanx(a) || isinfx(a))
 				x = a;
-			else
-				x = b;
-		N_MATH_MIN =>
-			if(a < b)
+			else if(a == 0.0)
 				x = a;
-			else
-				x = b;
-		N_MATH_SQRT => x = a;
-			if(x > 0.0){
-				y := x;
-				for(i := 0; i < 32; i++)
-					y = 0.5 * (y + x / y);
-				x = y;
+			else{
+				if(mt != nil)
+					x = mt->floor(a + 0.5);
+				else{
+					n := int (a + 0.5);
+					if(real n > a + 0.5)
+						n--;
+					x = real n;
+				}
+				if(x == 0.0 && a < 0.0)
+					x = -0.0;
+			}
+		N_MATH_SQRT =>
+			if(mt != nil)
+				x = mt->sqrt(a);
+			else{
+				x = a;
+				if(x < 0.0)
+					x = nanval();
+				else if(x > 0.0){
+					y := x;
+					for(i := 0; i < 32; i++)
+						y = 0.5 * (y + x / y);
+					x = y;
+				}
 			}
 		N_MATH_POW =>
 			if(mt != nil)
 				return mkreal(mt->pow(a, b));
-			# integer powers only, for now
 			n := int b;
 			x = 1.0;
 			for(i := 0; i < n; i++)
 				x = x * a;
 		* => x = a;
 		}
-		if(x == real int x)
-			return mkint(int x);
-		rv: JsRead->V;
-		rv.tag = JsRead->VREAL;
-		rv.r = x;
-		return rv;
+		return mkreal(x);
 	}
 	if(id >= N_ARR_PUSH && id <= N_ARR_INCLUDES){
 		if(recv.tag == JsRead->VUNDEF || recv.tag == JsRead->VNULL)
@@ -32723,16 +33007,26 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			}
 			}
 		}else if(id == N_NUMBER){
-			nv0 := argat(argv, 0);
-			if(nv0.tag == JsRead->VOBJ ||
-			   nv0.tag == JsRead->VFUNC)
-				nv0 = toprim(g, rr, nv0, "number");
-			if(nv0.tag == JsRead->VUNDEF)
-				pv = mkreal(infval() - infval());
-			else if(nv0.tag == JsRead->VBIG)
-				pv = mknum(real nv0.bigv);
-			else
-				pv = mknum(numval(nv0));
+			if(argv == nil || len argv < 1)
+				pv = mkint(0);
+			else{
+				nv0 := argv[0];
+				if(nv0.tag == JsRead->VOBJ ||
+				   nv0.tag == JsRead->VFUNC)
+					nv0 = toprim(g, rr, nv0,
+						"number");
+				if(nv0.tag == JsRead->VUNDEF)
+					pv = mkreal(nanval());
+				else if(nv0.tag == JsRead->VBIG){
+					if(nv0.g != nil &&
+					   nv0.g.w != 0)
+						pv = mknum(strnum(
+							wbstr(nv0.g)));
+					else
+						pv = mknum(real nv0.bigv);
+				}else
+					pv = mknum(numval(nv0));
+			}
 		}
 		else{
 			fl := 0;
@@ -34228,6 +34522,157 @@ isinfx(x: real): int
 	return x >= infval() || x <= -infval();
 }
 
+# remove leading zeros from a C-style exponent suffix
+normexp(s: string): string
+{
+	ep := indexof(s, "e");
+	if(ep < 0)
+		return s;
+	auth := ep + 2;
+	if(auth >= len s)
+		return s;
+	j := auth;
+	while(j + 1 < len s && s[j] == '0')
+		j++;
+	return s[0:auth] + s[j:];
+}
+
+trimexp(s: string): string
+{
+	ep := indexof(s, "e");
+	if(ep < 0)
+		return s;
+	m := s[0:ep];
+	ex := s[ep:];
+	dot := indexof(m, ".");
+	if(dot >= 0){
+		end := len m;
+		while(end > dot + 1 && m[end-1] == '0')
+			end--;
+		if(end == dot + 1)
+			end = dot;
+		m = m[0:end];
+	}
+	return normexp(m + ex);
+}
+
+zerosn(n: int): string
+{
+	out := "";
+	for(i := 0; i < n; i++)
+		out += "0";
+	return out;
+}
+
+# parse the longest decimal prefix at t[start:]; returns (value, end, ok)
+decparse(t: string, start: int): (real, int, int)
+{
+	i := start;
+	dg := "";
+	intCount := 0;
+	seen := 0;
+	while(i < len t && t[i] >= '0' && t[i] <= '9'){
+		dg += t[i:i+1];
+		intCount++;
+		seen = 1;
+		i++;
+	}
+	if(i < len t && t[i] == '.'){
+		i++;
+		while(i < len t && t[i] >= '0' && t[i] <= '9'){
+			dg += t[i:i+1];
+			seen = 1;
+			i++;
+		}
+	}
+	if(seen == 0)
+		return (0.0, start, 0);
+	exp := 0;
+	if(i < len t && (t[i] == 'e' || t[i] == 'E')){
+		j := i + 1;
+		eneg := 0;
+		if(j < len t && (t[j] == '-' || t[j] == '+')){
+			if(t[j] == '-')
+				eneg = 1;
+			j++;
+		}
+		ev := 0;
+		se := 0;
+		while(j < len t && t[j] >= '0' && t[j] <= '9'){
+			if(ev < 100000)
+				ev = ev * 10 + int t[j] - '0';
+			se = 1;
+			j++;
+		}
+		if(se != 0){
+			if(eneg != 0)
+				ev = -ev;
+			exp = ev;
+			i = j;
+		}
+	}
+	lead := 0;
+	while(lead < len dg && dg[lead] == '0')
+		lead++;
+	if(lead == len dg)
+		return (0.0, i, 1);
+	totalSig := len dg - lead;
+	tail := dg[lead:];
+	sigStr := tail;
+	dropped := 0;
+	roundUp := 0;
+	if(totalSig > 18){
+		dropped = totalSig - 18;
+		sigStr = tail[0:18];
+		c := int tail[18];
+		if(c > '5')
+			roundUp = 1;
+		else if(c == '5'){
+			roundUp = 1;
+			if(totalSig == 19 ||
+			   (len tail > 19 && tail[19:] == "")){
+				if((int sigStr[17] - '0') % 2 == 0)
+					roundUp = 0;
+			}else{
+				sticky := 0;
+				for(z := 19; z < len tail; z++)
+					if(tail[z] != '0')
+						sticky = 1;
+				if(sticky == 0 &&
+				   totalSig <= 19){
+					if((int sigStr[17] - '0') % 2 == 0)
+						roundUp = 0;
+				}
+			}
+		}
+	}
+	sig := big 0;
+	for(k := 0; k < len sigStr; k++)
+		sig = sig * big 10 + big (int sigStr[k] - '0');
+	if(roundUp != 0)
+		sig = sig + big 1;
+	scaleExp := exp + intCount - lead - totalSig + dropped;
+	x := real sig;
+	if(scaleExp > 400)
+		return (infval(), i, 1);
+	if(scaleExp < -400)
+		return (0.0, i, 1);
+	if(scaleExp >= 0){
+		if(mt != nil)
+			x = x * mt->pow10(scaleExp);
+		else
+			for(k = 0; k < scaleExp; k++)
+				x = x * 10.0;
+	}else{
+		if(mt != nil)
+			x = x / mt->pow10(-scaleExp);
+		else
+			for(k = 0; k < -scaleExp; k++)
+				x = x / 10.0;
+	}
+	return (x, i, 1);
+}
+
 # string to number: whitespace, sign, digits, fraction, exponent
 strnum(s: string): real
 {
@@ -34245,7 +34690,17 @@ strnum(s: string): real
 			sign = -1.0;
 		i = 1;
 	}
-	if(i + 1 < len t && t[i] == '0' && (t[i+1] == 'x' || t[i+1] == 'X')){
+	if(i + 1 < len t && t[i] == '0' &&
+	   (t[i+1] == 'x' || t[i+1] == 'X' ||
+	    t[i+1] == 'o' || t[i+1] == 'O' ||
+	    t[i+1] == 'b' || t[i+1] == 'B')){
+		base := 16;
+		if(t[i+1] == 'o' || t[i+1] == 'O')
+			base = 8;
+		else if(t[i+1] == 'b' || t[i+1] == 'B')
+			base = 2;
+		if(sign < 0.0 || (len t > 0 && t[0] == '+'))
+			return nanval();
 		n := 0.0;
 		i += 2;
 		seen := 0;
@@ -34258,53 +34713,17 @@ strnum(s: string): real
 				d = c - 'a' + 10;
 			else if(c >= 'A' && c <= 'F')
 				d = c - 'A' + 10;
-			if(d < 0)
-				break;
-			n = n * 16.0 + real d;
+			if(d < 0 || d >= base)
+				return nanval();
+			n = n * real base + real d;
 			seen = 1;
 		}
 		if(!seen)
 			return nanval();
-		return sign * n;
+		return n;
 	}
-	x := 0.0;
-	seen := 0;
-	for(; i < len t && t[i] >= '0' && t[i] <= '9'; i++){
-		x = x * 10.0 + real (int t[i] - '0');
-		seen = 1;
-	}
-	if(i < len t && t[i] == '.'){
-		i++;
-		scale := 0.1;
-		for(; i < len t && t[i] >= '0' && t[i] <= '9'; i++){
-			x += real (int t[i] - '0') * scale;
-			scale = scale / 10.0;
-			seen = 1;
-		}
-	}
-	neg := 0;
-	if(seen && i < len t && (t[i] == 'e' || t[i] == 'E')){
-		i++;
-		if(i < len t && (t[i] == '-' || t[i] == '+')){
-			if(t[i] == '-')
-				neg = 1;
-			i++;
-		}
-		e := 0;
-		se := 0;
-		for(; i < len t && t[i] >= '0' && t[i] <= '9'; i++){
-			e = e * 10 + int t[i] - '0';
-			se = 1;
-		}
-		if(!se)
-			return nanval();
-		for(j := 0; j < e; j++)
-			if(neg)
-				x = x / 10.0;
-			else
-				x = x * 10.0;
-	}
-	if(!seen)
+	(x, endp, okp) := decparse(t, i);
+	if(okp == 0 || endp != len t)
 		return nanval();
 	return sign * x;
 }
@@ -35205,7 +35624,7 @@ delprop(ov: JsRead->V, key: JsRead->V): int
 	}
 	if(ov.tag == JsRead->VOBJ &&
 	   (ov.o.nkind == OK_PLAIN || ov.o.nkind == OK_STRPROTO ||
-	    ov.o.nkind == OK_DVIEW)){
+	    ov.o.nkind == OK_DVIEW || ov.o.nkind == OK_BOX)){
 		o := ov.o;
 		n := 0;
 		found := 0;
@@ -41849,9 +42268,13 @@ if(root.tag != JsRead->VFUNC){
 	setplain(boolproto, "constructor", mkn(N_BOOLEAN, "constructor"));
 	setplain(boolproto, "hasOwnProperty", mkn(N_HASOWN, "hasOwnProperty"));
 	numproto = ref JsRead->Obj;
-	numproto.nkind = OK_PLAIN;
+	numproto.nkind = OK_BOX;
+	numproto.pval = mkint(0);
+	if(objproto != nil)
+		numproto.proto = objproto;
 	setplain(numproto, "toString", mkn(N_NUM_TOSTRING, "toString"));
-	setplain(numproto, "valueOf", mkn(N_VALUEOF, "valueOf"));
+	setplain(numproto, "valueOf",
+		mkn(N_NUM_VALUEOF, "valueOf"));
 	setplain(numproto, "constructor", mkn(N_NUMBER, "constructor"));
 	setplain(numproto, "hasOwnProperty", mkn(N_HASOWN, "hasOwnProperty"));
 	setplain(numproto, "toFixed", mkn(N_NUM_TOFIXED, "toFixed"));
