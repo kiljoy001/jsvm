@@ -6858,6 +6858,15 @@ tdnew(c: int): ref JsRead->Obj
 	return o;
 }
 
+# OrdinaryCreateFromConstructor for Temporal constructors: the newTarget
+# prototype is used when it is an object (a throwing getter propagates)
+tdctor_set(rv: JsRead->V, sp: ref JsRead->Obj): JsRead->V
+{
+	if(sp != nil && rv.tag == JsRead->VOBJ)
+		rv.o.proto = sp;
+	return rv;
+}
+
 tdis(v: JsRead->V, c: int): int
 {
 	return v.tag == JsRead->VOBJ && v.o.nkind == OK_PLAIN && v.o.cls == c;
@@ -19613,6 +19622,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(id == N_TD_PDT_CTOR){
 			if(!constructing)
 				typethrow("Temporal.PlainDateTime is not a function");
+			sptd := subproto();
 			y := tdint(argat(argv, 0)); mo := tdint(argat(argv, 1));
 			d := tdint(argat(argv, 2)); h := tdint(argat(argv, 3));
 			mi := tdint(argat(argv, 4)); se := tdint(argat(argv, 5));
@@ -19633,7 +19643,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				if(cc != "")
 					o.boxed = cc;
 			}
-			return mkobj(o);
+			return tdctor_set(mkobj(o), sptd);
 		}
 		if(id == N_TD_PDT_FROM){
 			x := argat(argv, 0);
@@ -19968,6 +19978,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(id == N_TD_ZDT_CTOR){
 			if(!constructing)
 				typethrow("Temporal.ZonedDateTime is not a function");
+			sptd := subproto();
 			x := argat(argv, 0);
 			if(x.tag != JsRead->VBIG)
 				typethrow("epochNanoseconds must be a BigInt");
@@ -19981,7 +19992,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				if(cc2 != "")
 					zv2.o.boxed = cc2;
 			}
-			return zv2;
+			return tdctor_set(zv2, sptd);
 		}
 		if(id == N_TD_ZDT_FROM){
 			x := argat(argv, 0);
@@ -20176,6 +20187,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(x.tag != JsRead->VOBJ || x.o.nkind == OK_SYMBOL ||
 			   x.o.nkind == OK_LIST)
 				typethrow("with requires an object");
+			# a Temporal object carries its own calendar and time zone
+			if(x.o.nkind == OK_PLAIN && x.o.cls >= TD_PDATE &&
+			   x.o.cls <= TD_ZDT)
+				typethrow("with does not accept a Temporal object");
 			# calendar and timeZone fields are not accepted
 			if(getprop(x, "calendar").tag != JsRead->VUNDEF ||
 			   getprop(x, "timeZone").tag != JsRead->VUNDEF)
@@ -20339,15 +20354,21 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return mkobj(o);
 		}
 		if(id == N_TD_ZDT_TODATE){
+			if(recv.tag != JsRead->VOBJ || recv.o.cls != TD_ZDT)
+				typethrow("not a ZonedDateTime");
 			d1 := tdmkdate(recv.o.ty, recv.o.tm, recv.o.td);
 			d1.o.boxed = tdcalv(recv.o);
 			return d1;
 		}
 		if(id == N_TD_ZDT_TOTIME){
+			if(recv.tag != JsRead->VOBJ || recv.o.cls != TD_ZDT)
+				typethrow("not a ZonedDateTime");
 			return tdmktime(recv.o.th, recv.o.tmi, recv.o.ts,
 				recv.o.tms, recv.o.tus, recv.o.tns);
 		}
 		if(id == N_TD_ZDT_TOPDT){
+			if(recv.tag != JsRead->VOBJ || recv.o.cls != TD_ZDT)
+				typethrow("not a ZonedDateTime");
 			o := tdnew(TD_DATETIME);
 			o.boxed = tdcalv(recv.o);
 			o.ty = recv.o.ty; o.tm = recv.o.tm; o.td = recv.o.td;
@@ -20358,6 +20379,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(id == N_TD_PYM_CTOR){
 			if(!constructing)
 				typethrow("Temporal.PlainYearMonth is not a function");
+			sptd := subproto();
 			y := tdint(argat(argv, 0));
 			mo := tdint(argat(argv, 1));
 			if(!tdvalidym(y, mo))
@@ -20375,7 +20397,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				o.td = tdint(argv[3]);
 			if(!tdvalid(y, mo, o.td))
 				errthrow(E_RANGE, "invalid ISO year-month");
-			return mkobj(o);
+			return tdctor_set(mkobj(o), sptd);
 		}
 		if(id == N_TD_PYM_FROM){
 			x := argat(argv, 0);
@@ -20707,6 +20729,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(id == N_TD_PMD_CTOR){
 			if(!constructing)
 				typethrow("Temporal.PlainMonthDay is not a function");
+			sptd := subproto();
 			mo := tdint(argat(argv, 0));
 			d := tdint(argat(argv, 1));
 			ry := 1972;
@@ -20722,7 +20745,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			o := tdnew(TD_PMD);
 			o.ty = ry; o.tm = mo; o.td = d;
 			o.boxed = cal;
-			return mkobj(o);
+			return tdctor_set(mkobj(o), sptd);
 		}
 		if(id == N_TD_PMD_FROM){
 			x := argat(argv, 0);
@@ -20967,6 +20990,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(id == N_TD_PDATE_CTOR){
 			if(!constructing)
 				typethrow("Temporal.PlainDate is not a function");
+			sptd := subproto();
 			y := tdint(argat(argv, 0));
 			mo := tdint(argat(argv, 1));
 			d := tdint(argat(argv, 2));
@@ -20979,11 +21003,12 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				if(cc != "")
 					o.boxed = cc;
 			}
-			return mkobj(o);
+			return tdctor_set(mkobj(o), sptd);
 		}
 		if(id == N_TD_PTIME_CTOR){
 			if(!constructing)
 				typethrow("Temporal.PlainTime is not a function");
+			sptd := subproto();
 			h := tdint(argat(argv, 0));
 			mi := tdint(argat(argv, 1));
 			se := tdint(argat(argv, 2));
@@ -20993,11 +21018,12 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(h < 0 || h > 23 || mi < 0 || mi > 59 || se < 0 || se > 59 ||
 			   ms < 0 || ms > 999 || us < 0 || us > 999 || ns < 0 || ns > 999)
 				errthrow(E_RANGE, "invalid time");
-			return tdmktime(h, mi, se, ms, us, ns);
+			return tdctor_set(tdmktime(h, mi, se, ms, us, ns), sptd);
 		}
 		if(id == N_TD_DURATION_CTOR){
 			if(!constructing)
 				typethrow("Temporal.Duration is not a function");
+			sptd := subproto();
 			r := ref Dur;
 			r.y = tdfieldbig(argat(argv, 0), 4294967296.0);
 			r.mo = tdfieldbig(argat(argv, 1), 4294967296.0);
@@ -21010,18 +21036,19 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			r.us = tdintbig(argat(argv, 8));
 			r.ns = tdintbig(argat(argv, 9));
 			tdchkdur(r);
-			return tdmkdur(r);
+			return tdctor_set(tdmkdur(r), sptd);
 		}
 		if(id == N_TD_INSTANT_CTOR){
 			if(!constructing)
 				typethrow("Temporal.Instant is not a function");
+			sptd := subproto();
 			x := tdtobig(argat(argv, 0));
 			(sec, nsec) := v2ep(x);
 			tdvalidsec(sec);
 			o := tdnew(TD_INSTANT);
 			o.tsec = sec; o.tnsec = nsec;
 			o.tstr = "UTC";
-			return mkobj(o);
+			return tdctor_set(mkobj(o), sptd);
 		}
 		if(id == N_TD_PDATE_FROM){
 			x := argat(argv, 0);
@@ -22599,6 +22626,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		}
 		if(id == N_TD_GETISOFIELDS){
 			if(recv.tag != JsRead->VOBJ)
+				typethrow("not a Temporal type");
+			if(recv.o.nkind != OK_PLAIN ||
+			   (recv.o.cls != TD_PDATE && recv.o.cls != TD_PTIME &&
+			    recv.o.cls != TD_DATETIME && recv.o.cls != TD_ZDT))
 				typethrow("not a Temporal type");
 			o := recv.o;
 			iso := ref JsRead->Obj;
