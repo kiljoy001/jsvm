@@ -2563,6 +2563,17 @@ genStmts(c: ref CC, n: ref Node)
 		gen(c, n.kids[i]);
 }
 
+# an eval program's completion value: constructs whose specification returns
+# NormalCompletion(undefined) when their sub-completion is empty start from
+# undefined, and the statements they run update the local as they execute
+cptreset(c: ref CC)
+{
+	if(c.retloc >= 0){
+		emitop(c, "undefined");
+		putloc(c, c.retloc);
+	}
+}
+
 gen(c: ref CC, n: ref Node)
 {
 	if(n == nil || c.err != "") return;
@@ -2629,6 +2640,7 @@ gen(c: ref CC, n: ref Node)
 		genExpr(c, n.a);
 		storeName(c, n.s, 0);
 	NK_IF =>
+		cptreset(c);
 		genExpr(c, n.a);
 		jf := emitjump(c, "if_false");
 		gen(c, n.b);
@@ -2640,6 +2652,7 @@ gen(c: ref CC, n: ref Node)
 		}else
 			patch(c, jf);
 	NK_WHILE =>
+		cptreset(c);
 		top := c.ncode;
 		ctrlpush(c, 1);
 		genExpr(c, n.a);
@@ -2649,6 +2662,7 @@ gen(c: ref CC, n: ref Node)
 		patch(c, jf);
 		ctrlpop(c);
 	NK_DOWHILE =>
+		cptreset(c);
 		top := c.ncode;
 		ctrlpush(c, 1);
 		gen(c, n.b);
@@ -2656,6 +2670,7 @@ gen(c: ref CC, n: ref Node)
 		emitjumpback(c, "if_true", top);
 		ctrlpop(c);
 	NK_FOR =>
+		cptreset(c);
 		if(n.iv > 0)
 			pushLexAliases(c, n.iv - 1);
 		if(n.a != nil) gen(c, n.a);
@@ -3883,6 +3898,7 @@ genAssign(c: ref CC, n: ref Node)
 
 genForIn(c: ref CC, n: ref Node)
 {
+	cptreset(c);
 	if(n.iv > 0)
 		pushLexAliases(c, n.iv - 1);
 	genExpr(c, n.b);
@@ -3944,6 +3960,7 @@ genForIn(c: ref CC, n: ref Node)
 genTry(c: ref CC, n: ref Node)
 {
 	# try/catch uses the VM's catch opcodes; implement a simple version
+	cptreset(c);
 	emitop(c, "catch");
 	pos := c.ncode;
 	emit32(c, 0);
@@ -3976,6 +3993,7 @@ genTry(c: ref CC, n: ref Node)
 
 genSwitch(c: ref CC, n: ref Node)
 {
+	cptreset(c);
 	genExpr(c, n.a);
 	putloc(c, c.t0);
 	cases := n.n;
