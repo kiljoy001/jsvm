@@ -684,12 +684,210 @@ setrec_has(g: ref G, rr: ref JsRead->R, av: JsRead->V,
 	return truthy(callv(g, rr, hf, av, one2));
 }
 
+setslot_hole(v: JsRead->V): int
+{
+	return v.tag == JsRead->VMOD;
+}
+
+setslot_holev(): JsRead->V
+{
+	v: JsRead->V;
+	v.tag = JsRead->VMOD;
+	v.m = nil;
+	return v;
+}
+
+setlive(o: ref JsRead->Obj): int
+{
+	n := 0;
+	for(j := 0; j < o.nelem; j++)
+		if(!setslot_hole(o.elems[j]))
+			n++;
+	return n;
+}
+
 setloc_has(o: ref JsRead->Obj, v: JsRead->V): int
 {
 	for(j := 0; j < o.nelem; j++)
-		if(veq(o.elems[j], v))
+		if(!setslot_hole(o.elems[j]) &&
+		   samezero(o.elems[j], v))
 			return 1;
 	return 0;
+}
+
+setlike_kiter(av: JsRead->V, kf: JsRead->V): (JsRead->V, JsRead->V)
+{
+	it := callv(curg, currr, kf, av, nil);
+	if(isobjv(it) == 0)
+		typethrow("iterator is not an object");
+	nx := getprop(it, "next");
+	if(callable(nx) == 0)
+		typethrow("next is not callable");
+	return (it, nx);
+}
+
+setlike_knext(it: JsRead->V, nx: JsRead->V): (JsRead->V, int)
+{
+	res := callv(curg, currr, nx, it, nil);
+	if(isobjv(res) == 0)
+		typethrow("iterator result is not an object");
+	if(truthy(getprop(res, "done")))
+		return (mkundef(), 1);
+	return (getprop(res, "value"), 0);
+}
+
+setnormzero(v: JsRead->V): JsRead->V
+{
+	if(v.tag == JsRead->VREAL && v.r == 0.0 && 1.0 / v.r < 0.0)
+		return mkint(0);
+	return v;
+}
+
+setloc_remove(o: ref JsRead->Obj, v: JsRead->V): int
+{
+	for(j := 0; j < o.nelem; j++)
+		if(!setslot_hole(o.elems[j]) &&
+		   samezero(o.elems[j], v)){
+			o.elems[j] = setslot_holev();
+			return 1;
+		}
+	return 0;
+}
+
+setmethod_native(g: ref G, rr: ref JsRead->R, av: JsRead->V,
+	id: int, o: ref JsRead->Obj): JsRead->V
+{
+	i: int;
+	if(av.tag != JsRead->VOBJ && av.tag != JsRead->VFUNC)
+		typethrow("argument is not an object");
+	osz := numval(toprim(g, rr, getprop(av, "size"), "number"));
+	if(isnanx(osz))
+		typethrow("size is not a number");
+	osz2: int;
+	if(isinfx(osz)){
+		if(osz < 0.0)
+			errthrow(E_RANGE, "invalid size");
+		osz2 = 1000000000;
+	}else{
+		osz2 = truncr(osz);
+		if(osz2 < 0)
+			errthrow(E_RANGE, "invalid size");
+	}
+	hf := getprop(av, "has");
+	if(!callable(hf))
+		typethrow("has is not callable");
+	kf := getprop(av, "keys");
+	if(!callable(kf))
+		typethrow("keys is not callable");
+	olive := setlive(o);
+	if(id == N_SET_ISSUBSET){
+		if(olive > osz2)
+			return mkbool(0);
+		for(i = 0; i < o.nelem; i++){
+			if(setslot_hole(o.elems[i]))
+				continue;
+			if(!setrec_has(g, rr, av, hf, o.elems[i]))
+				return mkbool(0);
+		}
+		return mkbool(1);
+	}
+	if(id == N_SET_ISSUPERSET){
+		if(olive < osz2)
+			return mkbool(0);
+		kit: (JsRead->V, JsRead->V);
+		kit = setlike_kiter(av, kf);
+		for(;;){
+			kv: (JsRead->V, int);
+			kv = setlike_knext(kit.t0, kit.t1);
+			if(kv.t1 != 0)
+				break;
+			if(!setloc_has(o, kv.t0)){
+				iterclosequiet(kit.t0);
+				return mkbool(0);
+			}
+		}
+		return mkbool(1);
+	}
+	if(id == N_SET_ISDISJOINT){
+		if(olive <= osz2){
+			for(i = 0; i < o.nelem; i++){
+				if(setslot_hole(o.elems[i]))
+					continue;
+				if(setrec_has(g, rr, av, hf,
+				   o.elems[i]))
+					return mkbool(0);
+			}
+			return mkbool(1);
+		}
+		kit: (JsRead->V, JsRead->V);
+		kit = setlike_kiter(av, kf);
+		for(;;){
+			kv: (JsRead->V, int);
+			kv = setlike_knext(kit.t0, kit.t1);
+			if(kv.t1 != 0)
+				break;
+			if(setloc_has(o, kv.t0)){
+				iterclosequiet(kit.t0);
+				return mkbool(0);
+			}
+		}
+		return mkbool(1);
+	}
+	res := ref JsRead->Obj;
+	res.nkind = OK_SET;
+	res.proto = setproto;
+	if(id == N_SET_UNION || id == N_SET_SYMMETRIC){
+		for(i = 0; i < o.nelem; i++)
+			if(!setslot_hole(o.elems[i]))
+				listpush(res, o.elems[i]);
+	}
+	if(id == N_SET_INTERSECTION && olive <= osz2){
+		for(i = 0; i < o.nelem; i++){
+			if(setslot_hole(o.elems[i]))
+				continue;
+			if(setrec_has(g, rr, av, hf, o.elems[i]))
+				listpush(res, o.elems[i]);
+		}
+		return mkobj(res);
+	}
+	if(id == N_SET_DIFFERENCE && olive <= osz2){
+		for(i = 0; i < o.nelem; i++){
+			if(setslot_hole(o.elems[i]))
+				continue;
+			if(!setrec_has(g, rr, av, hf, o.elems[i]))
+				listpush(res, o.elems[i]);
+		}
+		return mkobj(res);
+	}
+	if(id == N_SET_DIFFERENCE){
+		for(i = 0; i < o.nelem; i++)
+			if(!setslot_hole(o.elems[i]))
+				listpush(res, o.elems[i]);
+	}
+	kit: (JsRead->V, JsRead->V);
+	kit = setlike_kiter(av, kf);
+	for(;;){
+		kv: (JsRead->V, int);
+		kv = setlike_knext(kit.t0, kit.t1);
+		if(kv.t1 != 0)
+			break;
+		v := setnormzero(kv.t0);
+		if(id == N_SET_UNION){
+			if(!setloc_has(res, v))
+				listpush(res, v);
+		}else if(id == N_SET_SYMMETRIC){
+			if(setloc_has(res, v))
+				setloc_remove(res, v);
+			else
+				listpush(res, v);
+		}else if(id == N_SET_DIFFERENCE){
+			setloc_remove(res, v);
+		}else if(id == N_SET_INTERSECTION){
+			if(setloc_has(o, v) && !setloc_has(res, v))
+				listpush(res, v);
+		}
+	}
+	return mkobj(res);
 }
 
 # resource stack helpers
@@ -3121,32 +3319,55 @@ defpropfun(f: ref JsRead->Func, key: string, desc: ref JsRead->Obj): int
 
 descof(v: JsRead->V): ref JsRead->Obj
 {
-	if(v.tag == JsRead->VOBJ){
-		if(v.o.nkind == OK_SYMBOL)
-			typethrow("Property description must be an object");
-		return v.o;
-	}
-	if(v.tag != JsRead->VFUNC && v.tag != VNATIVE)
+	if(v.tag != JsRead->VOBJ && v.tag != JsRead->VFUNC &&
+	   v.tag != VNATIVE)
+		typethrow("Property description must be an object");
+	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_SYMBOL)
 		typethrow("Property description must be an object");
 	o := ref JsRead->Obj;
 	o.nkind = OK_PLAIN;
-	if(v.tag == JsRead->VFUNC){
-		if(funcproto != nil)
-			o.proto = funcproto;
-	}else
-		o.proto = objproto;
-	names := array[6] of {"value", "get", "set", "writable",
-		"enumerable", "configurable"};
-	for(i := 0; i < 6; i++)
-		if(v.tag == JsRead->VFUNC){
-			if(hasfprop(v.f, names[i]))
-				setplain(o, names[i], getfprop(v.f, names[i]));
-		}else if(nativeprops != nil && v.b >= 0 &&
-			v.b < len nativeprops && nativeprops[v.b] != nil){
-			if(hasplain(nativeprops[v.b], names[i]))
-				setplain(o, names[i],
-					getplain(nativeprops[v.b], names[i]));
+	hasget := 0;
+	hasset := 0;
+	hasval := 0;
+	hasw := 0;
+	names := array[6] of {"enumerable", "configurable", "value",
+		"writable", "get", "set"};
+	for(i := 0; i < 6; i++){
+		nm := names[i];
+		x: JsRead->V;
+		x = mkundef();
+		if(v.tag == JsRead->VOBJ &&
+		   v.o.nkind == OK_GLOBAL){
+			x = getg(curg, nm);
+			if(x.tag == JsRead->VUNDEF)
+				continue;
+		}else{
+			if(hasprop(v, nm, 0) == 0)
+				continue;
+			x = getprop(v, nm);
 		}
+		if(nm == "enumerable" || nm == "configurable"){
+			setplain(o, nm, mkbool(truthy(x)));
+		}else if(nm == "writable"){
+			setplain(o, nm, mkbool(truthy(x)));
+			hasw = 1;
+		}else if(nm == "value"){
+			setplain(o, nm, x);
+			hasval = 1;
+		}else if(nm == "get"){
+			if(x.tag != JsRead->VUNDEF && !callable(x))
+				typethrow("Getter must be a function");
+			setplain(o, nm, x);
+			hasget = 1;
+		}else{
+			if(x.tag != JsRead->VUNDEF && !callable(x))
+				typethrow("Setter must be a function");
+			setplain(o, nm, x);
+			hasset = 1;
+		}
+	}
+	if((hasget || hasset) && (hasval || hasw))
+		typethrow("Invalid property descriptor");
 	return o;
 }
 
@@ -4889,30 +5110,11 @@ getprop(v: JsRead->V, name: string): JsRead->V
 				return getprop(mkobj(q), name);
 			return mkundef();
 		}
-		if(name == "size")
-			return mkint(o.nelem);
-		if(name == "set")
-			return nat(name, N_MAP_SET);
-		if(name == "get")
-			return nat(name, N_MAP_GET);
-		if(name == "has")
-			return nat(name, N_MAP_HAS);
-		if(name == "delete")
-			return nat(name, N_MAP_DELETE);
-		if(name == "clear")
-			return nat(name, N_MAP_CLEAR);
-		if(name == "forEach")
-			return nat(name, N_MAP_FOREACH);
-		if(name == "entries" || name == "@@iterator")
-			return nat(name, N_MAP_ENTRIES);
-		if(name == "keys")
-			return nat(name, N_MAP_KEYS);
-		if(name == "values")
-			return nat(name, N_MAP_VALUES);
-		if(name == "getOrInsert")
-			return nat(name, N_MAP_GETORINSERT);
-		if(name == "getOrInsertComputed")
-			return nat(name, N_MAP_GETORINSERTCOMPUTED);
+		if(o.proto != nil)
+			return getproprecv(o.proto, v, name);
+		if(mapproto != nil)
+			return getproprecv(mapproto, v, name);
+		return mkundef();
 	OK_SET =>
 		if(o.refkind == 1){
 			q := o.proto;
@@ -4920,38 +5122,11 @@ getprop(v: JsRead->V, name: string): JsRead->V
 				return getprop(mkobj(q), name);
 			return mkundef();
 		}
-		if(name == "size")
-			return mkint(o.nelem);
-		if(name == "add")
-			return nat(name, N_SET_ADD);
-		if(name == "has")
-			return nat(name, N_SET_HAS);
-		if(name == "delete")
-			return nat(name, N_SET_DELETE);
-		if(name == "clear")
-			return nat(name, N_SET_CLEAR);
-		if(name == "forEach")
-			return nat(name, N_SET_FOREACH);
-		if(name == "entries")
-			return nat(name, N_SET_ENTRIES);
-		if(name == "keys" || name == "@@iterator")
-			return nat(name, N_SET_KEYS);
-		if(name == "values")
-			return nat(name, N_SET_VALUES);
-		if(name == "union")
-			return nat(name, N_SET_UNION);
-		if(name == "intersection")
-			return nat(name, N_SET_INTERSECTION);
-		if(name == "difference")
-			return nat(name, N_SET_DIFFERENCE);
-		if(name == "symmetricDifference")
-			return nat(name, N_SET_SYMMETRIC);
-		if(name == "isSubsetOf")
-			return nat(name, N_SET_ISSUBSET);
-		if(name == "isSupersetOf")
-			return nat(name, N_SET_ISSUPERSET);
-		if(name == "isDisjointFrom")
-			return nat(name, N_SET_ISDISJOINT);
+		if(o.proto != nil)
+			return getproprecv(o.proto, v, name);
+		if(setproto != nil)
+			return getproprecv(setproto, v, name);
+		return mkundef();
 	OK_DATE =>
 		if(name == "getTime" || name == "valueOf")
 			return nat(name, N_DATE_GETTIME);
@@ -25872,6 +26047,49 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		}
 		if(o.etype >= 10 && o.etype <= 14)
 			return iterlazynext(o);
+		if(o.etype == 50 || o.etype == 51){
+			if(o.refkind != 0)
+				return mkresult(mkundef(), 1);
+			so := o.pval.o;
+			while(o.off < so.nelem){
+				idx := o.off;
+				o.off++;
+				if(setslot_hole(so.elems[idx]))
+					continue;
+				sv := so.elems[idx];
+				if(o.etype == 51){
+					pair := newlist();
+					listpush(pair, sv);
+					listpush(pair, sv);
+					return mkresult(mkobj(pair), 0);
+				}
+				return mkresult(sv, 0);
+			}
+			o.refkind = 1;
+			return mkresult(mkundef(), 1);
+		}
+		if(o.etype >= 52 && o.etype <= 54){
+			if(o.refkind != 0)
+				return mkresult(mkundef(), 1);
+			mo := o.pval.o;
+			vs := mo.pval.o;
+			while(o.off < mo.nelem){
+				idx := o.off;
+				o.off++;
+				if(setslot_hole(mo.elems[idx]))
+					continue;
+				if(o.etype == 53)
+					return mkresult(mo.elems[idx], 0);
+				if(o.etype == 54)
+					return mkresult(vs.elems[idx], 0);
+				pair := newlist();
+				listpush(pair, mo.elems[idx]);
+				listpush(pair, vs.elems[idx]);
+				return mkresult(mkobj(pair), 0);
+			}
+			o.refkind = 1;
+			return mkresult(mkundef(), 1);
+		}
 		if(o.etype >= 3){
 			# object key/value iterators; elems holds the names
 			if(o.off < o.nelem){
@@ -32730,15 +32948,17 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			thisv := argat(argv, 1);
 			av := argat(argv, 2);
 			args: array of JsRead->V;
+			if(callable(fv) == 0)
+				typethrow("Reflect.apply target is not callable");
 			if(av.tag == JsRead->VUNDEF ||
-			   av.tag == JsRead->VNULL)
-				typethrow("argumentsList is not an object");
-			if(av.tag == JsRead->VOBJ &&
-			   av.o.nkind == OK_SYMBOL)
-				typethrow("argumentsList is not an object");
-			if(av.tag != JsRead->VOBJ &&
-			   av.tag != JsRead->VFUNC &&
-			   av.tag != VNATIVE)
+			   av.tag == JsRead->VNULL ||
+			   av.tag == JsRead->VINT ||
+			   av.tag == JsRead->VREAL ||
+			   av.tag == JsRead->VBOOL ||
+			   av.tag == JsRead->VSTR ||
+			   av.tag == JsRead->VBIG ||
+			   (av.tag == JsRead->VOBJ &&
+			    av.o.nkind == OK_SYMBOL))
 				typethrow("argumentsList is not an object");
 			args = arglist(av);
 			return callv(g, rr, fv, thisv, args);
@@ -32776,11 +32996,17 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			}
 			av := argat(argv, 1);
 			args: array of JsRead->V;
-			if(av.tag == JsRead->VOBJ && av.o.nkind == OK_LIST){
-				args = array[av.o.nelem] of JsRead->V;
-				for(i = 0; i < av.o.nelem; i++)
-					args[i] = av.o.elems[i];
-			}
+			if(av.tag == JsRead->VUNDEF ||
+			   av.tag == JsRead->VNULL ||
+			   av.tag == JsRead->VINT ||
+			   av.tag == JsRead->VREAL ||
+			   av.tag == JsRead->VBOOL ||
+			   av.tag == JsRead->VSTR ||
+			   av.tag == JsRead->VBIG ||
+			   (av.tag == JsRead->VOBJ &&
+			    av.o.nkind == OK_SYMBOL))
+				typethrow("argumentsList is not an object");
+			args = arglist(av);
 			oldntr := newtargetv;
 			if(ntv.tag != JsRead->VUNDEF)
 				newtargetv = ntv;
@@ -32789,8 +33015,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return rv;
 		}
 		ov := argat(argv, 0);
-		if(ov.tag != JsRead->VOBJ && ov.tag != JsRead->VFUNC &&
-		   ov.tag != VNATIVE)
+		if(isobjv(ov) == 0)
 			typethrow("Reflect target is not an object");
 		kn := "";
 		if(id == N_REFLECT_GET || id == N_REFLECT_SET ||
@@ -32798,8 +33023,47 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		   id == N_REFLECT_OWNKEYS || id == N_REFLECT_DEFINE ||
 		   id == N_REFLECT_DESC)
 			kn = propekey(argat(argv, 1));
-		if(id == N_REFLECT_GET)
+		if(id == N_REFLECT_GET){
+			rget := argat(argv, 2);
+			if(rget.tag == JsRead->VUNDEF)
+				rget = ov;
+			sameg := 0;
+			if(ov.tag == JsRead->VOBJ &&
+			   rget.tag == JsRead->VOBJ && ov.o == rget.o)
+				sameg = 1;
+			if(ov.tag == JsRead->VFUNC &&
+			   rget.tag == JsRead->VFUNC && ov.f == rget.f)
+				sameg = 1;
+			if(sameg != 0)
+				return getprop(ov, kn);
+			if(ov.tag == JsRead->VOBJ && ov.o.nkind != OK_PROXY){
+				q := ov.o;
+				for(rd := 0; rd < 32 && q != nil; rd++){
+					if(hasplain(q, kn)){
+						rawg := getplain(q, kn);
+						if(rawg.tag == JsRead->VOBJ &&
+						   rawg.o.nkind == OK_ACCESSOR){
+							if(callable(rawg.o.gfn))
+								return callv(curg,
+									currr,
+									rawg.o.gfn,
+									rget, nil);
+							return mkundef();
+						}
+						return rawg;
+					}
+					if(q.nullproto != 0)
+						break;
+					if(q.proto != nil)
+						q = q.proto;
+					else if(q == objproto)
+						break;
+					else
+						q = objproto;
+				}
+			}
 			return getprop(ov, kn);
+		}
 		if(id == N_REFLECT_SET){
 			setok = 1;
 			rval := argat(argv, 2);
@@ -32856,23 +33120,32 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(ov.tag == JsRead->VOBJ &&
 			   ov.o.nkind == OK_PROXY){
 				defok = 1;
-				{
-					proxy_define(ov, kn, dsc,
-						argat(argv, 2));
-				} exception ex {
-				"js: throw" =>
-					defok = 0;
-				* =>
-					raise ex;
-				}
+				proxy_define(ov, kn, dsc, argat(argv, 2));
 				return mkbool(defok);
 			}
 			if(ov.tag == JsRead->VOBJ){
 				if(ov.o.isns != 0)
 					return mkbool(defnsprop(ov.o, kn, dsc));
-				return mkbool(defpropobj(ov.o, kn, dsc));
-			}else if(ov.tag == JsRead->VFUNC)
-				return mkbool(defpropfun(ov.f, kn, dsc));
+				{
+					return mkbool(defpropobj(ov.o, kn,
+						dsc));
+				} exception ex {
+				"js: throw" =>
+					return mkbool(0);
+				* =>
+					raise ex;
+				}
+			}else if(ov.tag == JsRead->VFUNC){
+				{
+					return mkbool(defpropfun(ov.f, kn,
+						dsc));
+				} exception ex {
+				"js: throw" =>
+					return mkbool(0);
+				* =>
+					raise ex;
+				}
+			}
 			return mkbool(1);
 		}
 		if(id == N_REFLECT_DESC){
@@ -32906,19 +33179,30 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			}
 			if(ov.tag == VNATIVE)
 				return mkobj(funcproto);
+			if(ov.o.nullproto != 0)
+				return mknull();
 			if(ov.o.nkind == OK_LIST)
 				return mkobj(arrproto);
 			if(ov.o.proto != nil)
 				return mkobj(ov.o.proto);
+			if(ov.o == objproto)
+				return mknull();
+			if(ov.o.nkind == OK_SET && setproto != nil)
+				return mkobj(setproto);
+			if(ov.o.nkind == OK_MAP && mapproto != nil)
+				return mkobj(mapproto);
 			return mkobj(objproto);
 		}
 		if(id == N_REFLECT_SETPROTO){
+			spv := argat(argv, 1);
+			if(spv.tag != JsRead->VNULL && isobjv(spv) == 0)
+				typethrow("proto must be an object or null");
 			if(ov.tag == JsRead->VOBJ &&
 			   ov.o.nkind == OK_PROXY)
-				return proxy_setproto(ov, argat(argv, 1));
+				return proxy_setproto(ov, spv);
 			if(ov.tag != JsRead->VOBJ)
 				return mkbool(1);
-			return mkbool(setslot(ov.o, argat(argv, 1)));
+			return mkbool(setslot(ov.o, spv));
 		}
 		if(id == N_REFLECT_ISEXT){
 			if(ov.tag == JsRead->VOBJ &&
@@ -34557,28 +34841,87 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(spm != nil)
 			o.proto = spm;
 		src := argat(argv, 0);
-		if(src.tag == JsRead->VOBJ && src.o.nkind == OK_LIST){
-			for(i = 0; i < src.o.nelem; i++){
-				item := src.o.elems[i];
-				if(o.refkind == 1 && item.tag != JsRead->VOBJ &&
-				   item.tag != JsRead->VFUNC)
-					typethrow("Weak collections require object keys");
-				if(o.nkind == OK_SET){
-					dup := 0;
-					for(k := 0; k < o.nelem; k++)
-						if(samezero(o.elems[k], item))
-							dup = 1;
-					if(!dup)
-						listpush(o, item);
+		if(src.tag != JsRead->VUNDEF && src.tag != JsRead->VNULL){
+			setv := mkobj(o);
+			adder: JsRead->V;
+			adder = mkundef();
+			ismap := 0;
+			if(o.nkind == OK_MAP)
+				ismap = 1;
+			if(o.refkind == 0){
+				adder = getprop(setv, "add");
+				if(ismap != 0)
+					adder = getprop(setv, "set");
+			}
+			if(o.refkind == 0 && !callable(adder))
+				typethrow("add is not callable");
+			iv := getprop(src, "@@iterator");
+			if(callable(iv) == 0)
+				typethrow("value is not iterable");
+			iterator := callv(curg, currr, iv, src, nil);
+			if(isobjv(iterator) == 0)
+				typethrow("iterator is not an object");
+			nv := getprop(iterator, "next");
+			if(callable(nv) == 0)
+				typethrow("next is not callable");
+			for(;;){
+				nextres := callv(curg, currr, nv,
+					iterator, nil);
+				if(isobjv(nextres) == 0)
+					typethrow("iterator result is not an object");
+				if(truthy(getprop(nextres, "done")))
+					break;
+				item := getprop(nextres, "value");
+				if(o.refkind == 1){
+					if(o.nkind == OK_SET){
+						if(item.tag != JsRead->VOBJ &&
+						   item.tag != JsRead->VFUNC)
+							typethrow("WeakSet value is not an object");
+						if(!setloc_has(o, item))
+							listpush(o, item);
+					}else{
+						if(item.tag != JsRead->VOBJ &&
+						   item.tag != JsRead->VFUNC &&
+						   item.tag != VNATIVE)
+							typethrow("iterator value is not an entry object");
+						kv0 := getprop(item, "0");
+						vv0 := getprop(item, "1");
+						if(!setloc_has(o, kv0)){
+							listpush(o, kv0);
+							listpush(o.pval.o, vv0);
+						}
+					}
+				}else if(ismap == 0){
+					onea := array[1] of JsRead->V;
+					onea[0] = item;
+					{
+						callv(curg, currr, adder, setv,
+							onea);
+					} exception ex {
+					"*" =>
+						saved := throwval;
+						iterclosequiet(iterator);
+						throwval = saved;
+						raise ex;
+					}
 				}else{
-					if(item.tag != JsRead->VOBJ &&
-					   item.tag != JsRead->VFUNC &&
-					   item.tag != VNATIVE)
-						typethrow("iterator value is not an entry object");
-					kv0 := getprop(item, "0");
-					vv0 := getprop(item, "1");
-					listpush(o, kv0);
-					listpush(o.pval.o, vv0);
+					{
+						if(isobjv(item) == 0)
+							typethrow("iterator entry is not an object");
+						kv0 := getprop(item, "0");
+						vv0 := getprop(item, "1");
+						twoa := array[2] of JsRead->V;
+						twoa[0] = kv0;
+						twoa[1] = vv0;
+						callv(curg, currr, adder, setv,
+							twoa);
+					} exception ex {
+					"*" =>
+						saved := throwval;
+						iterclosequiet(iterator);
+						throwval = saved;
+						raise ex;
+					}
 				}
 			}
 		}
@@ -34664,10 +35007,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			typethrow("not a collection");
 		if(id == N_MAP_SIZE && recv.o.nkind == OK_MAP &&
 		   recv.o.refkind == 0)
-			return mkint(recv.o.nelem);
+			return mkint(setlive(recv.o));
 		if(id == N_SET_SIZE && recv.o.nkind == OK_SET &&
 		   recv.o.refkind == 0)
-			return mkint(recv.o.nelem);
+			return mkint(setlive(recv.o));
 		typethrow("not a collection");
 	}
 	if(id == N_WMAP_GETORINSERT || id == N_WMAP_GETORINSERTCOMPUTED){
@@ -34791,11 +35134,12 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		o := recv.o;
 		vs := o.pval.o;
 		if(id == N_MAP_SET){
-			k := argat(argv, 0);
+			k := setnormzero(argat(argv, 0));
 			v := argat(argv, 1);
 			at := -1;
 			for(i = 0; i < o.nelem; i++)
-				if(samezero(o.elems[i], k))
+				if(!setslot_hole(o.elems[i]) &&
+				   samezero(o.elems[i], k))
 					at = i;
 			if(at < 0){
 				listpush(o, k);
@@ -34807,7 +35151,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(id == N_MAP_GET || id == N_MAP_HAS){
 			k := argat(argv, 0);
 			for(i = 0; i < o.nelem; i++)
-				if(samezero(o.elems[i], k)){
+				if(!setslot_hole(o.elems[i]) &&
+				   samezero(o.elems[i], k)){
 					if(id == N_MAP_GET)
 						return vs.elems[i];
 					return mkbool(1);
@@ -34819,69 +35164,81 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(id == N_MAP_DELETE){
 			k := argat(argv, 0);
 			for(i = 0; i < o.nelem; i++)
-				if(samezero(o.elems[i], k)){
-					for(j = i; j + 1 < o.nelem; j++){
-						o.elems[j] = o.elems[j+1];
-						vs.elems[j] = vs.elems[j+1];
-					}
-					o.nelem--;
-					vs.nelem--;
+				if(!setslot_hole(o.elems[i]) &&
+				   samezero(o.elems[i], k)){
+					o.elems[i] = setslot_holev();
+					vs.elems[i] = setslot_holev();
 					return mkbool(1);
 				}
 			return mkbool(0);
 		}
 		if(id == N_MAP_CLEAR){
-			o.nelem = 0;
-			vs.nelem = 0;
+			for(i = 0; i < o.nelem; i++){
+				o.elems[i] = setslot_holev();
+				vs.elems[i] = setslot_holev();
+			}
 			return mkundef();
 		}
 		if(id == N_MAP_GETORINSERT || id == N_MAP_GETORINSERTCOMPUTED){
-			k := argat(argv, 0);
+			k := setnormzero(argat(argv, 0));
+			cbv: JsRead->V;
+			cbv = mkundef();
+			if(id == N_MAP_GETORINSERTCOMPUTED){
+				cbv = argat(argv, 1);
+				if(!callable(cbv))
+					typethrow("callbackfn is not a function");
+			}
 			for(i = 0; i < o.nelem; i++)
-				if(veq(o.elems[i], k))
+				if(!setslot_hole(o.elems[i]) &&
+				   samezero(o.elems[i], k))
 					return vs.elems[i];
 			v: JsRead->V;
-			if(id == N_MAP_GETORINSERTCOMPUTED){
-				cb := argat(argv, 1);
-				v = callv(g, rr, cb, mkundef(),
+			if(id == N_MAP_GETORINSERTCOMPUTED)
+				v = callv(g, rr, cbv, mkundef(),
 					array[1] of {* => k});
-			}else
+			else
 				v = argat(argv, 1);
-			listpush(o, k);
-			listpush(vs, v);
+			at := -1;
+			for(i = 0; i < o.nelem; i++)
+				if(!setslot_hole(o.elems[i]) &&
+				   samezero(o.elems[i], k)){
+					at = i;
+					break;
+				}
+			if(at >= 0)
+				vs.elems[at] = v;
+			else{
+				listpush(o, k);
+				listpush(vs, v);
+			}
 			return v;
 		}
 		if(id == N_MAP_FOREACH){
 			cb := argat(argv, 0);
+			if(!callable(cb))
+				typethrow("callbackfn is not a function");
 			for(i = 0; i < o.nelem; i++){
+				if(setslot_hole(o.elems[i]))
+					continue;
+				vv := vs.elems[i];
+				kk := o.elems[i];
 				three := array[3] of JsRead->V;
-				three[0] = vs.elems[i];
-				three[1] = o.elems[i];
+				three[0] = vv;
+				three[1] = kk;
 				three[2] = recv;
 				callv(g, rr, cb, argat(argv, 1), three);
 			}
 			return mkundef();
 		}
 		if(id == N_MAP_ENTRIES || id == N_MAP_KEYS || id == N_MAP_VALUES){
-			tmp := newlist();
-			for(i = 0; i < o.nelem; i++){
-				if(id == N_MAP_KEYS)
-					listpush(tmp, o.elems[i]);
-				else if(id == N_MAP_VALUES)
-					listpush(tmp, vs.elems[i]);
-				else{
-					pair := newlist();
-					listpush(pair, o.elems[i]);
-					listpush(pair, vs.elems[i]);
-					listpush(tmp, mkobj(pair));
-				}
-			}
 			io := ref JsRead->Obj;
 			io.nkind = OK_ITER;
-			io.pval = mkobj(tmp);
-			io.elems = tmp.elems;
-			io.nelem = tmp.nelem;
-			io.etype = 0;
+			io.pval = recv;
+			io.etype = 52;
+			if(id == N_MAP_KEYS)
+				io.etype = 53;
+			else if(id == N_MAP_VALUES)
+				io.etype = 54;
 			io.off = 0;
 			io.proto = mapiterproto;
 			return mkobj(io);
@@ -34895,10 +35252,11 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			typethrow("not a Set");
 		o := recv.o;
 		if(id == N_SET_ADD){
-			v := argat(argv, 0);
+			v := setnormzero(argat(argv, 0));
 			found := 0;
 			for(i = 0; i < o.nelem; i++)
-				if(samezero(o.elems[i], v))
+				if(!setslot_hole(o.elems[i]) &&
+				   samezero(o.elems[i], v))
 					found = 1;
 			if(!found)
 				listpush(o, v);
@@ -34907,17 +35265,17 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(id == N_SET_HAS){
 			v := argat(argv, 0);
 			for(i = 0; i < o.nelem; i++)
-				if(samezero(o.elems[i], v))
+				if(!setslot_hole(o.elems[i]) &&
+				   samezero(o.elems[i], v))
 					return mkbool(1);
 			return mkbool(0);
 		}
 		if(id == N_SET_DELETE){
 			v := argat(argv, 0);
 			for(i = 0; i < o.nelem; i++)
-				if(samezero(o.elems[i], v)){
-					for(j = i; j + 1 < o.nelem; j++)
-						o.elems[j] = o.elems[j+1];
-					o.nelem--;
+				if(!setslot_hole(o.elems[i]) &&
+				   samezero(o.elems[i], v)){
+					o.elems[i] = setslot_holev();
 					return mkbool(1);
 				}
 			return mkbool(0);
@@ -34929,112 +35287,30 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(id == N_SET_UNION || id == N_SET_INTERSECTION ||
 		   id == N_SET_DIFFERENCE || id == N_SET_SYMMETRIC ||
 		   id == N_SET_ISSUBSET || id == N_SET_ISSUPERSET ||
-		   id == N_SET_ISDISJOINT){
-			av := argat(argv, 0);
-			if(av.tag != JsRead->VOBJ && av.tag != JsRead->VFUNC)
-				typethrow("argument is not an object");
-			osz := numval(toprim(g, rr, getprop(av, "size"),
-				"number"));
-			if(isnanx(osz))
-				typethrow("size is not a number");
-			osz2 := truncr(osz);
-			if(real osz2 < 0.0 || osz < 0.0)
-				errthrow(E_RANGE, "invalid size");
-			hf := getprop(av, "has");
-			if(hf.tag != JsRead->VFUNC && hf.tag != VNATIVE &&
-			   !(hf.tag == JsRead->VOBJ &&
-			     hf.o.nkind == OK_BOUND))
-				typethrow("has is not callable");
-			kf := getprop(av, "keys");
-			if(kf.tag != JsRead->VFUNC && kf.tag != VNATIVE &&
-			   !(kf.tag == JsRead->VOBJ &&
-			     kf.o.nkind == OK_BOUND))
-				typethrow("keys is not callable");
-			otherkeys: ref JsRead->Obj;
-			otherkeys = newlist();
-			if(id == N_SET_UNION || id == N_SET_SYMMETRIC ||
-			   id == N_SET_ISSUPERSET){
-				kiter := callv(g, rr, kf, av, nil);
-				otherkeys = itercollect(kiter, 1000000);
-			}
-			if(id == N_SET_ISSUBSET){
-				if(o.nelem > osz2)
-					return mkbool(0);
-				for(i = 0; i < o.nelem; i++)
-					if(!setrec_has(g, rr, av, hf, o.elems[i]))
-						return mkbool(0);
-				return mkbool(1);
-			}
-			if(id == N_SET_ISSUPERSET){
-				if(o.nelem < osz2)
-					return mkbool(0);
-				for(i = 0; i < otherkeys.nelem; i++)
-					if(!setloc_has(o, otherkeys.elems[i]))
-						return mkbool(0);
-				return mkbool(1);
-			}
-			if(id == N_SET_ISDISJOINT){
-				for(i = 0; i < o.nelem; i++)
-					if(setrec_has(g, rr, av, hf, o.elems[i]))
-						return mkbool(0);
-				return mkbool(1);
-			}
-			res := ref JsRead->Obj;
-			res.nkind = OK_SET;
-			res.proto = setproto;
-			for(i = 0; i < o.nelem; i++){
-				inf := 0;
-				if(id != N_SET_UNION)
-					inf = setrec_has(g, rr, av, hf,
-						o.elems[i]);
-				if(id == N_SET_UNION ||
-				   (id == N_SET_INTERSECTION && inf) ||
-				   (id == N_SET_DIFFERENCE && !inf) ||
-				   (id == N_SET_SYMMETRIC && !inf))
-					listpush(res, o.elems[i]);
-			}
-			if(id == N_SET_UNION || id == N_SET_SYMMETRIC)
-				for(i = 0; i < otherkeys.nelem; i++){
-					v := otherkeys.elems[i];
-					if(!setloc_has(o, v)){
-						dup := 0;
-						for(j := 0; j < res.nelem; j++)
-							if(veq(res.elems[j], v))
-								dup = 1;
-						if(!dup)
-							listpush(res, v);
-					}
-				}
-			return mkobj(res);
-		}
+		   id == N_SET_ISDISJOINT)
+			return setmethod_native(g, rr, argat(argv, 0),
+				id, o);
 		if(id == N_SET_FOREACH){
 			cb := argat(argv, 0);
 			for(i = 0; i < o.nelem; i++){
+				if(setslot_hole(o.elems[i]))
+					continue;
+				ee := o.elems[i];
 				three := array[3] of JsRead->V;
-				three[0] = o.elems[i];
-				three[1] = o.elems[i];
+				three[0] = ee;
+				three[1] = ee;
 				three[2] = recv;
 				callv(g, rr, cb, argat(argv, 1), three);
 			}
 			return mkundef();
 		}
 		if(id == N_SET_ENTRIES || id == N_SET_KEYS || id == N_SET_VALUES){
-			tmp := newlist();
-			for(i = 0; i < o.nelem; i++){
-				if(id == N_SET_ENTRIES){
-					pair := newlist();
-					listpush(pair, o.elems[i]);
-					listpush(pair, o.elems[i]);
-					listpush(tmp, mkobj(pair));
-				}else
-					listpush(tmp, o.elems[i]);
-			}
 			io := ref JsRead->Obj;
 			io.nkind = OK_ITER;
-			io.pval = mkobj(tmp);
-			io.elems = tmp.elems;
-			io.nelem = tmp.nelem;
-			io.etype = 0;
+			io.pval = recv;
+			io.etype = 50;
+			if(id == N_SET_ENTRIES)
+				io.etype = 51;
 			io.off = 0;
 			io.proto = setiterproto;
 			return mkobj(io);
@@ -44718,20 +44994,63 @@ objkeys(o: ref JsRead->Obj): ref JsRead->Obj
 	return k;
 }
 
+ownkeyidx(s: string): int
+{
+	if(s == "" || len s > 10)
+		return 0;
+	if(s == "0")
+		return 1;
+	if(s[0] == '0')
+		return 0;
+	for(i := 0; i < len s; i++)
+		if(s[i] < '0' || s[i] > '9')
+			return 0;
+	if(len s == 10 && s > "4294967294")
+		return 0;
+	return 1;
+}
+
+ownkeyless(a: string, b: string): int
+{
+	if(len a != len b)
+		return len a < len b;
+	return a < b;
+}
+
 objkeysall(o: ref JsRead->Obj): ref JsRead->Obj
 {
 	i: int;
 	if(o.nkind == OK_BOX && o.pval.tag == JsRead->VSTR){
 		ks := newlist();
+		ilist2 := newlist();
 		for(i = 0; i < len o.pval.s; i++)
-			listpush(ks, mkstr(sys->sprint("%d", i)));
+			listpush(ilist2, mkstr(sys->sprint("%d", i)));
+		slist2 := newlist();
 		for(i = 0; i < o.nprop; i++){
 			nm := o.props[i].name;
 			if(len nm >= 2 && nm[0:2] == "@@")
 				continue;
-			listpush(ks, mkstr(nm));
+			if(ownkeyidx(nm) != 0 &&
+			   !(len o.pval.s > 0 && nm < sys->sprint("%d",
+			     len o.pval.s)))
+				listpush(ilist2, mkstr(nm));
+			else
+				listpush(slist2, mkstr(nm));
 		}
+		for(ix := 1; ix < ilist2.nelem; ix++){
+			curk := strval(ilist2.elems[ix]);
+			jy := ix - 1;
+			for(; jy >= 0 &&
+			   ownkeyless(strval(ilist2.elems[jy]), curk) == 0;
+			   jy--)
+				ilist2.elems[jy+1] = ilist2.elems[jy];
+			ilist2.elems[jy+1] = mkstr(curk);
+		}
+		for(ix = 0; ix < ilist2.nelem; ix++)
+			listpush(ks, ilist2.elems[ix]);
 		listpush(ks, mkstr("length"));
+		for(ix = 0; ix < slist2.nelem; ix++)
+			listpush(ks, slist2.elems[ix]);
 		return ks;
 	}
 	if(o.isns != 0)
@@ -44831,12 +45150,30 @@ objkeysall(o: ref JsRead->Obj): ref JsRead->Obj
 				listpush(k, symkeyval(nm));
 		}
 	}else{
+		ilist := newlist();
+		slist := newlist();
 		for(i = 0; i < o.nprop; i++){
 			nm := o.props[i].name;
 			if(len nm >= 2 && nm[0:2] == "@@")
 				continue;
-			listpush(k, mkstr(nm));
+			if(ownkeyidx(nm) != 0)
+				listpush(ilist, mkstr(nm));
+			else
+				listpush(slist, mkstr(nm));
 		}
+		for(ix := 1; ix < ilist.nelem; ix++){
+			curk := strval(ilist.elems[ix]);
+			jy := ix - 1;
+			for(; jy >= 0 &&
+			   ownkeyless(strval(ilist.elems[jy]), curk) == 0;
+			   jy--)
+				ilist.elems[jy+1] = ilist.elems[jy];
+			ilist.elems[jy+1] = mkstr(curk);
+		}
+		for(ix = 0; ix < ilist.nelem; ix++)
+			listpush(k, ilist.elems[ix]);
+		for(ix = 0; ix < slist.nelem; ix++)
+			listpush(k, slist.elems[ix]);
 		for(i = 0; i < o.nprop; i++){
 			nm := o.props[i].name;
 			if(len nm >= 6 && nm[0:6] == "@@sym:")
@@ -50027,6 +50364,7 @@ if(root.tag != JsRead->VFUNC){
 	setplain(refl, "apply", mkn(N_REFLECT_APPLY, "apply"));
 	setplain(refl, "construct", mkn(N_REFLECT_CONSTRUCT, "construct"));
 	setplain(refl, "@@toStringTag", mkstr("Reflect"));
+	pfset(refl, "@@toStringTag", P_NONENUM | P_NONWRITE, 1);
 	setg(g, "Reflect", mkobj(refl));
 	gobj := ref JsRead->Obj;
 	gobj.nkind = OK_GLOBAL;
