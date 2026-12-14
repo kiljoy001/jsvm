@@ -27150,6 +27150,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		N_TA_GETBYTELEN =>
 			if(det)
 				return mkint(0);
+			if(tvo.pval.tag == JsRead->VOBJ &&
+			   tvo.pval.o.nkind == OK_ABUF)
+				return mkint(talen(tvo) *
+					tabytes(tvo.takind));
 			return mkint(tvo.nelem * tabytes(tvo.takind));
 		N_TA_GETBYTEOFF =>
 			if(det)
@@ -27187,15 +27191,38 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			   src.o.pval.o.nkind == OK_ABUF &&
 			   src.o.pval.o.tstr == "detached")
 				typethrow("ArrayBuffer is detached");
-			# targetLength is taken before the source length is read
-			tlen0 := o.nelem;
+			# targetLength is the live length at the start
+			tlen0 := talen(o);
 			if(src.tag == JsRead->VOBJ &&
 			   src.o.nkind == OK_LIST){
-				for(i := 0; i < src.o.nelem &&
-				   at + i < o.nelem; i++)
-					o.elems[at+i] = tacoerce(o.takind,
-						src.o.elems[i]);
-				tasynco(o);
+				slen0 := src.o.nelem;
+				if(src.o.takind != 0)
+					slen0 = talen(src.o);
+				if(at + slen0 > tlen0)
+					errthrow(E_RANGE, "source is too large");
+				if(o.pval.tag == JsRead->VOBJ &&
+				   src.o.pval.tag == JsRead->VOBJ &&
+				   o.pval.o == src.o.pval.o){
+					# same buffer: snapshot the source first
+					snap := newlist();
+					for(i = 0; i < slen0; i++)
+						listpush(snap,
+							taelem(src.o, i));
+					for(i = 0; i < slen0 &&
+					   at + i < tlen0; i++)
+						taset1(o, at + i,
+							tacoerce(o.takind,
+							snap.elems[i]));
+				}else{
+					for(i = 0; i < slen0 &&
+					   at + i < tlen0; i++){
+						vv := src.o.elems[i];
+						if(src.o.takind != 0)
+							vv = taelem(src.o, i);
+						taset1(o, at + i,
+							tacoerce(o.takind, vv));
+					}
+				}
 			}else if(src.tag == JsRead->VOBJ){
 				tmp3 := newlist();
 				iv3 := getprop(src, "@@iterator");
@@ -27221,24 +27248,31 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					if(at + ln3 > tlen0)
 						errthrow(E_RANGE,
 							"source is too large");
-					for(i = 0; i < ln3; i++)
-						listpush(tmp3,
-							agetv(src, i));
+					# reads and conversions are interleaved with writes:
+					# an abrupt source getter/valueOf leaves the elements
+					# before it set
+					for(i = 0; i < ln3 && at + i < tlen0; i++)
+						taset1(o, at + i,
+							tacoerce(o.takind,
+							agetv(src, i)));
+					tmp3 = newlist();
 				}
+				if(at + tmp3.nelem > tlen0)
+					errthrow(E_RANGE, "source is too large");
 				for(i = 0; i < tmp3.nelem &&
-				   at + i < o.nelem; i++)
-					o.elems[at+i] = tacoerce(o.takind,
-						tmp3.elems[i]);
-				tasynco(o);
+				   at + i < tlen0; i++)
+					taset1(o, at + i,
+						tacoerce(o.takind,
+						tmp3.elems[i]));
 			}else if(src.tag == JsRead->VSTR){
 				# string sources are array-like over their characters
 				ln3 := len src.s;
 				if(at + ln3 > tlen0)
 					errthrow(E_RANGE, "source is too large");
-				for(i = 0; i < ln3; i++)
-					o.elems[at+i] = tacoerce(o.takind,
-						mkstr(src.s[i:i+1]));
-				tasynco(o);
+				for(i = 0; i < ln3 && at + i < tlen0; i++)
+					taset1(o, at + i,
+						tacoerce(o.takind,
+						mkstr(src.s[i:i+1])));
 			}else if(src.tag == JsRead->VUNDEF ||
 			   src.tag == JsRead->VNULL)
 				typethrow("cannot convert undefined or null to object");
@@ -35612,7 +35646,9 @@ tacoerce(k: int, v: JsRead->V): JsRead->V
 		n0 := int x;
 		if(real n0 > x)
 			n0--;
-		if(x - real n0 >= 0.5)
+		# round half to even
+		r0 := x - real n0;
+		if(r0 > 0.5 || (r0 == 0.5 && (n0 & 1) != 0))
 			n0++;
 		return mkint(n0);
 	}
@@ -35939,6 +35975,23 @@ taelem(o: ref JsRead->Obj, i: int): JsRead->V
 		return tadec1(bd, o.off + i * nb, o.takind);
 	}
 	return o.elems[i];
+}
+
+# write one typed-array element through its buffer (when backed by one);
+# out-of-bounds or detached targets ignore the write
+taset1(o: ref JsRead->Obj, i: int, v: JsRead->V)
+{
+	if(o.takind == 0 || i < 0)
+		return;
+	if(o.pval.tag == JsRead->VOBJ && o.pval.o.nkind == OK_ABUF &&
+	   o.pval.o.tstr == "detached")
+		return;
+	if(i >= talen(o))
+		return;
+	o.elems[i] = v;
+	bb := tahasbuf(o);
+	if(bb != nil)
+		taenc1(bb, o.off + i * tabytes(o.takind), o.takind, v);
 }
 
 # Set(O, k, v) is ignored when detached or past the buffer
