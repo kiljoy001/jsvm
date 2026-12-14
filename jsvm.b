@@ -25851,6 +25851,29 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			id == N_DV_GETBI64 || id == N_DV_SETBI64 ||
 			id == N_DV_GETBU64 || id == N_DV_SETBU64)
 			width = 8;
+		le := 0;
+		isset := 0;
+		if(id == N_DV_SET8 || id == N_DV_SETB8 || id == N_DV_SET16 ||
+		   id == N_DV_SETB16 || id == N_DV_SET32 || id == N_DV_SETB32 ||
+		   id == N_DV_SETF32 || id == N_DV_SETF64 || id == N_DV_SETB64 ||
+		   id == N_DV_SETF16 || id == N_DV_SETBI64 ||
+		   id == N_DV_SETBU64)
+			isset = 1;
+		# the value is converted before the buffer is validated
+		valnum: real;
+		valnum = 0.0;
+		valbig: big;
+		valbig = big 0;
+		if(isset != 0){
+			if(id == N_DV_SETBI64 || id == N_DV_SETBU64)
+				valbig = tobigstrict(argat(argv, 1));
+			else
+				valnum = numval(toprim(g, rr, argat(argv, 1),
+					"number"));
+			if(argv != nil && len argv >= 3)
+				le = truthy(argv[2]);
+		}else if(argv != nil && len argv >= 2)
+			le = truthy(argv[1]);
 		blim := o.nelem;
 		if(o.pval.tag == JsRead->VOBJ &&
 		   o.pval.o.nkind == OK_ABUF){
@@ -25864,19 +25887,6 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		}
 		if(at < 0 || at + width > blim)
 			errthrow(E_RANGE, "Offset is outside the bounds of the DataView");
-		le := 0;
-		isset := 0;
-		if(id == N_DV_SET8 || id == N_DV_SETB8 || id == N_DV_SET16 ||
-		   id == N_DV_SETB16 || id == N_DV_SET32 || id == N_DV_SETB32 ||
-		   id == N_DV_SETF32 || id == N_DV_SETF64 || id == N_DV_SETB64 ||
-		   id == N_DV_SETF16 || id == N_DV_SETBI64 ||
-		   id == N_DV_SETBU64)
-			isset = 1;
-		if(isset){
-			if(argv != nil && len argv >= 3)
-				le = truthy(argv[2]);
-		}else if(argv != nil && len argv >= 2)
-			le = truthy(argv[1]);
 		db := o.pval.o;
 		tabytesof(db);
 		at2 := o.off + at;
@@ -25904,8 +25914,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return mkint(v);
 		}
 		if(id == N_DV_SET8 || id == N_DV_SETB8){
-			x8 := numval(toprim(g, rr, argat(argv, 1),
-				"number"));
+			x8 := valnum;
 			if(isnanx(x8) || isinfx(x8))
 				x8 = 0.0;
 			b8 := real2big(x8);
@@ -25922,8 +25931,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return mkint(v);
 		}
 		if(id == N_DV_SET16 || id == N_DV_SETB16){
-			x16v := numval(toprim(g, rr, argat(argv, 1),
-				"number"));
+			x16v := valnum;
 			if(isnanx(x16v) || isinfx(x16v))
 				x16v = 0.0;
 			b16v := real2big(x16v);
@@ -25935,8 +25943,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(id == N_DV_GETF16)
 			return mkreal(f16dec(int dvget(db, at2, 2, le)));
 		if(id == N_DV_SETF16){
-			x16 := numval(toprim(g, rr, argat(argv, 1),
-				"number"));
+			x16 := valnum;
 			if(db.tstr == "detached")
 				typethrow("ArrayBuffer is detached");
 			dvset(db, at2, 2, le, big (f16enc(x16) & 16rFFFF));
@@ -25949,8 +25956,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return mkint(int (u & big 16rFFFFFFFF));
 		}
 		if(id == N_DV_SET32 || id == N_DV_SETB32){
-			x32v := numval(toprim(g, rr, argat(argv, 1),
-				"number"));
+			x32v := valnum;
 			if(isnanx(x32v) || isinfx(x32v))
 				x32v = 0.0;
 			b32v := real2big(x32v);
@@ -25962,7 +25968,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(id == N_DV_GETF32)
 			return mkreal(bits32(dvget(db, at2, 4, le)));
 		if(id == N_DV_SETF32){
-			x := numval(toprim(g, rr, argat(argv, 1), "number"));
+			x := valnum;
 			if(db.tstr == "detached")
 				typethrow("ArrayBuffer is detached");
 			dvset(db, at2, 4, le, enc32(x) & big 16rFFFFFFFF);
@@ -25971,7 +25977,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(id == N_DV_GETF64)
 			return mkreal(bits64(dvget(db, at2, 8, le)));
 		if(id == N_DV_SETF64){
-			x := numval(toprim(g, rr, argat(argv, 1), "number"));
+			x := valnum;
 			if(db.tstr == "detached")
 				typethrow("ArrayBuffer is detached");
 			dvset(db, at2, 8, le, enc64(x));
@@ -25986,7 +25992,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		}
 		if(id == N_DV_SETB64 || id == N_DV_SETBI64 ||
 		   id == N_DV_SETBU64){
-			bv := tobigstrict(argat(argv, 1));
+			bv := valbig;
 			if(db.tstr == "detached")
 				typethrow("ArrayBuffer is detached");
 			dvset(db, at2, 8, le, bv & big 16rFFFFFFFFFFFFFFFF);
@@ -32866,11 +32872,20 @@ bigfrom(b: ref JsRead->Big): big
 	return u;
 }
 
+# ToBigInt: ToPrimitive(number), then a BigInt or StringToBigInt; every other
+# primitive type is a TypeError (7.1.13)
 tobigstrict(v: JsRead->V): big
 {
-	if(v.tag != JsRead->VBIG)
-		typethrow("Cannot convert to a BigInt");
-	return v.bigv;
+	if(v.tag == JsRead->VBIG)
+		return v.bigv;
+	if(v.tag == JsRead->VOBJ || v.tag == JsRead->VFUNC)
+		v = toprim(curg, currr, v, "number");
+	if(v.tag == JsRead->VBIG)
+		return v.bigv;
+	if(v.tag == JsRead->VSTR)
+		return strbig(v.s);
+	typethrow("Cannot convert to a BigInt");
+	return big 0;
 }
 
 tobig(v: JsRead->V): big
