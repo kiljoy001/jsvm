@@ -2619,6 +2619,7 @@ CC: adt {
 	direct:	int;
 	isarrow:	int;
 	thislocal:	int;
+	fieldsidx:	int;
 	t0:	int;
 	t1:	int;
 	t2:	int;
@@ -2659,6 +2660,7 @@ ccnew(parent: ref CC): ref CC
 	c.direct = 0;
 	c.isarrow = 0;
 	c.thislocal = -1;
+	c.fieldsidx = -1;
 	c.t0 = addvar(c, " <t0>");
 	c.t1 = addvar(c, " <t1>");
 	c.t2 = addvar(c, " <t2>");
@@ -2943,7 +2945,7 @@ collectDecls(c: ref CC, n: ref Node)
 	}
 }
 
-# private-name kind: 1 field, 2 method, 3 getter, 4 setter
+# private-name kind bitmask: 1 field, 2 method, 4 getter, 8 setter
 pkind(c: ref CC, name: string): int
 {
 	for(q := c; q != nil; q = q.parent)
@@ -2953,11 +2955,21 @@ pkind(c: ref CC, name: string): int
 	return 0;
 }
 
+privsuffix(iv: int): string
+{
+	k := (iv & CE_KINDMASK) >> 1;
+	if(k == 1)
+		return " <g>";
+	if(k == 2)
+		return " <s>";
+	return " <m>";
+}
+
 addpname(c: ref CC, name: string, kind: int)
 {
 	for(i := 0; i < c.np; i++)
 		if(c.pnames[i] == name){
-			c.pkinds[i] = kind;
+			c.pkinds[i] = c.pkinds[i] | kind;
 			return;
 		}
 	na := array[c.np + 1] of string;
@@ -4170,13 +4182,24 @@ genExpr(c: ref CC, n: ref Node)
 	NK_PRIVMEMBER =>
 		pk := pkind(c, n.s);
 		genExpr(c, n.a);
-		if(pk == 1){
+		if((pk & 1) != 0){
 			loadName(c, n.s);
 			emitop(c, "get_private_field");
-		}else if(pk == 2){
+		}else if((pk & 2) != 0){
 			loadName(c, n.s);
 			emitop(c, "check_brand");
 			emitop(c, "nip");
+		}else if((pk & 4) != 0){
+			loadName(c, n.s + " <g>");
+			emitop(c, "check_brand");
+			emitop(c, "call_method");
+			emit16(c, 0);
+		}else if((pk & 8) != 0){
+			loadName(c, n.s + " <s>");
+			emitop(c, "check_brand");
+			emitop(c, "nip");
+			emitop(c, "drop");
+			emitop(c, "undefined");
 		}else{
 			c.err = "unsupported private member";
 		}
@@ -4655,6 +4678,8 @@ genCall(c: ref CC, n: ref Node)
 		emit16(c, n.n);
 		emitop(c, "put_loc_check_init");
 		emit16(c, locslot(c, "this"));
+		if(c.fieldsidx >= 0)
+			emitFieldsInit(c);
 		emitop(c, "undefined");
 		return;
 	}
@@ -4685,13 +4710,26 @@ genCall(c: ref CC, n: ref Node)
 	if(n.a != nil && n.a.k == NK_PRIVMEMBER){
 		pk := pkind(c, n.a.s);
 		genExpr(c, n.a.a);
-		if(pk == 1){
+		if((pk & 1) != 0){
 			emitop(c, "dup");
 			loadName(c, n.a.s);
 			emitop(c, "get_private_field");
-		}else if(pk == 2){
+		}else if((pk & 2) != 0){
 			loadName(c, n.a.s);
 			emitop(c, "check_brand");
+		}else if((pk & 4) != 0){
+			emitop(c, "dup");
+			loadName(c, n.a.s + " <g>");
+			emitop(c, "check_brand");
+			emitop(c, "call_method");
+			emit16(c, 0);
+		}else if((pk & 8) != 0){
+			emitop(c, "dup");
+			loadName(c, n.a.s + " <s>");
+			emitop(c, "check_brand");
+			emitop(c, "nip");
+			emitop(c, "drop");
+			emitop(c, "undefined");
 		}else{
 			c.err = "unsupported private call";
 		}
@@ -5572,14 +5610,46 @@ genAssign(c: ref CC, n: ref Node)
 		return;
 	}
 	if(t != nil && t.k == NK_PRIVMEMBER){
+		pk := pkind(c, t.s);
 		genExpr(c, t.a);
 		putloc(c, c.t0);
-		genExpr(c, n.b);
-		putloc(c, c.t1);
-		getloc(c, c.t0);
-		getloc(c, c.t1);
-		loadName(c, t.s);
-		emitop(c, "put_private_field");
+		if(n.s != "=" && (pk & 1) != 0){
+			getloc(c, c.t0);
+			loadName(c, t.s);
+			emitop(c, "get_private_field");
+			genExpr(c, n.b);
+			emitop(c, binop(n.s[0:len n.s - 1]));
+			putloc(c, c.t1);
+		}else{
+			genExpr(c, n.b);
+			putloc(c, c.t1);
+		}
+		if((pk & 1) != 0){
+			getloc(c, c.t0);
+			getloc(c, c.t1);
+			loadName(c, t.s);
+			emitop(c, "put_private_field");
+		}else if((pk & 8) != 0){
+			getloc(c, c.t0);
+			loadName(c, t.s + " <s>");
+			emitop(c, "check_brand");
+			getloc(c, c.t1);
+			emitop(c, "call_method");
+			emit16(c, 1);
+			emitop(c, "drop");
+		}else{
+			getloc(c, c.t0);
+			if((pk & 4) != 0)
+				loadName(c, t.s + " <g>");
+			else
+				loadName(c, t.s);
+			emitop(c, "check_brand");
+			emitop(c, "nip");
+			emitop(c, "drop");
+			emitopatom(c, "push_atom_value",
+				atomid(rc, "private setter is undefined"));
+			emitop(c, "throw");
+		}
 		getloc(c, c.t1);
 		return;
 	}
@@ -6018,6 +6088,19 @@ buildfunc(c: ref CC, name: string): ref JsRead->Func
 
 # ---------------- classes ----------------
 
+emitFieldsInit(c: ref CC)
+{
+	loadName(c, " <fields>");
+	emitop(c, "dup");
+	jf := emitjump(c, "if_false");
+	emitop(c, "push_this");
+	emitop(c, "swap");
+	emitop(c, "call_method");
+	emit16(c, 0);
+	emitop(c, "drop");
+	patch(c, jf);
+}
+
 # kind: 0 method, 1 base ctor, 2 derived ctor
 genClassFunc(c: ref CC, mfn: ref Node, kind: int, fivar: int): JsRead->V
 {
@@ -6078,17 +6161,10 @@ genClassFunc(c: ref CC, mfn: ref Node, kind: int, fivar: int): JsRead->V
 		emitb(fc, 4);
 		putloc(fc, h);
 	}
-	if(kind == 1 && fivar >= 0){
-		loadName(fc, " <fields>");
-		emitop(fc, "dup");
-		jf0 := emitjump(fc, "if_false");
-		emitop(fc, "push_this");
-		emitop(fc, "swap");
-		emitop(fc, "call_method");
-		emit16(fc, 0);
-		emitop(fc, "drop");
-		patch(fc, jf0);
-	}
+	if(kind == 1 && fivar >= 0)
+		emitFieldsInit(fc);
+	if(kind == 2 && fivar >= 0)
+		fc.fieldsidx = fivar;
 	if(kind == 2 && mfn == nil){
 		loadName(fc, " <super>");
 		emitop(fc, "special_object");
@@ -6099,6 +6175,8 @@ genClassFunc(c: ref CC, mfn: ref Node, kind: int, fivar: int): JsRead->V
 		emit16(fc, 1);
 		emitop(fc, "put_loc_check_init");
 		emit16(fc, thisidx + fc.nparam);
+		if(fivar >= 0)
+			emitFieldsInit(fc);
 	}
 	ntci := addvar(fc, " <newtarget>");
 	emitop(fc, "special_object");
@@ -6106,17 +6184,6 @@ genClassFunc(c: ref CC, mfn: ref Node, kind: int, fivar: int): JsRead->V
 	putloc(fc, ntci);
 	if(body != nil)
 		genStmts(fc, body);
-	if(kind != 2 && fivar >= 0){
-		loadName(fc, " <fields>");
-		emitop(fc, "dup");
-		jf1 := emitjump(fc, "if_false");
-		emitop(fc, "push_this");
-		emitop(fc, "swap");
-		emitop(fc, "call_method");
-		emit16(fc, 0);
-		emitop(fc, "drop");
-		patch(fc, jf1);
-	}
 	if(kind == 2){
 		emitop(fc, "get_loc_checkthis");
 		emit16(fc, thisidx + fc.nparam);
@@ -6216,16 +6283,26 @@ genClass(c: ref CC, n: ref Node)
 {
 	derived := n.a != nil;
 	haspriv := 0;
+	hasipriv := 0;
+	hasstaticpriv := 0;
 	hasifield := 0;
 	hasstatic := 0;
 	ctoridx := -1;
 	for(i := 0; i < n.n; i++){
 		e := n.kids[i];
-		if((e.iv & CE_PRIVATE) != 0)
+		if((e.iv & CE_PRIVATE) != 0){
 			haspriv = 1;
+			if((e.iv & CE_STATIC) != 0)
+				hasstaticpriv = 1;
+			else
+				hasipriv = 1;
+		}
 		if((e.iv & CE_STATIC) != 0)
 			hasstatic = 1;
 		if((e.iv & CE_FIELD) != 0 && (e.iv & CE_STATIC) == 0)
+			hasifield = 1;
+		if((e.iv & CE_PRIVATE) != 0 &&
+		   (e.iv & CE_STATIC) == 0)
 			hasifield = 1;
 		if((e.iv & CE_SBLOCK) != 0)
 			hasstatic = 1;
@@ -6253,13 +6330,19 @@ genClass(c: ref CC, n: ref Node)
 			if(k == 0)
 				pk = 2;
 			else if(k == 1)
-				pk = 3;
-			else
 				pk = 4;
+			else
+				pk = 8;
 		}
-		emitopatom(c, "private_symbol", atomid(rc, e.s));
-		vi := addvar(c, e.s);
-		putloc(c, vi);
+		if(pk == 1){
+			emitopatom(c, "private_symbol",
+				atomid(rc, e.s));
+			vi := addvar(c, e.s);
+			putloc(c, vi);
+		}else{
+			addvar(c, e.s);
+			addvar(c, e.s + privsuffix(e.iv));
+		}
 		addpname(c, e.s, pk);
 	}
 	fivar := -1;
@@ -6281,7 +6364,7 @@ genClass(c: ref CC, n: ref Node)
 	else
 		emitb(c, 0);
 	# stack: ctor proto
-	if(haspriv != 0){
+	if(hasipriv != 0){
 		emitop(c, "dup");
 		emitop(c, "null");
 		emitop(c, "swap");
@@ -6301,6 +6384,8 @@ genClass(c: ref CC, n: ref Node)
 			pushfunc(c, mv);
 			emitop(c, "set_home_object");
 			emitopatom(c, "set_name", atomid(rc, e.s));
+			emitop(c, "dup");
+			putloc(c, addvar(c, e.s + privsuffix(e.iv)));
 			putloc(c, addvar(c, e.s));
 			continue;
 		}
@@ -6318,7 +6403,7 @@ genClass(c: ref CC, n: ref Node)
 	}
 	# instance field initializer
 	if(fivar >= 0){
-		fv := genFieldsFunc(c, n.kids, 0, haspriv);
+		fv := genFieldsFunc(c, n.kids, 0, hasipriv);
 		pushfunc(c, fv);
 		emitop(c, "set_home_object");
 		putloc(c, fivar);
@@ -6326,6 +6411,11 @@ genClass(c: ref CC, n: ref Node)
 	# static side
 	if(hasstatic != 0){
 		emitop(c, "swap");
+		if(hasstaticpriv != 0){
+			emitop(c, "dup");
+			emitop(c, "dup");
+			emitop(c, "add_brand");
+		}
 		for(i = 0; i < n.n; i++){
 			e := n.kids[i];
 			if((e.iv & CE_STATIC) == 0)
@@ -6337,6 +6427,9 @@ genClass(c: ref CC, n: ref Node)
 				pushfunc(c, mv);
 				emitop(c, "set_home_object");
 				emitopatom(c, "set_name", atomid(rc, e.s));
+				emitop(c, "dup");
+				putloc(c, addvar(c, e.s +
+					privsuffix(e.iv)));
 				putloc(c, addvar(c, e.s));
 				continue;
 			}
