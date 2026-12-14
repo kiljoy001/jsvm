@@ -22501,8 +22501,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		}
 		if(id == N_TD_PDT_TOZDT){
 			tdobjopts(argat(argv, 1));
-			tdoptstr(argat(argv, 1), "disambiguation", "compatible");
-			tdoptstr(argat(argv, 1), "offset", "reject");
+			# toZonedDateTime reads only the disambiguation option
+			dis := tdoptstr(argat(argv, 1), "disambiguation",
+				"compatible");
 			if(recv.tag != JsRead->VOBJ || recv.o.cls != TD_DATETIME)
 				typethrow("not a PlainDateTime");
 			q1 := argat(argv, 0);
