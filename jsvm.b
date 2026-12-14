@@ -10059,6 +10059,36 @@ tdobjint(v: JsRead->V, name: string, def: int): int
 	return tdtrunc(z);
 }
 
+# parse an already-read monthCode value: (month number, is leap month)
+tdmcodeval(x: JsRead->V): (int, int)
+{
+	if(x.tag == JsRead->VOBJ && x.o.nkind == OK_SYMBOL)
+		typethrow("monthCode must be a string");
+	xs := x;
+	if(xs.tag != JsRead->VSTR){
+		xs = toprim(curg, currr, xs, "string");
+		if(xs.tag != JsRead->VSTR)
+			typethrow("monthCode must be a string");
+	}
+	s := xs.s;
+	ok := 0;
+	mo := 0;
+	isleap := 0;
+	if(len s == 3 || (len s == 4 && s[3] == 'L')){
+		if(s[0] == 'M' && s[1] >= '0' && s[1] <= '9' &&
+		   s[2] >= '0' && s[2] <= '9'){
+			mo = (int s[1] - '0') * 10 + int s[2] - '0';
+			if(mo >= 1 && mo <= 13)
+				ok = 1;
+			if(len s == 4)
+				isleap = 1;
+		}
+	}
+	if(ok == 0)
+		errthrow(E_RANGE, "invalid monthCode");
+	return (mo, isleap);
+}
+
 tdmonthcode(v: JsRead->V): int
 {
 	x := getprop(v, "monthCode");
@@ -14685,19 +14715,53 @@ tdasdate(v: JsRead->V): ref JsRead->Obj
 			o.boxed = tdcalv(v.o);
 			return o;
 		}
-		tdcheckcal(getprop(v, "calendar"));
-		yv := getprop(v, "year");
-		mv := getprop(v, "month");
+		# PrepareTemporalFields reads the bag in alphabetical order and
+		# converts each value as it goes: day, month, monthCode, year.
+		calv := getprop(v, "calendar");
+		tdcheckcal(calv);
+		cal0 := "iso8601";
+		if(calv.tag == JsRead->VSTR)
+			cal0 = tdcalcanon(calv.s);
+		else if(calv.tag == JsRead->VOBJ)
+			cal0 = tdcalv(calv.o);
 		dv := getprop(v, "day");
-		cal0 := tdcalinput(v);
-		if(cal0 == "")
-			cal0 = "iso8601";
-		if((cal0 == "chinese" || cal0 == "dangi") &&
-		   getprop(v, "era").tag != JsRead->VUNDEF &&
-		   getprop(v, "year").tag == JsRead->VUNDEF)
-			typethrow("calendar does not support eras");
+		d := 0;
+		dhave := 0;
+		if(dv.tag != JsRead->VUNDEF){
+			d = tdint(dv);
+			dhave = 1;
+		}
+		mv := getprop(v, "month");
+		mo0 := 0;
+		mhave := 0;
+		if(mv.tag != JsRead->VUNDEF){
+			mo0 = tdint(mv);
+			mhave = 1;
+		}
+		mcv := getprop(v, "monthCode");
+		mcode := 0;
+		mcleap := 0;
+		mchave := 0;
+		if(mcv.tag != JsRead->VUNDEF){
+			(mcode, mcleap) = tdmcodeval(mcv);
+			mchave = 1;
+		}
+		yv := getprop(v, "year");
 		y: int;
-		if(yv.tag == JsRead->VUNDEF){
+		yhave := 0;
+		if(yv.tag != JsRead->VUNDEF){
+			y = tdyear2iso(tdint(yv), cal0);
+			yhave = 1;
+			if(tdhascaleras(cal0) != 0){
+				eev := getprop(v, "era");
+				if(eev.tag == JsRead->VSTR &&
+				   tderaok(eev.s, cal0) == 0)
+					errthrow(E_RANGE, "invalid era");
+			}
+		}else{
+			if((cal0 == "chinese" || cal0 == "dangi") &&
+			   getprop(v, "era").tag != JsRead->VUNDEF)
+				typethrow("calendar does not support eras");
 			ev := getprop(v, "era");
 			eyv := getprop(v, "eraYear");
 			if(cal0 == "iso8601")
@@ -14708,41 +14772,31 @@ tdasdate(v: JsRead->V): ref JsRead->Obj
 				y = yv2iso(era, ey, cal0);
 			}else
 				typethrow("year and day are required");
-		}else{
-			y = tdyear2iso(tdint(yv), cal0);
-			eev := getprop(v, "era");
-			if(eev.tag == JsRead->VSTR && tdhascaleras(cal0) != 0 &&
-			   tderaok(eev.s, cal0) == 0)
-				errthrow(E_RANGE, "invalid era");
 		}
-		if(dv.tag == JsRead->VUNDEF)
+		if(dhave == 0)
 			typethrow("year and day are required");
 		mo := 0;
 		usedcode := 0;
-		mcode := tdmonthcode(v);
-		mcleap := tdmonthcode_isL(v);
-		if(mcode > 0 && (mcode > tdmaxmonth(cal0) ||
+		if(mchave != 0 && (mcode > tdmaxmonth(cal0) ||
 		   (mcleap != 0 && tdleapcal(cal0) == 0)))
 			errthrow(E_RANGE, "invalid monthCode");
-		if(mv.tag != JsRead->VUNDEF)
-			mo = tdint(mv);
+		if(mhave != 0)
+			mo = mo0;
 		else{
 			mo = mcode;
 			usedcode = 1;
 		}
 		if(mo <= 0)
 			typethrow("month is required");
-		if(mv.tag != JsRead->VUNDEF && tdmonthcode(v) > 0){
-			cnum := tchnumof(cal0, y, tdmonthcode(v),
-				tdmonthcode_isL(v));
+		if(mhave != 0 && mchave != 0){
+			cnum := tchnumof(cal0, y, mcode, mcleap);
 			if(cnum != mo)
 				errthrow(E_RANGE, "month and monthCode conflict");
 		}
-		d := tdint(dv);
 		if(tdcalreal(cal0) == 1){
 			if(usedcode != 0 && (cal0 == "hebrew" ||
 			   cal0 == "chinese" || cal0 == "dangi")){
-				(reg0, isl0) := (mo, tdmonthcode_isL(v));
+				(reg0, isl0) := (mo, mcleap);
 				mo = tchnumof(cal0, y, reg0, isl0);
 				if(mo == 0){
 					if(tdreject != 0)
@@ -14774,9 +14828,8 @@ tdasdate(v: JsRead->V): ref JsRead->Obj
 		}
 		o := tdnew(TD_PDATE);
 		o.ty = y; o.tm = mo; o.td = d;
-		cv1 := tdcalinput(v);
-		if(cv1 != "")
-			o.boxed = cv1;
+		if(calv.tag != JsRead->VUNDEF)
+			o.boxed = cal0;
 		return o;
 	}
 	typethrow("cannot convert to PlainDate");
