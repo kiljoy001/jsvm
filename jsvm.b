@@ -1603,7 +1603,7 @@ arrhasidx(o: ref JsRead->Obj, i: int): int
 	q9 := o.proto;
 	if(q9 == nil && o != arrproto)
 		q9 = arrproto;
-	for(d9 := 0; d9 < 32 && q9 != nil; d9++){
+	for(d9 := 0; d9 < 512 && q9 != nil; d9++){
 		if(hasplain(q9, nm9))
 			return 1;
 		if(q9.nkind == OK_LIST && i < q9.nelem &&
@@ -2936,7 +2936,7 @@ dhas(desc: ref JsRead->Obj, name: string): int
 	q := desc;
 	first := desc.nkind == OK_LIST;
 	triedObj := 0;
-	for(d := 0; d < 32 && q != nil; d++){
+	for(d := 0; d < 512 && q != nil; d++){
 		if(q.nkind == OK_GLOBAL){
 			if(getg(curg, name).tag != JsRead->VUNDEF)
 				return 1;
@@ -2961,7 +2961,7 @@ dget(desc: ref JsRead->Obj, name: string): JsRead->V
 	q := desc;
 	first := desc.nkind == OK_LIST;
 	triedObj := 0;
-	for(d := 0; d < 32 && q != nil; d++){
+	for(d := 0; d < 512 && q != nil; d++){
 		if(q.nkind == OK_GLOBAL){
 			gv := getg(curg, name);
 			if(gv.tag != JsRead->VUNDEF)
@@ -3978,14 +3978,19 @@ getprop(v: JsRead->V, name: string): JsRead->V
 				break;
 			}
 	}
-	if(name == "__proto__" && v.tag == JsRead->VOBJ &&
-	   !hasplain(v.o, "__proto__")){
+	if(name == "__proto__" &&
+	   (v.tag == JsRead->VOBJ && !hasplain(v.o, "__proto__"))){
 		if(v.o.nullproto != 0)
 			return mkundef();
 		if(v.o.proto != nil)
 			return mkobj(v.o.proto);
 		return mkobj(objproto);
 	}
+	if(name == "__proto__" && v.tag == JsRead->VFUNC &&
+	   !hasfprop(v.f, "__proto__"))
+		return mkobj(vprotoof(v));
+	if(name == "__proto__" && v.tag == VNATIVE)
+		return mkobj(funcproto);
 	if(v.tag == JsRead->VUNDEF)
 		typethrow("undefined has no properties");
 	if(v.tag == JsRead->VNULL)
@@ -4138,7 +4143,8 @@ getprop(v: JsRead->V, name: string): JsRead->V
 			# it was assigned a primitive value
 			if(hasfprop(v.f, "prototype"))
 				return getfprop(v.f, "prototype");
-			if((v.f.flags & 1) == 0 || isgoney(v.f, "prototype"))
+			if(((v.f.flags & 1) == 0 && !isgen(v.f)) ||
+			   isgoney(v.f, "prototype"))
 				return mkundef();
 			po := ref JsRead->Obj;
 			po.nkind = OK_PLAIN;
@@ -5530,7 +5536,7 @@ getprop(v: JsRead->V, name: string): JsRead->V
 			q := o.proto;
 			if(q == nil)
 				q = objproto;
-			for(depth := 0; depth < 32 && q != nil; depth++){
+			for(depth := 0; depth < 512 && q != nil; depth++){
 				if(q.nkind != OK_PLAIN){
 					pp2 := getprop(mkobj(q), name);
 					if(pp2.tag != JsRead->VUNDEF)
@@ -5774,7 +5780,7 @@ plainsetproto(o: ref JsRead->Obj, v: JsRead->V, name: string,
 {
 	q := implicitproto(o);
 	tried := 0;
-	for(depth := 0; depth < 32 && q != nil; depth++){
+	for(depth := 0; depth < 512 && q != nil; depth++){
 		pp := getplain(q, name);
 		if(pp.tag == JsRead->VOBJ && pp.o.nkind == OK_ACCESSOR){
 			sv := pp.o.sfn;
@@ -5972,7 +5978,7 @@ setprop(v: JsRead->V, name: string, val: JsRead->V)
 		}
 		if(o.proto != nil && tacanon(name) != 0){
 			qb := o.proto;
-			for(db := 0; db < 32 && qb != nil; db++){
+			for(db := 0; db < 512 && qb != nil; db++){
 				if(qb.nkind == OK_LIST && qb.takind != 0){
 					rb0 := ta_set_recv(qb, name, val,
 						v);
@@ -6086,7 +6092,7 @@ setprop(v: JsRead->V, name: string, val: JsRead->V)
 			}
 			if(ownL == 0){
 				ql := o.proto;
-				for(dl := 0; dl < 32 && ql != nil; dl++){
+				for(dl := 0; dl < 512 && ql != nil; dl++){
 					if(ql.nkind == OK_LIST &&
 					   ql.takind != 0){
 						rl0 := ta_set_recv(ql,
@@ -6323,7 +6329,7 @@ setprop(v: JsRead->V, name: string, val: JsRead->V)
 		if(!hasplain(o, name) && o.proto != nil &&
 		   tacanon(name) != 0){
 			qp := o.proto;
-			for(dp := 0; dp < 32 && qp != nil; dp++){
+			for(dp := 0; dp < 512 && qp != nil; dp++){
 				if(qp.nkind == OK_LIST && qp.takind != 0){
 					rp0 := ta_set_recv(qp, name, val,
 						v);
@@ -7276,7 +7282,7 @@ setindex(v: JsRead->V, key: JsRead->V, val: JsRead->V)
 			}
 			if(ownL == 0){
 				ql := implicitproto(o);
-				for(dl := 0; dl < 32 && ql != nil; dl++){
+				for(dl := 0; dl < 512 && ql != nil; dl++){
 					if(ql.nkind == OK_LIST &&
 					   ql.takind != 0){
 						rl0 := ta_set_recv(ql,
@@ -9547,6 +9553,32 @@ callv(g: ref G, rr: ref JsRead->R, fv: JsRead->V, recv: JsRead->V, argv: array o
 				gf2.gresume = 3;
 				if(fv.o.gfn.tag == JsRead->VOBJ)
 					agstep(g, rr, fv.o.gfn, 2);
+			}
+			return mkundef();
+		}
+		if(fv.o.refkind == 11){
+			gi3 := fv.o.off;
+			if(gi3 >= 0 && gi3 < len gens &&
+			   gens[gi3] != nil &&
+			   fv.o.gfn.tag == JsRead->VOBJ){
+				gf3 := gens[gi3];
+				if(gf3.gqn > 0)
+					gf3.gqv[0] = av;
+				gf3.gresume = 1;
+				fv.o.gfn.o.refkind = 2;
+				agstep(g, rr, fv.o.gfn, 0);
+			}
+			return mkundef();
+		}
+		if(fv.o.refkind == 12){
+			gi4 := fv.o.off;
+			if(gi4 >= 0 && gi4 < len gens &&
+			   gens[gi4] != nil &&
+			   fv.o.gfn.tag == JsRead->VOBJ){
+				gf4 := gens[gi4];
+				gf4.gval = av;
+				fv.o.gfn.o.refkind = 2;
+				agstep(g, rr, fv.o.gfn, 2);
 			}
 			return mkundef();
 		}
@@ -17902,6 +17934,13 @@ tdastime(v: JsRead->V): ref JsRead->Obj
 {
 	if(tdis(v, TD_PTIME))
 		return v.o;
+	if(v.tag == JsRead->VOBJ && v.o.cls == TD_DATETIME){
+		s := v.o;
+		o := tdnew(TD_PTIME);
+		o.th = s.th; o.tmi = s.tmi; o.ts = s.ts;
+		o.tms = s.tms; o.tus = s.tus; o.tns = s.tns;
+		return o;
+	}
 	if(v.tag == JsRead->VSTR){
 		tdcheckannots(v.s);
 		tdnouz(v.s);
@@ -20319,7 +20358,7 @@ rxsubst(rep: string, matched: string, pre: string, post: string): string
 protochainget(q0: ref JsRead->Obj, name: string, recv: JsRead->V): JsRead->V
 {
 	q := q0;
-	for(depth := 0; depth < 31 && q != nil; depth++){
+	for(depth := 0; depth < 512 && q != nil; depth++){
 		if(q.nkind != OK_PLAIN){
 			pp2 := getprop(mkobj(q), name);
 			if(pp2.tag != JsRead->VUNDEF)
@@ -21079,6 +21118,7 @@ intlcanon(tag: string): (string, int)
 			return ("", 0);
 	out := strlower(fp);
 	sawExt := 0;
+	privUse := 0;
 	extDone := 0;
 	singletons := ":";
 	variants := ":";
@@ -21087,8 +21127,19 @@ intlcanon(tag: string): (string, int)
 	for(i = 1; i < n; i++){
 		p := arr[i];
 		lp := strlower(p);
+		if(privUse != 0){
+			if(len p < 1 || len p > 8)
+				return ("", 0);
+			out += "-" + lp;
+			continue;
+		}
 		if(sawExt != 0){
 			if(len p == 1){
+				if(lp == "x"){
+					privUse = 1;
+					out += "-x";
+					continue;
+				}
 				if(indexof(singletons, ":" + lp + ":") >= 0)
 					return ("", 0);
 				singletons += lp + ":";
@@ -21102,6 +21153,7 @@ intlcanon(tag: string): (string, int)
 		if(len p == 1){
 			if(lp == "x"){
 				sawExt = 1;
+				privUse = 1;
 				singletons += "x:";
 				out += "-x";
 				continue;
@@ -34011,7 +34063,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				return getprop(ov, kn);
 			if(ov.tag == JsRead->VOBJ && ov.o.nkind != OK_PROXY){
 				q := ov.o;
-				for(rd := 0; rd < 32 && q != nil; rd++){
+				for(rd := 0; rd < 512 && q != nil; rd++){
 					if(hasplain(q, kn)){
 						rawg := getplain(q, kn);
 						if(rawg.tag == JsRead->VOBJ &&
@@ -34066,7 +34118,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(ov.tag == JsRead->VOBJ && tacanon(kn) != 0 &&
 			   !(rcv.tag == JsRead->VOBJ && rcv.o == ov.o)){
 				rq := ov.o.proto;
-				for(rd := 0; rd < 32 && rq != nil; rd++){
+				for(rd := 0; rd < 512 && rq != nil; rd++){
 					if(rq.nkind == OK_LIST &&
 					   rq.takind != 0){
 						rv2 := ta_set_recv(rq, kn,
@@ -43472,7 +43524,7 @@ iterfrom(x: JsRead->V): JsRead->V
 		typethrow("@@iterator is not a function");
 	nx := getprop(it, "next");
 	curp := getprotoofv(it);
-	for(d := 0; d < 32 && curp.tag == JsRead->VOBJ; d++){
+	for(d := 0; d < 512 && curp.tag == JsRead->VOBJ; d++){
 		if(curp.o == iterproto)
 			return it;
 		if(curp.o.nullproto != 0)
@@ -44831,6 +44883,18 @@ ordinary_set_receiver_block(tv: JsRead->V, name: string,
 {
 	if(tv.tag == JsRead->VOBJ && tv.o.nkind == OK_PROXY)
 		return proxy_set_rcv(tv, name, val, rcv);
+	if(tv.tag == JsRead->VOBJ && tv.o.nkind == OK_LIST &&
+	   tv.o.takind != 0 && tacanon(name) != 0){
+		tc := tacanon(name);
+		ai := arrayname(name);
+		valid := 0;
+		if(tc > 0 && ai >= 0 && ai < talen(tv.o) &&
+		   tasetok(tv.o, ai) != 0)
+			valid = 1;
+		if(valid == 0)
+			return 1;
+		return define_receiver(rcv, name, val);
+	}
 	found := 0;
 	accessor := 0;
 	setf: JsRead->V;
@@ -44848,7 +44912,7 @@ ordinary_set_receiver_block(tv: JsRead->V, name: string,
 		}
 		if(found == 0){
 			q := tv.o;
-			for(d := 0; d < 32 && q != nil; d++){
+			for(d := 0; d < 512 && q != nil; d++){
 				if(q.nkind == OK_LIST &&
 				   q.takind == 0 && arrayname(name) >= 0){
 					ai := arrayname(name);
@@ -44983,7 +45047,7 @@ proxy_ordinary_set(pv: JsRead->V, name: string, val: JsRead->V): int
 	q = nil;
 	if(tv.tag == JsRead->VOBJ)
 		q = tv.o;
-	for(d := 0; d < 32 && q != nil; d++){
+	for(d := 0; d < 512 && q != nil; d++){
 		if(q.nkind == OK_LIST && q.takind != 0 &&
 		   tacanon(name) != 0){
 			aiP := arrayname(name);
@@ -47253,6 +47317,19 @@ async_resume(g: ref G, rr: ref JsRead->R, idx: int, sent: JsRead->V,
 	}
 }
 
+promise_resolve_intrinsic(g: ref G, rr: ref JsRead->R,
+	v: JsRead->V): JsRead->V
+{
+	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_PROMISE){
+		cv := getprop(v, "constructor");
+		if(cv.tag == VNATIVE && cv.b == N_PROMISE_CTOR)
+			return v;
+	}
+	p := newpromise();
+	resolvep(p, v);
+	return p;
+}
+
 # AsyncGeneratorResumeNext.  rk 0 processes the head request (resuming a
 # suspended generator with the request's value and completion kind);
 # rk 1/2 restart an await continuation (value / throw), which settles the
@@ -47261,6 +47338,8 @@ agstep(g: ref G, rr: ref JsRead->R, gen: JsRead->V, rk: int): int
 {
 	o := gen.o;
 	idx := o.off;
+	if(o.refkind == 4 && rk == 0)
+		return 0;
 	for(;;){
 		if(idx < 0 || idx >= len gens || gens[idx] == nil)
 			return 0;
@@ -47283,7 +47362,38 @@ agstep(g: ref G, rr: ref JsRead->R, gen: JsRead->V, rk: int): int
 					resolvep(p, mkresult(mkundef(), 1));
 				continue;
 			}
+			if(o.refkind == 2 && magic == 1 && fr.gresume == 0){
+				o.refkind = 4;
+				ap2: JsRead->V;
+				evr: JsRead->V;
+				bad := 0;
+				{
+					ap2 = promise_resolve_intrinsic(g,
+						rr, sent);
+				} exception e {
+				"js: throw" =>
+					evr = throwval;
+					throwval.tag = JsRead->VUNDEF;
+					bad = 1;
+				"*" =>
+					raise e;
+				}
+				if(bad != 0){
+					o.refkind = 2;
+					fr.gval = evr;
+					agstep(g, rr, gen, 2);
+					return 0;
+				}
+				cr2 := mkasyncp(idx, p, 11);
+				cr2.o.gfn = gen;
+				er2 := mkasyncp(idx, p, 12);
+				er2.o.gfn = gen;
+				attach(ap2, cr2, er2, mkundef());
+				return 0;
+			}
 			if(o.refkind == 2){
+				if(magic == 1 && fr.gresume == 1)
+					fr.gresume = 0;
 				pushv(fr, sent);
 				pushv(fr, mkint(magic));
 			}else{
@@ -47532,7 +47642,7 @@ superset(base: JsRead->V, name: string, val: JsRead->V, recv: JsRead->V)
 	if(base.tag != JsRead->VOBJ)
 		typethrow("cannot set property on a primitive value");
 	q := base.o;
-	for(d := 0; d < 32 && q != nil; d++){
+	for(d := 0; d < 512 && q != nil; d++){
 		if(hasplain(q, name)){
 			raw := getplain(q, name);
 			if(raw.tag == JsRead->VOBJ &&
@@ -48041,9 +48151,18 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			val := popv(fr);
 			if(trace)
 				sys->print("dfield %s top tag %d\n", nm, topv(fr).tag);
-			if(nm != "__proto__" && topv(fr).tag == JsRead->VOBJ &&
-			   topv(fr).o.nkind == OK_PLAIN)
-				setplain(topv(fr).o, nm, val);
+			if(topv(fr).tag == JsRead->VOBJ &&
+			   topv(fr).o.nkind == OK_PLAIN){
+				dfd := ref JsRead->Obj;
+				dfd.nkind = OK_PLAIN;
+				setplain(dfd, "value", val);
+				setplain(dfd, "writable", mkbool(1));
+				setplain(dfd, "enumerable", mkbool(1));
+				setplain(dfd, "configurable", mkbool(1));
+				if(defpropobj(topv(fr).o, nm, dfd) == 0)
+					typethrow("Cannot define property");
+			}else if(nm != "__proto__")
+				setprop(topv(fr), nm, val);
 			else
 				setprop(topv(fr), nm, val);
 		K_ARRAY_FROM =>
@@ -49288,7 +49407,10 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			kv2 := popv(fr);
 			ovm := topv(fr);
 			mnm := propekey(kv2);
-			dname := propmethodname(kv2);
+			dname := mnm;
+			if(kv2.tag == JsRead->VOBJ &&
+			   kv2.o.nkind == OK_SYMBOL)
+				dname = propmethodname(kv2);
 			if(mnm == "prototype" && ovm.tag == JsRead->VFUNC)
 				typethrow("Cannot redefine property: prototype");
 			if(mval.tag == JsRead->VFUNC){
