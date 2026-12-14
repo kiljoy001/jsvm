@@ -20808,6 +20808,7 @@ rxnparts: int;
 rxlimit: int;
 rxn: int;
 rxflags: int;
+rxnamedpat: int;
 
 # get RegExp.prototype.flags by reading the individual flag properties
 regflagsstr(rv: JsRead->V): string
@@ -21635,6 +21636,36 @@ rxmodend(body: string, i: int): int
 	return -1;
 }
 
+rxhasnamed(pat: string): int
+{
+	i := 0;
+	inch := 0;
+	while(i < len pat){
+		c := int pat[i];
+		if(c == '\\'){
+			i += 2;
+			continue;
+		}
+		if(inch != 0){
+			if(c == ']')
+				inch = 0;
+			i++;
+			continue;
+		}
+		if(c == '['){
+			inch = 1;
+			i++;
+			continue;
+		}
+		if(c == '(' && i + 3 < len pat &&
+		   pat[i+1] == '?' && pat[i+2] == '<' &&
+		   pat[i+3] != '=' && pat[i+3] != '!')
+			return 1;
+		i++;
+	}
+	return 0;
+}
+
 rxncaps(pat: string): int
 {
 	n := 0;
@@ -22223,6 +22254,7 @@ rxparse(pat: string, flags: int): int
 {
 	rxchecksyntax(pat, flags);
 	rxngtot = rxncaps(pat);
+	rxnamedpat = rxhasnamed(pat);
 	rxn = 0;
 	rxng = 1;
 	rxgsn = 0;
@@ -22614,7 +22646,8 @@ rxparse_seq(pat: string): int
 		c := int pat[i];
 		if(c == '\\' && i + 1 < len pat){
 			if(pat[i+1] == 'k' && i + 2 < len pat &&
-			   pat[i+2] == '<'){
+			   pat[i+2] == '<' &&
+			   (rxnamedpat != 0 || (rxflags & (16 | 128)) != 0)){
 				kj := i + 3;
 				jnm := "";
 				while(kj < len pat && pat[kj] != '>'){
@@ -23202,6 +23235,17 @@ rxatom(text: string, pos: int, ai: int): int
 	return 0;
 }
 
+rxrefeq(text: string, p1: int, p2: int, ln: int, ci: int, uni: int): int
+{
+	if(ci == 0)
+		return text[p1:p1+ln] == text[p2:p2+ln];
+	for(j := 0; j < ln; j++)
+		if(rxcanon(int text[p1+j], uni) !=
+		   rxcanon(int text[p2+j], uni))
+			return 0;
+	return 1;
+}
+
 rxmatchat(text: string, pos: int, ai: int): int
 {
 	if(ai >= rxlimit)
@@ -23222,11 +23266,42 @@ rxmatchat(text: string, pos: int, ai: int): int
 		lnb := 0;
 		if(sb >= 0 && eb >= sb)
 			lnb = eb - sb;
-		if(pos + lnb > len text)
+		if(lnb <= 0){
+			if(mn > mx)
+				return -1;
+			return rxmatchat(text, pos, ai + 1);
+		}
+		ci := (rxaflags[ai] & 2) != 0;
+		uni := (rxaflags[ai] & (16 | 128)) != 0;
+		avail := len text - pos;
+		repmax := mx;
+		if(avail / lnb < repmax)
+			repmax = avail / lnb;
+		maxm := 0;
+		for(rp := 0; rp < repmax; rp++){
+			if(!rxrefeq(text, pos + rp * lnb, sb, lnb,
+			    ci, uni))
+				break;
+			maxm = rp + 1;
+		}
+		if(maxm < mn)
 			return -1;
-		if(lnb > 0 && text[pos:pos+lnb] != text[sb:eb])
-			return -1;
-		return rxmatchat(text, pos + lnb, ai + 1);
+		if(rxlazy[ai] != 0){
+			for(cntb1 := mn; cntb1 <= maxm; cntb1++){
+				r11a := rxmatchat(text, pos + cntb1 * lnb,
+					ai + 1);
+				if(r11a >= 0)
+					return r11a;
+			}
+		}else{
+			for(cntb2 := maxm; cntb2 >= mn; cntb2--){
+				r11b := rxmatchat(text, pos + cntb2 * lnb,
+					ai + 1);
+				if(r11b >= 0)
+					return r11b;
+			}
+		}
+		return -1;
 	}
 	if(k == 9){
 		gid9 := rxoff[ai];
@@ -23371,9 +23446,21 @@ rxmatchat(text: string, pos: int, ai: int): int
 			# the pattern before giving up
 			sv9: array of int;
 			ev9: array of int;
+			bs9: array of int;
+			be9: array of int;
 			sv9 = array[64] of int;
 			ev9 = array[64] of int;
+			bs9 = array[64] of int;
+			be9 = array[64] of int;
+			for(zz1 := 0; zz1 < 64; zz1++){
+				bs9[zz1] = rxsave[zz1];
+				be9[zz1] = rxend[zz1];
+			}
 			for(ai9 := 0; ai9 < nalt8; ai9++){
+				for(zz2 := 0; zz2 < 64; zz2++){
+					rxsave[zz2] = bs9[zz2];
+					rxend[zz2] = be9[zz2];
+				}
 				rxn = saveN8;
 				saveG9 := rxnogroup;
 				rxnogroup = nogrp8;
@@ -23391,17 +23478,17 @@ rxmatchat(text: string, pos: int, ai: int): int
 				rxn = saveN8;
 				if(e9 < 0)
 					continue;
-				for(zz := 0; zz < 64; zz++){
-					sv9[zz] = rxsave[zz];
-					ev9[zz] = rxend[zz];
+				for(zz3 := 0; zz3 < 64; zz3++){
+					sv9[zz3] = rxsave[zz3];
+					ev9[zz3] = rxend[zz3];
 				}
 				r9 := rxmatchat(text, e9, ai + 1);
 				if(r9 >= 0)
 					return r9;
-				for(zz = 0; zz < 64; zz++){
-					rxsave[zz] = sv9[zz];
-					rxend[zz] = ev9[zz];
-				}
+			}
+			for(zz4 := 0; zz4 < 64; zz4++){
+				rxsave[zz4] = bs9[zz4];
+				rxend[zz4] = be9[zz4];
 			}
 			return -1;
 		}
