@@ -37300,9 +37300,22 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 		K_AND or K_OR or K_XOR or K_SHL or K_SAR or K_SHR =>
 			bv := popv(fr);
 			av := popv(fr);
+			# ToNumeric: ToPrimitive(number) first, then keep BigInt
+			if(av.tag == JsRead->VOBJ || av.tag == JsRead->VFUNC)
+				av = toprim(g, rr, av, "number");
+			if(av.tag == JsRead->VOBJ &&
+			   av.o.nkind == OK_SYMBOL)
+				typethrow("Cannot convert a Symbol to a number");
+			if(bv.tag == JsRead->VOBJ || bv.tag == JsRead->VFUNC)
+				bv = toprim(g, rr, bv, "number");
+			if(bv.tag == JsRead->VOBJ &&
+			   bv.o.nkind == OK_SYMBOL)
+				typethrow("Cannot convert a Symbol to a number");
 			if(av.tag == JsRead->VBIG || bv.tag == JsRead->VBIG){
 				if((av.tag == JsRead->VBIG) != (bv.tag == JsRead->VBIG))
 					typethrow("Cannot mix BigInt and other types");
+				if(kind[op] == K_SHR)
+					typethrow("BigInts have no unsigned right shift");
 				xb := tobig(av);
 				yb := tobig(bv);
 				if(kind[op] == K_AND)
@@ -37311,10 +37324,24 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 					xb = xb | yb;
 				else if(kind[op] == K_XOR)
 					xb = xb ^ yb;
-				else if(kind[op] == K_SHL)
-					xb = xb << int yb;
-				else
-					xb = xb >> int yb;
+				else if(kind[op] == K_SHL){
+					if(yb < big 0)
+						xb = xb >> int -yb;
+					else if(yb >= big 63)
+						xb = big 0;
+					else
+						xb = xb << int yb;
+				}else{
+					if(yb < big 0)
+						xb = xb << int -yb;
+					else if(yb >= big 63){
+						if(xb < big 0)
+							xb = -big 1;
+						else
+							xb = big 0;
+					}else
+						xb = xb >> int yb;
+				}
 				pushv(fr, mkbig(xb));
 				continue;
 			}
@@ -37334,8 +37361,13 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				x = (x >> (y & 31)) & ~(-1 << (32 - (y & 31)));
 			pushv(fr, mkint(x));
 		K_NOT =>
-			ov := toprim(g, rr, popv(fr), "number");
-			pushv(fr, mkint(~int numval(ov)));
+			ov := popv(fr);
+			if(ov.tag == JsRead->VOBJ || ov.tag == JsRead->VFUNC)
+				ov = toprim(g, rr, ov, "number");
+			if(ov.tag == JsRead->VBIG)
+				pushv(fr, mkbig(-tobig(ov) - big 1));
+			else
+				pushv(fr, mkint(~int numval(ov)));
 		K_DEFINE_ARRAY_EL =>
 			val := fr.stk[fr.sp-1];
 			key := fr.stk[fr.sp-2];
