@@ -19338,6 +19338,701 @@ intlnumstr(x: real, minf: int, maxf: int, grouping: int, sign: string): string
 	return out;
 }
 
+intlstrip0(s: string): string
+{
+	i := 0;
+	while(i < len s - 1 && s[i] == '0')
+		i++;
+	if(i == 0)
+		return s;
+	return s[i:];
+}
+
+intlallzero(s: string): int
+{
+	for(i := 0; i < len s; i++)
+		if(s[i] != '0')
+			return 0;
+	return 1;
+}
+
+intlstrmul(s: string, m: int): string
+{
+	if(m == 0 || s == "0")
+		return "0";
+	carry := 0;
+	out := "";
+	for(i := len s - 1; i >= 0; i--){
+		v := (int s[i] - '0') * m + carry;
+		out = sys->sprint("%d", v % 10) + out;
+		carry = v / 10;
+	}
+	while(carry > 0){
+		out = sys->sprint("%d", carry % 10) + out;
+		carry = carry / 10;
+	}
+	return out;
+}
+
+intlstrdiv(s: string, dv: int): (string, int)
+{
+	q := "";
+	r := 0;
+	started := 0;
+	for(i := 0; i < len s; i++){
+		r = r * 10 + int s[i] - '0';
+		d := r / dv;
+		r = r % dv;
+		if(d != 0 || started != 0){
+			q += sys->sprint("%d", d);
+			started = 1;
+		}
+	}
+	if(q == "")
+		q = "0";
+	return (q, r);
+}
+
+intlstrinc(s: string): string
+{
+	carry := 1;
+	out := "";
+	for(i := len s - 1; i >= 0; i--){
+		v := int s[i] - '0' + carry;
+		if(v >= 10){
+			v = v - 10;
+			carry = 1;
+		}else
+			carry = 0;
+		out = sys->sprint("%d", v) + out;
+	}
+	if(carry != 0)
+		out = "1" + out;
+	return out;
+}
+
+intldecdigits(x: real): (string, int)
+{
+	s := jsnumstr(x);
+	ep := indexof(s, "e");
+	ex := 0;
+	mant := s;
+	if(ep >= 0){
+		mant = s[0:ep];
+		ei := ep + 1;
+		eneg := 0;
+		if(ei < len s && (s[ei] == '-' || s[ei] == '+')){
+			if(s[ei] == '-')
+				eneg = 1;
+			ei++;
+		}
+		while(ei < len s){
+			if(s[ei] >= '0' && s[ei] <= '9')
+				ex = ex * 10 + int s[ei] - '0';
+			ei++;
+		}
+		if(eneg != 0)
+			ex = -ex;
+	}
+	dot := indexof(mant, ".");
+	intlen := len mant;
+	if(dot >= 0)
+		intlen = dot;
+	dg0 := "";
+	for(i := 0; i < len mant; i++)
+		if(mant[i] != '.')
+			dg0 += mant[i:i+1];
+	lead := 0;
+	while(lead < len dg0 && dg0[lead] == '0')
+		lead++;
+	if(lead == len dg0)
+		return ("0", 0);
+	e := intlen - 1 - lead + ex;
+	nd := dg0[lead:];
+	while(len nd > 1 && nd[len nd - 1] == '0')
+		nd = nd[0:len nd - 1];
+	return (nd, e);
+}
+
+intlroundmag(dg: string, e: int, shift: int, inc: int, mode: string,
+	neg: int): (string, string)
+{
+	if(dg == "0"){
+		if(shift > 0)
+			return ("0", zerosn(shift));
+		return ("0", "");
+	}
+	e2 := e + shift;
+	intp: string;
+	fracp: string;
+	if(e2 < 0){
+		intp = "0";
+		fracp = zerosn(-e2 - 1) + dg;
+	}else{
+		if(len dg <= e2 + 1){
+			intp = dg + zerosn(e2 + 1 - len dg);
+			fracp = "";
+		}else{
+			intp = dg[0:e2+1];
+			fracp = dg[e2+1:];
+		}
+	}
+	(q, r0) := intlstrdiv(intp, inc);
+	fnz := 0;
+	for(i := 0; i < len fracp; i++)
+		if(fracp[i] != '0'){
+			fnz = 1;
+			break;
+		}
+	nonzero := 0;
+	if(r0 != 0 || fnz != 0)
+		nonzero = 1;
+	diff := inc - 2 * r0;
+	cmp := 0;
+	if(diff < 0)
+		cmp = 1;
+	else if(diff >= 2)
+		cmp = -1;
+	else if(diff == 0){
+		if(fnz != 0)
+			cmp = 1;
+		else
+			cmp = 0;
+	}else{
+		c0 := int '0';
+		if(len fracp > 0)
+			c0 = int fracp[0];
+		if(c0 > '5')
+			cmp = 1;
+		else if(c0 < '5')
+			cmp = -1;
+		else{
+			restnz := 0;
+			for(i := 1; i < len fracp; i++)
+				if(fracp[i] != '0'){
+					restnz = 1;
+					break;
+				}
+			if(restnz != 0)
+				cmp = 1;
+			else
+				cmp = 0;
+		}
+	}
+	up := 0;
+	if(mode == "trunc")
+		up = 0;
+	else if(mode == "expand")
+		up = nonzero;
+	else if(mode == "ceil")
+		up = nonzero != 0 && neg == 0;
+	else if(mode == "floor")
+		up = nonzero != 0 && neg != 0;
+	else{
+		if(cmp > 0)
+			up = 1;
+		else if(cmp == 0){
+			if(mode == "halfExpand")
+				up = 1;
+			else if(mode == "halfTrunc")
+				up = 0;
+			else if(mode == "halfCeil")
+				up = neg == 0;
+			else if(mode == "halfFloor")
+				up = neg != 0;
+			else{
+				last := 48;
+				if(len q > 0)
+					last = q[len q - 1];
+				up = (last - 48) % 2 != 0;
+			}
+		}
+	}
+	if(up != 0)
+		q = intlstrinc(q);
+	mstr := intlstrmul(q, inc);
+	if(mstr == "0"){
+		if(shift > 0)
+			return ("0", zerosn(shift));
+		return ("0", "");
+	}
+	if(shift >= 0){
+		if(len mstr > shift){
+			ip := mstr[0:len mstr - shift];
+			fp := mstr[len mstr - shift:];
+			return (intlstrip0(ip), fp);
+		}
+		return ("0", zerosn(shift - len mstr) + mstr);
+	}
+	ip2 := mstr + zerosn(-shift);
+	return (intlstrip0(ip2), "");
+}
+
+intlsigcount(intp: string, frac: string): int
+{
+	if(intp != "0")
+		return len intp + len frac;
+	k := 0;
+	while(k < len frac && frac[k] == '0')
+		k++;
+	if(k == len frac)
+		return 1;
+	return len frac - k;
+}
+
+intlroundsig(dg: string, e: int, minsig: int, maxsig: int,
+	mode: string, neg: int): (string, string)
+{
+	if(dg == "0"){
+		if(minsig > 1)
+			return ("0", zerosn(minsig - 1));
+		return ("0", "");
+	}
+	shift := maxsig - (e + 1);
+	(ip, fp) := intlroundmag(dg, e, shift, 1, mode, neg);
+	if(ip == "0" && intlallzero(fp)){
+		if(minsig > 1)
+			return ("0", zerosn(minsig - 1));
+		return ("0", "");
+	}
+	while(len fp > 0 && fp[len fp - 1] == '0' &&
+	      intlsigcount(ip, fp) > minsig)
+		fp = fp[0:len fp - 1];
+	while(intlsigcount(ip, fp) < minsig)
+		fp += "0";
+	return (ip, fp);
+}
+
+intlroundfrac(dg: string, e: int, minf: int, maxf: int, inc: int,
+	mode: string, neg: int): (string, string)
+{
+	if(dg == "0"){
+		if(minf > 0)
+			return ("0", zerosn(minf));
+		return ("0", "");
+	}
+	(ip, fp) := intlroundmag(dg, e, maxf, inc, mode, neg);
+	while(len fp > minf && len fp > 0 && fp[len fp - 1] == '0')
+		fp = fp[0:len fp - 1];
+	while(len fp < minf)
+		fp += "0";
+	return (ip, fp);
+}
+
+intladdpart(o: ref JsRead->Obj, typ: string, val: string)
+{
+	p := ref JsRead->Obj;
+	p.nkind = OK_PLAIN;
+	setplain(p, "type", mkstr(typ));
+	setplain(p, "value", mkstr(val));
+	listpush(o, mkobj(p));
+}
+
+intlpartstr(o: ref JsRead->Obj): string
+{
+	s := "";
+	for(i := 0; i < o.nelem; i++){
+		pv := getplain(o.elems[i].o, "value");
+		if(pv.tag == JsRead->VSTR)
+			s += pv.s;
+	}
+	return s;
+}
+
+intlgroupmode(o: ref JsRead->Obj): int
+{
+	ug := intlopt(o, "useGrouping");
+	if(ug.tag == JsRead->VBOOL)
+		return ug.b != 0;
+	if(ug.tag == JsRead->VSTR){
+		if(ug.s == "min2")
+			return 2;
+		if(ug.s == "always" || ug.s == "auto")
+			return 1;
+	}
+	if(ug.tag == JsRead->VINT || ug.tag == JsRead->VNULL)
+		return 0;
+	if(intlstr(o, "notation", "standard") == "compact")
+		return 2;
+	return 1;
+}
+
+intladdinteger(o: ref JsRead->Obj, digits: string, gsep: string,
+	gmode: int): int
+{
+	if(gmode == 0 || len digits <= 3){
+		intladdpart(o, "integer", digits);
+		return 0;
+	}
+	if((gmode == 2 || gmode == 4) && len digits <= 4){
+		intladdpart(o, "integer", digits);
+		return 0;
+	}
+	# Indian grouping: last group of 3, then groups of 2
+	if(gmode == 3 || gmode == 4){
+		k := len digits - 3;
+		start := 0;
+		if(k > 0){
+			first := k % 2;
+			if(first == 0)
+				first = 2;
+			intladdpart(o, "integer", digits[0:first]);
+			pos := first;
+			while(pos < k){
+				intladdpart(o, "group", gsep);
+				intladdpart(o, "integer", digits[pos:pos+2]);
+				pos += 2;
+			}
+		}
+		intladdpart(o, "group", gsep);
+		intladdpart(o, "integer", digits[k:]);
+		return 1;
+	}
+	k := len digits % 3;
+	if(k == 0)
+		k = 3;
+	intladdpart(o, "integer", digits[0:k]);
+	pos2 := k;
+	while(pos2 < len digits){
+		intladdpart(o, "group", gsep);
+		intladdpart(o, "integer", digits[pos2:pos2+3]);
+		pos2 += 3;
+	}
+	return 1;
+}
+
+intlnumlocale(o: ref JsRead->Obj): (string, string, int)
+{
+	lang := intllang(o.tstr, 0);
+	region := intllang(o.tstr, 2);
+	fsep := ".";
+	gsep := ",";
+	gt := 0;
+	if(lang == "de" || lang == "es" || lang == "it" || lang == "pt" ||
+	   lang == "nl" || lang == "id" || lang == "vi")
+		fsep = ",";
+	if(lang == "th" || lang == "ar") {
+	}
+	if(lang == "de" || lang == "es" || lang == "it" || lang == "pt" ||
+	   lang == "nl" || lang == "id" || lang == "vi"){
+		gsep = ".";
+	}
+	if(lang == "en" && region == "IN")
+		gt = 3;
+	return (fsep, gsep, gt);
+}
+
+intlcurrencydigits(cur: string): int
+{
+	if(cur == "JPY" || cur == "KRW" || cur == "VND" || cur == "CLP" || cur == "ISK")
+		return 0;
+	return 2;
+}
+
+intlunitdisp(o: ref JsRead->Obj, unit: string, disp: string): (string, string, string)
+{
+	lang := intllang(o.tstr, 0);
+	# returns (before, space, after) around the number
+	if(unit == "percent")
+		return ("", "", "%");
+	if(unit == "kilometer-per-hour"){
+		if(disp == "long"){
+			if(lang == "de")
+				return ("", " ", "Kilometer pro Stunde");
+			if(lang == "ja")
+				return ("時速 ", " ", "キロメートル");
+			if(lang == "ko")
+				return ("시속 ", "", "킬로미터");
+			if(lang == "zh")
+				return ("每小時 ", " ", "公里");
+			return ("", " ", "kilometers per hour");
+		}
+		if(lang == "ja"){
+			if(disp == "narrow")
+				return ("", "", "km/h");
+			return ("", " ", "km/h");
+		}
+		if(lang == "zh"){
+			if(disp == "narrow")
+				return ("", "", "公里/小時");
+			return ("", " ", "公里/小時");
+		}
+		if(lang == "ko")
+			return ("", "", "km/h");
+		if(disp == "narrow"){
+			if(lang == "de")
+				return ("", " ", "km/h");
+			return ("", "", "km/h");
+		}
+		return ("", " ", "km/h");
+	}
+	if(disp == "long"){
+		out := "";
+		for(i := 0; i < len unit; i++){
+			c := unit[i:i+1];
+			if(c == "-")
+				out += " ";
+			else
+				out += c;
+		}
+		return ("", " ", out);
+	}
+	if(disp == "narrow")
+		return ("", "", unit);
+	return ("", " ", unit);
+}
+
+intlnumformatparts(o: ref JsRead->Obj, xv: JsRead->V): ref JsRead->Obj
+{
+	parts := newlist();
+	x := numval(toprim(curg, currr, xv, "number"));
+	style := intlstr(o, "style", "decimal");
+	notation := intlstr(o, "notation", "standard");
+	signDisplay := intlstr(o, "signDisplay", "auto");
+	roundingMode := intlstr(o, "roundingMode", "halfExpand");
+	priority := intlstr(o, "roundingPriority", "auto");
+	increment := intlnumopt(o, "roundingIncrement", 1);
+	minint := intlnumopt(o, "minimumIntegerDigits", 1);
+	currency := intlstr(o, "currency", "USD");
+	currencySign := intlstr(o, "currencySign", "standard");
+	currencyDisplay := intlstr(o, "currencyDisplay", "symbol");
+	unit := intlstr(o, "unit", "");
+	unitDisplay := intlstr(o, "unitDisplay", "short");
+	lang := intllang(o.tstr, 0);
+	region := intllang(o.tstr, 2);
+	(fsep, gsep, gt) := intlnumlocale(o);
+	# style scaling and fraction defaults
+	defMin := 0;
+	defMax := 3;
+	if(style == "percent")
+		x = x * 100.0;
+	else if(style == "currency"){
+		cd := intlcurrencydigits(currency);
+		defMin = cd;
+		defMax = cd;
+	}
+	minfOpt := intlopt(o, "minimumFractionDigits");
+	maxfOpt := intlopt(o, "maximumFractionDigits");
+	minf := defMin;
+	maxf := defMax;
+	if(minfOpt.tag != JsRead->VUNDEF)
+		minf = intlnumopt(o, "minimumFractionDigits", defMin);
+	if(maxfOpt.tag != JsRead->VUNDEF)
+		maxf = intlnumopt(o, "maximumFractionDigits", defMax);
+	if(minfOpt.tag != JsRead->VUNDEF && maxfOpt.tag == JsRead->VUNDEF){
+		if(defMax > minf)
+			maxf = defMax;
+		else
+			maxf = minf;
+	}
+	if(maxfOpt.tag != JsRead->VUNDEF && minfOpt.tag == JsRead->VUNDEF){
+		if(defMin < maxf)
+			minf = defMin;
+		else
+			minf = maxf;
+	}
+	if(minf > maxf)
+		minf = maxf;
+	minSopt := intlopt(o, "minimumSignificantDigits");
+	maxSopt := intlopt(o, "maximumSignificantDigits");
+	hasS := minSopt.tag != JsRead->VUNDEF || maxSopt.tag != JsRead->VUNDEF;
+	minsig := 1;
+	maxsig := 21;
+	if(minSopt.tag != JsRead->VUNDEF)
+		minsig = intlnumopt(o, "minimumSignificantDigits", 1);
+	if(maxSopt.tag != JsRead->VUNDEF)
+		maxsig = intlnumopt(o, "maximumSignificantDigits", 21);
+	if(minsig > maxsig)
+		minsig = maxsig;
+	isNan := isnanx(x);
+	isInf := isinfx(x);
+	neg := 0;
+	if(!isNan && (x < 0.0 || (x == 0.0 && 1.0 / x < 0.0)))
+		neg = 1;
+	ax := x;
+	if(neg != 0)
+		ax = -x;
+	if(!isNan && !isInf && ax == 0.0)
+		ax = 0.0;
+	isZero := 0;
+	intp := "0";
+	frac := "";
+	if(isNan || isInf){
+	}# else finite compute below
+	else{
+		(dg, e) := intldecdigits(ax);
+		useSig := 0;
+		if(hasS){
+			if(minfOpt.tag != JsRead->VUNDEF ||
+			   maxfOpt.tag != JsRead->VUNDEF){
+				if(priority == "auto")
+					useSig = 1;
+				else{
+					(sip, sfp) := intlroundsig(dg, e,
+						minsig, maxsig, roundingMode, neg);
+					(fip, ffp) := intlroundfrac(dg, e,
+						minf, maxf, increment, roundingMode, neg);
+					sigMore := maxsig - (e + 1) >= maxf;
+					pickSig := sigMore;
+					if(priority == "lessPrecision")
+						pickSig = !sigMore;
+					if(pickSig){
+						intp = sip;
+						frac = sfp;
+					}else{
+						intp = fip;
+						frac = ffp;
+					}
+					useSig = -1;
+				}
+			}else
+				useSig = 1;
+		}
+		if(useSig == 1){
+			(intp, frac) = intlroundsig(dg, e, minsig, maxsig,
+				roundingMode, neg);
+		}else if(useSig == 0){
+			(intp, frac) = intlroundfrac(dg, e, minf, maxf,
+				increment, roundingMode, neg);
+		}
+		if(intp == "0" && intlallzero(frac))
+			isZero = 1;
+	}
+	# sign decision
+	want := "";
+	if(isNan){
+		if(signDisplay == "always")
+			want = "+";
+	}else if(isInf){
+		if(neg != 0){
+			if(signDisplay == "never")
+				want = "";
+			else
+				want = "-";
+		}else if(signDisplay == "always" || signDisplay == "exceptZero")
+			want = "+";
+	}else{
+		if(signDisplay == "never")
+			want = "";
+		else if(neg != 0){
+			if(signDisplay == "auto" || signDisplay == "always")
+				want = "-";
+			else if(signDisplay == "exceptZero" ||
+			        signDisplay == "negative"){
+				if(isZero == 0)
+					want = "-";
+			}
+		}else{
+			if(signDisplay == "always")
+				want = "+";
+			else if(signDisplay == "exceptZero" && isZero == 0)
+				want = "+";
+		}
+	}
+	# currency/unit/percent setup
+	prefixCur := "";
+	suffixCur := "";
+	curBefore := 0;
+	curDisp := "";
+	useAccounting := 0;
+	if(style == "currency"){
+		if(currencyDisplay == "code" || currencyDisplay == "name")
+			curDisp = " " + currency;
+		else if(currency == "USD"){
+			if((lang == "ko" || lang == "zh") &&
+			   (region == "KR" || region == "TW"))
+				curDisp = "US$";
+			else
+				curDisp = "$";
+		}else if(currency == "EUR")
+			curDisp = "€";
+		else if(currency == "JPY")
+			curDisp = "¥";
+		else if(currency == "GBP")
+			curDisp = "£";
+		else
+			curDisp = currency;
+		if(currencySign == "accounting" && lang != "de")
+			useAccounting = 1;
+		if(lang == "de"){
+			suffixCur = " ";
+			curBefore = 0;
+		}else{
+			prefixCur = curDisp;
+			curBefore = 1;
+		}
+	}
+	# parts assembly for non-finite
+	if(isNan){
+		if(want == "+")
+			intladdpart(parts, "plusSign", "+");
+		intladdpart(parts, "nan", "NaN");
+		return parts;
+	}
+	if(isInf){
+		if(want == "-")
+			intladdpart(parts, "minusSign", "-");
+		else if(want == "+")
+			intladdpart(parts, "plusSign", "+");
+		intladdpart(parts, "infinity", "∞");
+		return parts;
+	}
+	# integer padding
+	if(len intp < minint)
+		intp = zerosn(minint - len intp) + intp;
+	# unit before text precedes the sign for some locales
+	unitBefore := "";
+	unitSpace := "";
+	unitAfter := "";
+	if(style == "unit"){
+		(unitBefore, unitSpace, unitAfter) = intlunitdisp(o, unit, unitDisplay);
+		if(unitBefore != "")
+			intladdpart(parts, "literal", unitBefore);
+	}
+	# accounting negative wraps all
+	acctOpen := 0;
+	if(useAccounting != 0 && want == "-"){
+		intladdpart(parts, "literal", "(");
+		want = "";
+		acctOpen = 1;
+	}
+	else if(want == "-")
+		intladdpart(parts, "minusSign", "-");
+	else if(want == "+")
+		intladdpart(parts, "plusSign", "+");
+	# prefix currency
+	if(style == "currency" && curBefore != 0)
+		intladdpart(parts, "currency", curDisp);
+	gmode := intlgroupmode(o);
+	if(gt == 3){
+		if(gmode == 1)
+			gmode = 3;
+		else if(gmode == 2)
+			gmode = 4;
+	}
+	intladdinteger(parts, intp, gsep, gmode);
+	if(len frac > 0){
+		intladdpart(parts, "decimal", fsep);
+		intladdpart(parts, "fraction", frac);
+	}
+	if(style == "currency" && curBefore == 0){
+		if(suffixCur != "")
+			intladdpart(parts, "literal", suffixCur);
+		intladdpart(parts, "currency", curDisp);
+	}
+	if(style == "percent")
+		intladdpart(parts, "percentSign", "%");
+	if(style == "unit"){
+		if(unitSpace != "")
+			intladdpart(parts, "literal", unitSpace);
+		if(unitAfter != "")
+			intladdpart(parts, "unit", unitAfter);
+	}
+	if(acctOpen != 0)
+		intladdpart(parts, "literal", ")");
+	return parts;
+}
+
 intlpad2(n: int): string
 {
 	return tdpad(n, 2);
@@ -19843,41 +20538,7 @@ intlresolved(o: ref JsRead->Obj): JsRead->V
 
 intlpartsnum(o: ref JsRead->Obj, xv: JsRead->V): JsRead->V
 {
-	x := numval(toprim(curg, currr, xv, "number"));
-	style := intlstr(o, "style", "decimal");
-	minf := intlnumopt(o, "minimumFractionDigits", 0);
-	maxf := intlnumopt(o, "maximumFractionDigits", 3);
-	suf := "";
-	pre := "";
-	if(style == "percent"){
-		x = x * 100.0;
-		suf = "%";
-	}else if(style == "currency"){
-		if(minf == 0) minf = 2;
-		if(maxf == 3 && intlopt(o, "maximumFractionDigits").tag == JsRead->VUNDEF)
-			maxf = 2;
-		cur := intlstr(o, "currency", "USD");
-		disp := intlstr(o, "currencyDisplay", "symbol");
-		if(disp == "code")
-			suf = " " + cur;
-		else if(cur == "USD")
-			pre = "$";
-		else if(cur == "EUR")
-			pre = "€";
-		else if(cur == "JPY")
-			pre = "¥";
-		else if(cur == "GBP")
-			pre = "£";
-		else
-			suf = " " + cur;
-	}
-	s := intlnumstr(x, minf, maxf, intlboolopt(o, "useGrouping", 1),
-		intlstr(o, "signDisplay", "auto"));
-	if(pre != "")
-		s = pre + s;
-	if(suf != "")
-		s += suf;
-	return mkstr(s);
+	return mkstr(intlpartstr(intlnumformatparts(o, xv)));
 }
 
 intlgetprop(v: JsRead->V, name: string): JsRead->V
@@ -25151,19 +25812,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			}
 			if(id == N_NF_PARTS){
 				o := intlthis(recv, IN_NF);
-				s := strval(intlpartsnum(o, argat(argv, 0)));
-				no := newlist();
-				start := 0;
-				for(i := 0; i <= len s; i++){
-					if(i == len s || s[i] == '.'){
-						if(i > start)
-							intlpushpart(no, "integer", s[start:i]);
-						if(i < len s)
-							intlpushpart(no, "decimal", ".");
-						start = i + 1;
-					}
-				}
-				return mkobj(no);
+				return mkobj(intlnumformatparts(o, argat(argv, 0)));
 			}
 			if(id == N_DTF_RANGE || id == N_DTF_RANGEPARTS){
 				o := intlthis(recv, IN_DTF);
@@ -25188,8 +25837,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				xb := numval(toprim(g, rr, bv, "number"));
 				if(isnanx(xa) || isnanx(xb))
 					errthrow(E_RANGE, "NaN argument");
-				sa := strval(intlpartsnum(o, av));
-				sb := strval(intlpartsnum(o, bv));
+				sa := intlpartstr(intlnumformatparts(o, av));
+				sb := intlpartstr(intlnumformatparts(o, bv));
 				if(id == N_NF_RANGE)
 					return mkstr(sa + " – " + sb);
 				no := newlist();
