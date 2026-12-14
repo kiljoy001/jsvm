@@ -24884,7 +24884,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		     recv.o.nkind == OK_LIST)){
 			n0 := alenv(recv);
 			for(i = 0; i < n0; i++){
-				if(!tapresent(recv, sys->sprint("%d", i)))
+				if((id == N_ARR_EVERY || id == N_ARR_SOME) &&
+				   !tapresent(recv, sys->sprint("%d", i)))
 					continue;
 				three := array[3] of JsRead->V;
 				three[0] = getindex(recv, mkint(i));
@@ -25089,7 +25090,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			res := mkbool(0);
 			n = taN;
 			for(i = 0; i < n; i++){
-				if(o.takind == 0 &&
+				# every/some use HasProperty; find/findIndex visit
+				# every index with Get
+				if((id == N_ARR_EVERY || id == N_ARR_SOME) &&
+				   (o.takind == 0 || tamethod == 0) &&
 				   !tapresent(recv, sys->sprint("%d", i)))
 					continue;
 				three := array[3] of JsRead->V;
@@ -25129,7 +25133,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				idx := k;
 				if(id == N_ARR_REDUCER)
 					idx = n - 1 - k;
-				if(o.takind == 0 &&
+				if((o.takind == 0 || tamethod == 0) &&
 				   !tapresent(recv, sys->sprint("%d", idx)))
 					continue;
 				vv9 := getindex(recv, mkint(idx));
@@ -31605,7 +31609,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			n = taN;
 			if(argv != nil && len argv >= 1)
 				for(i = 0; i < n; i++){
-					if(o.takind == 0 &&
+					if((o.takind == 0 || tamethod == 0) &&
 					   !tapresent(recv, sys->sprint("%d", i)))
 						continue;
 					three := array[3] of JsRead->V;
@@ -31618,13 +31622,13 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		N_ARR_MAP =>
 			n = taN;
 			no: JsRead->V;
-			if(o.takind != 0)
+			if(o.takind != 0 && tamethod != 0)
 				no = taspeciescreate(recv, n);
 			else
 				no = arrspeciescreate(orig, n);
 			tavalidate(recv);
 			for(i = 0; i < n; i++){
-				if(o.takind == 0 &&
+				if((o.takind == 0 || tamethod == 0) &&
 				   !tapresent(recv, sys->sprint("%d", i))){
 					if(no.tag == JsRead->VOBJ &&
 					   no.o.nkind == OK_LIST)
@@ -31825,7 +31829,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		N_ARR_FILTER =>
 			tavalidate(recv);
 			n = taN;
-			if(o.takind != 0){
+			if(o.takind != 0 && tamethod != 0){
 				kept := newlist();
 				for(i = 0; i < n; i++){
 					three := array[3] of JsRead->V;
@@ -35588,7 +35592,7 @@ arrspeciescreate(recv: JsRead->V, n: int): JsRead->V
 	# ArraySpeciesCreate is only consulted when the receiver IsArray
 	isarr := 0;
 	if(recv.tag == JsRead->VOBJ){
-		if(recv.o.nkind == OK_LIST)
+		if(recv.o.nkind == OK_LIST && recv.o.takind == 0)
 			isarr = 1;
 		else if(recv.o.nkind == OK_PROXY){
 			tv := recv.o.pval;
