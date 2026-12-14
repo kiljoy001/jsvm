@@ -30007,6 +30007,22 @@ intlformatdate(o: ref JsRead->Obj, dv: JsRead->V): string
 				out += " " + sys->sprint("%d", d);
 			if(ys != "")
 				out += ", " + ystr;
+		}else if(intllang(o.tstr, 0) == "de"){
+			if(das != ""){
+				if(das == "2-digit")
+					out += intlpad2(d);
+				else
+					out += sys->sprint("%d", d);
+				if(mos != "" || ys != "")
+					out += ".";
+			}
+			if(mos != ""){
+				out += intlcalmonthstr(cal, cy, mo, mos);
+				if(ys != "")
+					out += ".";
+			}
+			if(ys != "")
+				out += ystr;
 		}else{
 			if(mos != ""){
 				out += intlcalmonthstr(cal, cy, mo, mos);

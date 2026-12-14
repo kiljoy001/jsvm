@@ -23,6 +23,8 @@ Tok: adt {
 	rv:	real;
 	iv:	int;
 	nl:	int;
+	p0:	int;
+	p1:	int;
 };
 
 # ---------------- AST ----------------
@@ -47,6 +49,7 @@ Node: adt {
 	kids:	array of ref Node;
 	n:	int;
 	paren:	int;
+	src:	string;
 };
 
 F_GEN: con 16r1000;
@@ -118,6 +121,8 @@ ntmpl: int;
 tp: int;
 perr: string;
 srcs: string;
+lexp0: int;
+lexp1: int;
 # capabilities inherited by eval code: 0x40 new.target, 0x80 super(),
 # 0x100 super.prop, 0x200 arguments
 evallow: int;
@@ -183,6 +188,8 @@ puttok(k: int, s: string, iv: int, rv: real, nl: int)
 	na[ntok].iv = iv;
 	na[ntok].rv = rv;
 	na[ntok].nl = nl;
+	na[ntok].p0 = lexp0;
+	na[ntok].p1 = lexp1;
 	toks = na;
 	ntok++;
 }
@@ -401,6 +408,7 @@ lex(src: string): string
 			i += 2;
 			continue;
 		}
+		lexp0 = i;
 		if(c == '/' && regexallowed() != 0){
 			i++;
 			body := "";
@@ -452,6 +460,7 @@ lex(src: string): string
 				fl = fl | bit;
 				i++;
 			}
+			lexp1 = i;
 			puttok(TK_REG, body, fl, 0.0, nl);
 			nl = 0;
 			continue;
@@ -510,6 +519,7 @@ lex(src: string): string
 			}
 			if(name == "")
 				return "SyntaxError: invalid identifier";
+			lexp1 = i;
 			puttok(TK_ID, name, 0, 0.0, nl);
 			nl = 0;
 			continue;
@@ -567,11 +577,13 @@ lex(src: string): string
 			txt := src[st:i];
 			if(i < n && src[i] == 'n'){
 				i++;
+				lexp1 = i;
 				puttok(TK_BIG, txt, 0, 0.0, nl);
 				nl = 0;
 				continue;
 			}
 			(iv, rv) := numvaltxt(txt, ishex);
+			lexp1 = i;
 			puttok(TK_NUM, txt, iv, rv, nl);
 			nl = 0;
 			continue;
@@ -690,6 +702,7 @@ lex(src: string): string
 			if(i >= n)
 				return "SyntaxError: unterminated string literal";
 			i++;
+			lexp1 = i;
 			puttok(TK_STR, out, octf, 0.0, nl);
 			nl = 0;
 			continue;
@@ -699,6 +712,7 @@ lex(src: string): string
 			if(terr != "")
 				return terr;
 			i = tni;
+			lexp1 = i;
 			puttok(TK_TMPL, tout, tknd, 0.0, nl);
 			nl = 0;
 			if(tknd != 0)
@@ -712,6 +726,7 @@ lex(src: string): string
 			if(terr != "")
 				return terr;
 			i = tni;
+			lexp1 = i;
 			puttok(TK_TMPL, tout, 2 + tknd, 0.0, nl);
 			nl = 0;
 			if(tknd != 0)
@@ -761,6 +776,7 @@ lex(src: string): string
 						piv = bt[nbt];
 					}
 				}
+				lexp1 = i + len pl[pi];
 				puttok(TK_PUNC, pl[pi], piv, 0.0, nl);
 				if(ntmpl > 0){
 					if(pl[pi] == "{")
@@ -781,6 +797,8 @@ lex(src: string): string
 		}
 		return sys->sprint("unexpected character %d at %d", c, i);
 	}
+	lexp0 = i;
+	lexp1 = i;
 	puttok(TK_EOF, "", 0, 0.0, nl);
 	return "";
 }
@@ -1018,11 +1036,11 @@ parseStatement(): ref Node
 		      (toks[tp+1].s == "[" || toks[tp+1].s == "{")))))
 			return parseVar(t.s);
 		if(t.s == "function")
-			return parseFunctionDecl();
+			return parseFunctionDecl(0);
 		if(t.s == "async" && tp + 1 < ntok &&
 		   toks[tp+1].s == "function"){
 			tp++;
-			ad := parseFunctionDecl();
+			ad := parseFunctionDecl(1);
 			if(ad != nil && ad.a != nil)
 				ad.a.iv = ad.a.iv | F_ASYNC;
 			return ad;
@@ -1116,6 +1134,9 @@ parseVar(kind: string): ref Node
 
 parseFunctionExpr(asyncf: int): ref Node
 {
+	start0 := toks[tp].p0;
+	if(asyncf != 0 && tp > 0)
+		start0 = toks[tp-1].p0;
 	tp++;
 	gen := 0;
 	if(punc("*")){
@@ -1154,6 +1175,9 @@ parseFunctionExpr(asyncf: int): ref Node
 	n.kids = params;
 	n.n = len params;
 	n.a = body;
+	if(tp > 0 && tp - 1 < len toks &&
+	   start0 <= toks[tp-1].p1)
+		n.src = srcs[start0:toks[tp-1].p1];
 	if(name != "")
 		n.iv = n.iv | F_NAMEDEXPR;
 	if(gen != 0)
@@ -1163,8 +1187,11 @@ parseFunctionExpr(asyncf: int): ref Node
 	return n;
 }
 
-parseFunctionDecl(): ref Node
+parseFunctionDecl(asyncf: int): ref Node
 {
+	start0 := toks[tp].p0;
+	if(asyncf != 0 && tp > 0)
+		start0 = toks[tp-1].p0;
 	tp++;
 	gen := 0;
 	if(punc("*")){
@@ -1195,6 +1222,9 @@ parseFunctionDecl(): ref Node
 	fnode.kids = params;
 	fnode.n = len params;
 	fnode.a = body;
+	if(tp > 0 && tp - 1 < len toks &&
+	   start0 <= toks[tp-1].p1)
+		fnode.src = srcs[start0:toks[tp-1].p1];
 	if(gen != 0)
 		fnode.iv = fnode.iv | F_GEN;
 	d := mknode(NK_FUNCDECL);
@@ -6541,6 +6571,8 @@ genFunc(c: ref CC, n: ref Node): JsRead->V
 	if(n.k == NK_ARROW)
 		nm0 = "";
 	f := buildfunc(fc, nm0);
+	if(n.src != "")
+		f.source = n.src;
 	f.ndef = flen;
 	if(isarrow != 0 && (oldev & 16r40) != 0)
 		f.flags = f.flags | (1 << 6);
