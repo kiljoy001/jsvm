@@ -24339,7 +24339,23 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			thv := argat(argv, 2);
 			no = newlist();
 			itar := 0;
-			if(x.tag == JsRead->VOBJ && x.o.nkind == OK_LIST){
+			# a constructor this value is run before the iterator is
+			# even looked up, so its errors come first
+			isctor := !(recv.tag == VNATIVE &&
+				recv.b == N_ARRAY_CTOR) &&
+				(recv.tag == JsRead->VFUNC ||
+				 recv.tag == VNATIVE ||
+				 (recv.tag == JsRead->VOBJ &&
+				  (recv.o.nkind == OK_BOUND ||
+				   recv.o.nkind == OK_PROXY)));
+			apre: JsRead->V;
+			apre = mkundef();
+			if(isctor != 0)
+				apre = constructv(g, rr, recv, mkundef(), nil);
+			lastit: JsRead->V;
+			lastit = mkundef();
+			if(x.tag == JsRead->VOBJ && x.o.nkind == OK_LIST &&
+			   isctor == 0){
 				# elements are read one at a time: the mapper may
 				# change the ones that follow
 				for(i = 0; i < x.o.nelem; i++){
@@ -24369,7 +24385,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				if(getmeth(iv) != 0){
 					itar = 1;
 					it := callv(g, rr, iv, x, nil);
+					lastit = it;
 					nv := getprop(it, "next");
+					# an abrupt completion closes the iterator
+					{
 					for(;;){
 						res := callv(g, rr, nv, it, nil);
 						if(truthy(getprop(res, "done")))
@@ -24382,6 +24401,11 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 							v = callv(g, rr, mf, thv, two);
 						}
 						listpush(no, v);
+					}
+					} exception ex9 {
+					"*" =>
+						iterclosequiet(it);
+						raise ex9;
 					}
 				}else{
 					n := int numval(getprop(x, "length"));
@@ -24407,15 +24431,29 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				av := array[1] of JsRead->V;
 				av[0] = mkint(no.nelem);
 				av2 := mkundef();
-				if(itar != 0)
-					av2 = constructv(g, rr, recv,
-						mkundef(), nil);
-				else
-					av2 = constructv(g, rr, recv,
-						mkundef(), av);
+				if(itar != 0){
+					av2 = apre;
+					# an abrupt completion closes the iterator
+					{
+					for(i = 0; i < no.nelem; i++)
+						cset(av2, i, no.elems[i]);
+					setprop(av2, "length",
+						mkint(no.nelem));
+					if(setok == 0)
+						typethrow("Cannot assign to read only property");
+					} exception exa {
+					"*" =>
+						iterclosequiet(lastit);
+						raise exa;
+					}
+					return av2;
+				}
+				av2 = constructv(g, rr, recv, mkundef(), av);
 				for(i = 0; i < no.nelem; i++)
 					cset(av2, i, no.elems[i]);
 				setprop(av2, "length", mkint(no.nelem));
+				if(setok == 0)
+					typethrow("Cannot assign to read only property");
 				return av2;
 			}
 			return mkobj(no);
