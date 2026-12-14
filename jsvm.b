@@ -14679,46 +14679,66 @@ tdaszdt(v: JsRead->V, zone0: string): ref JsRead->Obj
 		return o;
 	}
 	if(v.tag == JsRead->VOBJ){
-		ev := getprop(v, "epochNanoseconds");
-		if(ev.tag == JsRead->VBIG){
-			tdcheckcal(getprop(v, "calendar"));
-			zv := getprop(v, "timeZone");
-			if(zv.tag != JsRead->VSTR)
-				typethrow("timeZone must be a string");
-			if(zv.s == "")
-				errthrow(E_RANGE, "invalid time zone");
-			zid1 := tdtzid(zv);
-			(esec, ensec) := v2ep(ev);
-			tdvalidsec(esec);
-			o := tdnew(TD_ZDT);
-			o.tsec = esec; o.tnsec = ensec;
-			o.tstr = zid1;
-			ccb1 := tdcalinput(v);
-			if(ccb1 != "" && ccb1 != "iso8601")
-				o.boxed = ccb1;
-			tdzdt_fill(o);
-			return o;
+		# ToTemporalZonedDateTime reads the fields, never an
+		# epochNanoseconds property (no test bag has one)
+		# PrepareTemporalFields: one read per field, alphabetical order
+		tmpz := ref JsRead->Obj;
+		tmpz.nkind = OK_PLAIN;
+		calv := getprop(v, "calendar");
+		tdcheckcal(calv);
+		cal0z := "iso8601";
+		if(calv.tag == JsRead->VSTR)
+			cal0z = tdcalcanon(calv.s);
+		else if(calv.tag == JsRead->VOBJ)
+			cal0z = tdcalv(calv.o);
+		if(calv.tag != JsRead->VUNDEF)
+			setplain(tmpz, "calendar", calv);
+		fz := array[] of {"day", "hour", "microsecond",
+			"millisecond", "minute", "month", "monthCode",
+			"nanosecond", "offset", "second", "timeZone",
+			"year"};
+		for(fi := 0; fi < len fz; fi++){
+			fv := getprop(v, fz[fi]);
+			if(fv.tag == JsRead->VUNDEF)
+				continue;
+			if(fz[fi] == "monthCode")
+				setplain(tmpz, "monthCode",
+					mkstr(tdmcodestr(fv)));
+			else if(fz[fi] == "offset"){
+				ovx := fv;
+				if(ovx.tag == JsRead->VOBJ ||
+				   ovx.tag == JsRead->VFUNC ||
+				   ovx.tag == VNATIVE)
+					ovx = toprim(curg, currr, ovx,
+						"string");
+				if(ovx.tag != JsRead->VSTR)
+					typethrow("offset must be a string");
+				setplain(tmpz, "offset", ovx);
+			}else if(fz[fi] == "timeZone")
+				setplain(tmpz, "timeZone", fv);
+			else
+				setplain(tmpz, fz[fi], mkint(tdint(fv)));
 		}
-		tdcheckcal(getprop(v, "calendar"));
-		zv := getprop(v, "timeZone");
+		if(tdhascaleras(cal0z) != 0){
+			ev2 := getprop(v, "era");
+			if(ev2.tag != JsRead->VUNDEF)
+				setplain(tmpz, "era", ev2);
+			eyv2 := getprop(v, "eraYear");
+			if(eyv2.tag != JsRead->VUNDEF)
+				setplain(tmpz, "eraYear", mkint(tdint(eyv2)));
+		}
+		zv := getprop(mkobj(tmpz), "timeZone");
 		if(zv.tag != JsRead->VSTR)
 			typethrow("timeZone must be a string");
 		if(zv.s == "")
 			errthrow(E_RANGE, "invalid time zone");
 		zone := tdtzid(zv);
-		offv := getprop(v, "offset");
+		offv := getprop(mkobj(tmpz), "offset");
 		if(offv.tag != JsRead->VUNDEF){
-			if(offv.tag == JsRead->VOBJ ||
-			   offv.tag == JsRead->VFUNC ||
-			   offv.tag == VNATIVE)
-				offv = mkstr(strval(toprim(curg, currr, offv,
-					"string")));
-			else if(offv.tag != JsRead->VSTR)
-				typethrow("offset must be a string");
 			if(tdvalidoff(offv.s) == 0)
 				errthrow(E_RANGE, "invalid offset");
 		}
-		p := tdaspdt(v);
+		p := tdaspdt(mkobj(tmpz));
 		(lsec2, lnsec2) := tdmkep(daysfrom(p.ty, p.tm, p.td),
 			p.th, p.tmi, p.ts, p.tms, p.tus, p.tns, 0);
 		(esec2, off2) := tzutc(zone, lsec2);
@@ -14736,7 +14756,7 @@ tdaszdt(v: JsRead->V, zone0: string): ref JsRead->Obj
 		o := tdnew(TD_ZDT);
 		o.tsec = esec2; o.tnsec = ensec2;
 		o.tstr = zone;
-		ccb2 := tdcalinput(v);
+		ccb2 := cal0z;
 		if(ccb2 != "" && ccb2 != "iso8601")
 			o.boxed = ccb2;
 		tdzdt_fill(o);
