@@ -5601,8 +5601,18 @@ getproprecv(p: ref JsRead->Obj, recv: JsRead->V, name: string): JsRead->V
 		return pv;
 	}
 	if(p.nkind == OK_LIST){
-		if(p.takind != 0)
+		if(p.takind != 0){
+			if(name == "length" || name == "byteLength" ||
+			   name == "byteOffset" || name == "buffer" ||
+			   name == "@@toStringTag"){
+				if(recv.tag == JsRead->VOBJ &&
+				   recv.o.nkind == OK_LIST &&
+				   recv.o.takind != 0)
+					return getprop(recv, name);
+				typethrow("not a typed array");
+			}
 			return getprop(mkobj(p), name);
+		}
 		if(name == "length")
 			return getprop(mkobj(p), name);
 		ni := arrayname(name);
@@ -7322,7 +7332,7 @@ getprop(v: JsRead->V, name: string): JsRead->V
 					if(q.nkind == OK_PROXY)
 						return proxy_get_recv(mkobj(q),
 							v, name);
-					pp2 := getprop(mkobj(q), name);
+					pp2 := getproprecv(q, v, name);
 					if(pp2.tag != JsRead->VUNDEF)
 						return pp2;
 					q = q.proto;
@@ -23572,7 +23582,7 @@ protochainget(q0: ref JsRead->Obj, name: string, recv: JsRead->V): JsRead->V
 			if(q.nkind == OK_PROXY)
 				return proxy_get_recv(mkobj(q), recv,
 					name);
-			pp2 := getprop(mkobj(q), name);
+			pp2 := getproprecv(q, recv, name);
 			if(pp2.tag != JsRead->VUNDEF)
 				return pp2;
 			q = q.proto;
@@ -54555,6 +54565,26 @@ vrefget(fr: ref Frame, i: int): JsRead->V
 	return v;
 }
 
+qjslocput(fr: ref Frame, slot: int, v: JsRead->V)
+{
+	locset(fr, slot, v);
+	if(fr.f == nil || fisqjs(fr.f) == 0 ||
+	   (fr.f.jsmode & 1) != 0)
+		return;
+	idx := fr.f.nargs + slot;
+	if(idx < 0 || idx >= len fr.f.locals)
+		return;
+	ld := fr.f.locals[idx];
+	if((ld.flags & 16r3f) != 16r21 || ld.level == 0)
+		return;
+	for(j := fr.f.nargs; j < len fr.f.locals; j++){
+		od := fr.f.locals[j];
+		if(od.name == ld.name && od.level == 0 &&
+		   (od.flags & 16r1f) == 0)
+			locset(fr, j - fr.f.nargs, v);
+	}
+}
+
 vrefset(fr: ref Frame, i: int, v: JsRead->V)
 {
 	if(fr.env == nil || i < 0 || i >= len fr.env || fr.env[i] == nil)
@@ -56206,9 +56236,9 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 		K_GET_LOC0 or K_GET_LOC1 or K_GET_LOC2 or K_GET_LOC3 =>
 			pushv(fr, locget(fr, kind[op] - K_GET_LOC0));
 		K_PUT_LOC0 or K_PUT_LOC1 or K_PUT_LOC2 or K_PUT_LOC3 =>
-			locset(fr, kind[op] - K_PUT_LOC0, popv(fr));
+			qjslocput(fr, kind[op] - K_PUT_LOC0, popv(fr));
 		K_SET_LOC0 or K_SET_LOC1 or K_SET_LOC2 or K_SET_LOC3 =>
-			locset(fr, kind[op] - K_SET_LOC0, topv(fr));
+			qjslocput(fr, kind[op] - K_SET_LOC0, topv(fr));
 		K_GET_LOC_CHECK =>
 			lv := locget(fr, op16(fr.f.code, fr.pc));
 			fr.pc += 2;
@@ -56219,7 +56249,7 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			pushv(fr, locget(fr, op16(fr.f.code, fr.pc)));
 			fr.pc += 2;
 		K_PUT_LOC =>
-			locset(fr, op16(fr.f.code, fr.pc), popv(fr));
+			qjslocput(fr, op16(fr.f.code, fr.pc), popv(fr));
 			fr.pc += 2;
 		K_PUT_LOC_CHECK =>
 			li2 := op16(fr.f.code, fr.pc);
@@ -56235,7 +56265,7 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				fr.cells[ci] = nil;
 			}
 		K_SET_LOC =>
-			locset(fr, op16(fr.f.code, fr.pc), topv(fr));
+			qjslocput(fr, op16(fr.f.code, fr.pc), topv(fr));
 			fr.pc += 2;
 		K_GET_ARG0 or K_GET_ARG1 or K_GET_ARG2 or K_GET_ARG3 =>
 			pushv(fr, argget(fr, kind[op] - K_GET_ARG0));
@@ -56617,10 +56647,10 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			pushv(fr, locget(fr, int fr.f.code[fr.pc]));
 			fr.pc++;
 		K_PUT_LOC8 =>
-			locset(fr, int fr.f.code[fr.pc], popv(fr));
+			qjslocput(fr, int fr.f.code[fr.pc], popv(fr));
 			fr.pc++;
 		K_SET_LOC8 =>
-			locset(fr, int fr.f.code[fr.pc], topv(fr));
+			qjslocput(fr, int fr.f.code[fr.pc], topv(fr));
 			fr.pc++;
 		K_OBJECT =>
 			o := ref JsRead->Obj;
