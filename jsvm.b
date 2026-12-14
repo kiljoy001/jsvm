@@ -1692,6 +1692,65 @@ arrsetindex(recv: JsRead->V, key: JsRead->V, val: JsRead->V)
 		typethrow("Cannot assign property");
 }
 
+arr_cmp_el(g: ref G, rr: ref JsRead->R, x: JsRead->V, y: JsRead->V,
+	cmp: JsRead->V): int
+{
+	if(x.tag == JsRead->VUNDEF && y.tag == JsRead->VUNDEF)
+		return 0;
+	if(x.tag == JsRead->VUNDEF)
+		return 1;
+	if(y.tag == JsRead->VUNDEF)
+		return -1;
+	if(cmp.tag == JsRead->VFUNC || cmp.tag == VNATIVE){
+		two := array[2] of JsRead->V;
+		two[0] = x;
+		two[1] = y;
+		cv := callv(g, rr, cmp, mkundef(), two);
+		z := numval(toprim(g, rr, cv, "number"));
+		if(isnanx(z) || z == 0.0)
+			return 0;
+		if(z < 0.0)
+			return -1;
+		return 1;
+	}
+	return strcmp2(strval(toprim(g, rr, x, "string")),
+		strval(toprim(g, rr, y, "string")));
+}
+
+# spec Array.prototype.sort collection, stable sort and write-back
+arr_sort_generic(g: ref G, rr: ref JsRead->R, recv: JsRead->V,
+	len0: int, cmp: JsRead->V): JsRead->V
+{
+	i: int;
+	j: int;
+	ic: int;
+	sv := newlist();
+	for(i = 0; i < len0; i++){
+		if(hasprop(recv, sys->sprint("%d", i), 0) == 0)
+			continue;
+		listpush(sv, getindex(recv, mkint(i)));
+	}
+	for(i = 1; i < sv.nelem; i++){
+		v := sv.elems[i];
+		j = i - 1;
+		while(j >= 0){
+			c := arr_cmp_el(g, rr, sv.elems[j], v, cmp);
+			if(c <= 0)
+				break;
+			sv.elems[j+1] = sv.elems[j];
+			j--;
+		}
+		sv.elems[j+1] = v;
+	}
+	ic = sv.nelem;
+	for(i = 0; i < ic; i++)
+		arrsetindex(recv, mkint(i), sv.elems[i]);
+	for(i = ic; i < len0; i++)
+		if(delprop(recv, mkstr(sys->sprint("%d", i))) == 0)
+			typethrow("Cannot delete property");
+	return recv;
+}
+
 # Array mutators on generic array-like objects (plain objects)
 ismut(id: int): int
 {
@@ -1865,54 +1924,7 @@ array_mutator(id: int, recv: JsRead->V, argv: array of JsRead->V): JsRead->V
 			cmp = argv[0];
 		if(cmp.tag != JsRead->VUNDEF && !callable(cmp))
 			typethrow("comparator is not a function");
-		vals := newlist();
-		ucv := 0;
-		for(i = 0; i < n; i++){
-			if(!tapresent(recv, sys->sprint("%d", i)))
-				continue;
-			vv0 := getindex(recv, mkint(i));
-			if(vv0.tag == JsRead->VUNDEF){
-				ucv++;
-				continue;
-			}
-			listpush(vals, vv0);
-		}
-		for(i = 1; i < vals.nelem; i++){
-			v := vals.elems[i];
-			j := i - 1;
-			while(j >= 0){
-				c := 0;
-				if(cmp.tag == JsRead->VFUNC ||
-				   cmp.tag == VNATIVE){
-					two := array[2] of JsRead->V;
-					two[0] = vals.elems[j];
-					two[1] = v;
-					c = int numval(callv(curg,
-						currr, cmp, mkundef(),
-						two));
-				}else
-					c = strcmp2(strval(toprim(curg,
-						currr, vals.elems[j],
-						"string")),
-						strval(toprim(curg,
-						currr, v, "string")));
-				if(c <= 0)
-					break;
-				vals.elems[j+1] = vals.elems[j];
-				j--;
-			}
-			vals.elems[j+1] = v;
-		}
-		for(i = 0; i < n; i++){
-			if(i < vals.nelem)
-				arrsetindex(recv, mkint(i), vals.elems[i]);
-			else if(i < vals.nelem + ucv)
-				arrsetindex(recv, mkint(i), mkundef());
-			else if(delprop(recv, mkstr(
-			   sys->sprint("%d", i))) == 0)
-				typethrow("Cannot delete property");
-		}
-		return recv;
+		return arr_sort_generic(curg, currr, recv, n, cmp);
 	}
 	if(id == N_ARR_SPLICE){
 		st := tointarg(argat(argv, 0), 0);
@@ -40299,7 +40311,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		   argv[0].tag != JsRead->VUNDEF && !callable(argv[0]))
 			typethrow("comparator is not a function");
 		if(recv.tag == JsRead->VOBJ &&
-		   recv.o.nkind != OK_LIST && ismut(id))
+		   recv.o.nkind != OK_LIST &&
+		   recv.o.nkind != OK_SYMBOL && ismut(id))
 			return array_mutator(id, recv, argv);
 		orig := recv;
 		if(id == N_ARR_REVERSE &&
@@ -40436,7 +40449,12 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		# map/filter/slice/concat validate via arrspeciescreate below;
 		# checking here would read @@species twice
 		if(!(recv.tag == JsRead->VOBJ && recv.o.nkind == OK_LIST)){
-			if(recv.tag == JsRead->VBOOL ||
+			if(recv.tag == JsRead->VOBJ &&
+			   recv.o.nkind == OK_SYMBOL){
+				bxs := mkboxprim(recv);
+				recv = mkobj(materialize(bxs));
+				orig = bxs;
+			}else if(recv.tag == JsRead->VBOOL ||
 			   recv.tag == JsRead->VINT ||
 			   recv.tag == JsRead->VREAL ||
 			   recv.tag == JsRead->VBIG){
@@ -40634,7 +40652,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(cmp.tag != JsRead->VUNDEF && !callable(cmp))
 				typethrow("comparator is not a function");
 			j: int;
-			if(o.takind != 0 && tamethod != 0){
+			if(o.takind != 0){
 				lens := talen(o);
 				svt := newlist();
 				for(i := 0; i < lens; i++)
@@ -40643,9 +40661,15 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					vt := svt.elems[i];
 					j = i - 1;
 					while(j >= 0){
-						c := tasortcmp(o.takind,
-							svt.elems[j], vt,
-							cmp, g, rr);
+						c := 0;
+						if(tamethod != 0)
+							c = tasortcmp(o.takind,
+								svt.elems[j], vt,
+								cmp, g, rr);
+						else
+							c = arr_cmp_el(g, rr,
+								svt.elems[j], vt,
+								cmp);
 						if(c <= 0)
 							break;
 						svt.elems[j+1] =
@@ -40654,76 +40678,12 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					}
 					svt.elems[j+1] = vt;
 				}
-				for(i = 0; i < svt.nelem; i++)
+				for(i = 0; i < lens && i < svt.nelem; i++)
 					taset1(o, i, svt.elems[i]);
 				return orig;
 			}
 			len0 := o.nelem;
-			sv := newlist();
-			uc := 0;
-			# read every present element exactly once (getters run here)
-			for(i = 0; i < len0; i++){
-				if(!arrhasidx(o, i))
-					continue;
-				v0 := getindex(recv, mkint(i));
-				if(v0.tag == JsRead->VUNDEF){
-					uc++;
-					continue;
-				}
-				listpush(sv, v0);
-			}
-			for(i = 1; i < sv.nelem; i++){
-				v := sv.elems[i];
-				j = i - 1;
-				while(j >= 0){
-					c := 0;
-					if(cmp.tag == JsRead->VFUNC){
-						two := array[2] of JsRead->V;
-						two[0] = sv.elems[j];
-						two[1] = v;
-						c = int numval(callv(g, rr, cmp,
-							mkundef(), two));
-					}else{
-						c = strcmp2(strval(toprim(g,
-							rr, sv.elems[j],
-							"string")),
-							strval(toprim(g, rr, v,
-							"string")));
-					}
-					if(c <= 0)
-						break;
-					sv.elems[j+1] = sv.elems[j];
-					j--;
-				}
-				sv.elems[j+1] = v;
-			}
-			# a getter may have shortened the array: writes extend it again
-			ensure_len(o, len0);
-			for(i = 0; i < len0; i++){
-				if(i < sv.nelem){
-					ek := elemkey(i);
-					if(hasplain(o, ek) &&
-					   (pfget(o, ek) &
-					    (P_NONCONF | P_NONWRITE)) ==
-					   (P_NONCONF | P_NONWRITE))
-						typethrow("Cannot redefine property");
-					o.elems[i] = sv.elems[i];
-					# a sealed array keeps its elements as plain
-					# properties: keep the shadowing entry in step
-					if(hasplain(o, ek))
-						setplain(o, ek, sv.elems[i]);
-					delprop(mkobj(o), mkstr(holekey(i)));
-				}else if(i < sv.nelem + uc){
-					o.elems[i] = mkundef();
-					delprop(mkobj(o), mkstr(elemkey(i)));
-					delprop(mkobj(o), mkstr(holekey(i)));
-				}else{
-					o.elems[i] = mkundef();
-					delprop(mkobj(o), mkstr(elemkey(i)));
-					setplain(o, holekey(i), mkbool(1));
-				}
-			}
-			tasynco(o);
+			arr_sort_generic(g, rr, recv, len0, cmp);
 			return orig;
 		N_ARR_REVERSE =>
 			j: int;
@@ -49727,7 +49687,10 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 						av.o.takind == TA_INT8 + (ct.b - N_TA_INT8);
 				else if(ct.b == N_SYMBOL)
 					yes = av.tag == JsRead->VOBJ &&
-						av.o.nkind == OK_SYMBOL;
+						(av.o.nkind == OK_SYMBOL ||
+						 (av.o.nkind == OK_BOX &&
+						  av.o.pval.tag == JsRead->VOBJ &&
+						  av.o.pval.o.nkind == OK_SYMBOL));
 				else if(ct.b == N_BIGINT_CTOR)
 					yes = av.tag == JsRead->VBIG ||
 						(av.tag == JsRead->VOBJ &&
