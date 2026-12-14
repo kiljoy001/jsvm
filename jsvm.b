@@ -7283,6 +7283,320 @@ b64decode(s: string, url: int, chunk: string): (array of int, int)
 	return (out[0:n], i);
 }
 
+isb64space(c: int): int
+{
+	return c == 32 || c == 9 || c == 10 || c == 12 || c == 13;
+}
+
+frombase64p(s: string, url: int, handling: int, maxlen: int,
+	out: array of int): (int, int, int)
+{
+	if(maxlen == 0)
+		return (0, 0, 0);
+	n := 0;
+	i := 0;
+	ls := len s;
+	while(i < ls){
+		start := i;
+		chunk := array[4] of int;
+		clen := 0;
+		while(i < ls && clen < 4){
+			c := int s[i];
+			i++;
+			if(isb64space(c) != 0)
+				continue;
+			if(c == '='){
+				chunk[clen] = c;
+				clen++;
+				continue;
+			}
+			if(b64val(c, url) < 0)
+				return (n, start, 1);
+			chunk[clen] = c;
+			clen++;
+		}
+		if(clen == 0)
+			break;
+		if(clen < 4){
+			if(clen >= 1 && chunk[0] == '=')
+				return (n, start, 1);
+			if(clen >= 2 && chunk[1] == '=')
+				return (n, start, 1);
+			if(handling == 2)
+				return (n, start, 0);
+			if(handling == 1)
+				return (n, start, 1);
+			# loose: decode unpadded partial chunk
+			if(clen == 1 || (clen == 3 && chunk[2] == '='))
+				return (n, start, 1);
+			v0 := b64val(chunk[0], url);
+			v1 := b64val(chunk[1], url);
+			need := 1;
+			if(clen == 3)
+				need = 2;
+			if(n + need > maxlen)
+				return (n, start, 0);
+			out[n] = v0 * 4 + (v1 >> 4);
+			n++;
+			if(clen == 3){
+				v2 := b64val(chunk[2], url);
+				out[n] = ((v1 & 15) << 4) | (v2 >> 2);
+				n++;
+			}
+			return (n, i, 0);
+		}
+		if(chunk[0] == '=' || chunk[1] == '=')
+			return (n, start, 1);
+		if(chunk[2] == '=' || chunk[3] == '='){
+			if(chunk[2] == '=' && chunk[3] != '=')
+				return (n, start, 1);
+			v0 := b64val(chunk[0], url);
+			v1 := b64val(chunk[1], url);
+			if(v0 < 0 || v1 < 0)
+				return (n, start, 1);
+			need := 1;
+			v2 := 0;
+			if(chunk[2] != '='){
+				v2 = b64val(chunk[2], url);
+				if(v2 < 0)
+					return (n, start, 1);
+				need = 2;
+				if(handling == 1 &&
+				   ((v1 & 15) != 0 || (v2 & 3) != 0))
+					return (n, start, 1);
+			}else if(handling == 1 && (v1 & 15) != 0)
+				return (n, start, 1);
+			# any non-whitespace after padding is an error
+			while(i < ls && isb64space(int s[i]) != 0)
+				i++;
+			if(i < ls)
+				return (n, start, 1);
+			if(n + need > maxlen)
+				return (n, start, 0);
+			out[n] = v0 * 4 + (v1 >> 4);
+			n++;
+			if(need == 2){
+				out[n] = ((v1 & 15) << 4) | (v2 >> 2);
+				n++;
+			}
+			return (n, ls, 0);
+		}
+		v0 := b64val(chunk[0], url);
+		v1 := b64val(chunk[1], url);
+		v2 := b64val(chunk[2], url);
+		v3 := b64val(chunk[3], url);
+		if(v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0)
+			return (n, start, 1);
+		if(n + 3 > maxlen)
+			return (n, start, 0);
+		out[n] = v0 * 4 + (v1 >> 4);
+		out[n+1] = ((v1 & 15) << 4) | (v2 >> 2);
+		out[n+2] = ((v2 & 3) << 6) | v3;
+		n += 3;
+		if(n >= maxlen)
+			return (n, i, 0);
+	}
+	return (n, i, 0);
+}
+
+u8brand(recv: JsRead->V): ref JsRead->Obj
+{
+	if(recv.tag != JsRead->VOBJ || recv.o.nkind != OK_LIST ||
+	   recv.o.takind != TA_UINT8)
+		typethrow("Receiver is not a Uint8Array");
+	return recv.o;
+}
+
+u8checkbuf(o: ref JsRead->Obj)
+{
+	tasync(o);
+	if(o.pval.tag == JsRead->VOBJ &&
+	   o.pval.o.nkind == OK_ABUF){
+		if(o.pval.o.tstr == "detached")
+			typethrow("ArrayBuffer is detached");
+		if(o.off + o.nelem * tabytes(o.takind) > o.pval.o.off)
+			typethrow("typed array is out of bounds");
+	}
+}
+
+b64opts(ov: JsRead->V): (int, int)
+{
+	url := 0;
+	handling := 0;
+	if(ov.tag == JsRead->VUNDEF)
+		return (0, 0);
+	if((ov.tag != JsRead->VOBJ && ov.tag != JsRead->VFUNC &&
+	    ov.tag != VNATIVE) ||
+	   (ov.tag == JsRead->VOBJ && ov.o.nkind == OK_SYMBOL))
+		typethrow("options must be an object");
+	av := getprop(ov, "alphabet");
+	if(av.tag != JsRead->VUNDEF){
+		if(av.tag != JsRead->VSTR)
+			typethrow("invalid alphabet");
+		if(av.s == "base64url")
+			url = 1;
+		else if(av.s != "base64")
+			typethrow("invalid alphabet");
+	}
+	lv := getprop(ov, "lastChunkHandling");
+	if(lv.tag != JsRead->VUNDEF){
+		if(lv.tag != JsRead->VSTR)
+			typethrow("invalid lastChunkHandling");
+		if(lv.s == "strict")
+			handling = 1;
+		else if(lv.s == "stop-before-partial")
+			handling = 2;
+		else if(lv.s != "loose")
+			typethrow("invalid lastChunkHandling");
+	}
+	return (url, handling);
+}
+
+b64encopts(ov: JsRead->V): (int, int)
+{
+	url := 0;
+	omit := 0;
+	if(ov.tag == JsRead->VUNDEF)
+		return (0, 0);
+	if((ov.tag != JsRead->VOBJ && ov.tag != JsRead->VFUNC &&
+	    ov.tag != VNATIVE) ||
+	   (ov.tag == JsRead->VOBJ && ov.o.nkind == OK_SYMBOL))
+		typethrow("options must be an object");
+	av := getprop(ov, "alphabet");
+	if(av.tag != JsRead->VUNDEF){
+		if(av.tag != JsRead->VSTR)
+			typethrow("invalid alphabet");
+		if(av.s == "base64url")
+			url = 1;
+		else if(av.s != "base64")
+			typethrow("invalid alphabet");
+	}
+	op := getprop(ov, "omitPadding");
+	if(op.tag != JsRead->VUNDEF)
+		omit = truthy(op);
+	return (url, omit);
+}
+
+u8fromb64(recv: JsRead->V, argv: array of JsRead->V): JsRead->V
+{
+	o := u8brand(recv);
+	sv := argat(argv, 0);
+	if(sv.tag != JsRead->VSTR)
+		typethrow("first argument must be a string");
+	ov := argat(argv, 1);
+	(ho, handling) := b64opts(ov);
+	u8checkbuf(o);
+	ln := talen(o);
+	out := array[ln] of int;
+	(n, read, err) := frombase64p(sv.s, ho, handling, ln, out);
+	for(i := 0; i < n; i++)
+		taset1(o, i, mkint(out[i]));
+	tasynco(o);
+	if(err != 0)
+		errthrow(E_SYNTAX, "invalid base64");
+	res := ref JsRead->Obj;
+	res.nkind = OK_PLAIN;
+	setplain(res, "read", mkint(read));
+	setplain(res, "written", mkint(n));
+	return mkobj(res);
+}
+
+u8fromhex(recv: JsRead->V, argv: array of JsRead->V): JsRead->V
+{
+	o := u8brand(recv);
+	sv := argat(argv, 0);
+	if(sv.tag != JsRead->VSTR)
+		typethrow("first argument must be a string");
+	u8checkbuf(o);
+	ln := talen(o);
+	s := sv.s;
+	ls := len s;
+	if(ls % 2 != 0)
+		errthrow(E_SYNTAX, "hex string has odd length");
+	out := array[ln] of int;
+	n := 0;
+	read := 0;
+	err := 0;
+	i := 0;
+	while(i + 1 < ls && n < ln){
+		h1 := hexdig(int s[i]);
+		h2 := hexdig(int s[i+1]);
+		if(h1 < 0 || h2 < 0){
+			err = 1;
+			break;
+		}
+		out[n] = h1 * 16 + h2;
+		n++;
+		i += 2;
+		read = i;
+	}
+	for(k := 0; k < n; k++)
+		taset1(o, k, mkint(out[k]));
+	tasynco(o);
+	if(err != 0)
+		errthrow(E_SYNTAX, "invalid hex");
+	res := ref JsRead->Obj;
+	res.nkind = OK_PLAIN;
+	setplain(res, "read", mkint(read));
+	setplain(res, "written", mkint(n));
+	return mkobj(res);
+}
+
+u8tob64(recv: JsRead->V, argv: array of JsRead->V): JsRead->V
+{
+	o := u8brand(recv);
+	ov := argat(argv, 0);
+	(ho, omit) := b64encopts(ov);
+	u8checkbuf(o);
+	ch7 := b64chars(ho);
+	ln := talen(o);
+	out7 := "";
+	for(i := 0; i < ln; i += 3){
+		b0 := int numval(taelem(o, i)) & 255;
+		b1 := 0;
+		b2 := 0;
+		have := 1;
+		if(i + 1 < ln){
+			b1 = int numval(taelem(o, i+1)) & 255;
+			have = 2;
+		}
+		if(i + 2 < ln){
+			b2 = int numval(taelem(o, i+2)) & 255;
+			have = 3;
+		}
+		k1 := b0 >> 2;
+		k2 := ((b0 & 3) << 4) | (b1 >> 4);
+		k3 := ((b1 & 15) << 2) | (b2 >> 6);
+		k4 := b2 & 63;
+		out7 += ch7[k1:k1+1];
+		out7 += ch7[k2:k2+1];
+		if(have == 3){
+			out7 += ch7[k3:k3+1];
+			out7 += ch7[k4:k4+1];
+		}else if(have == 2){
+			out7 += ch7[k3:k3+1];
+			if(omit == 0)
+				out7 += "=";
+		}else if(omit == 0)
+			out7 += "==";
+	}
+	return mkstr(out7);
+}
+
+u8tohex(recv: JsRead->V): JsRead->V
+{
+	o := u8brand(recv);
+	u8checkbuf(o);
+	hexh := "0123456789abcdef";
+	hout := "";
+	ln := talen(o);
+	for(i := 0; i < ln; i++){
+		b := int numval(taelem(o, i)) & 255;
+		hout += hexh[b/16:b/16+1] + hexh[b%16:b%16+1];
+	}
+	return mkstr(hout);
+}
+
 # BigInt in the given radix (2..36)
 bigtostr(n: big, radix: int): string
 {
@@ -38379,120 +38693,39 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return mkint(r8);
 		}
 	}
-	if(id == N_TA_TOB64){
-		if(recv.tag != JsRead->VOBJ || recv.o.nkind != OK_LIST ||
-		   recv.o.takind == 0 || recv.o.takind > TA_UINT8C)
-			typethrow("not a Uint8Array");
-		url7 := 0;
-		omit7 := 0;
-		ov7 := argat(argv, 0);
-		if(ov7.tag == JsRead->VOBJ){
-			av7 := getprop(ov7, "alphabet");
-			if(av7.tag == JsRead->VSTR){
-				if(av7.s == "base64url")
-					url7 = 1;
-				else if(av7.s != "base64")
-					typethrow("invalid alphabet");
-			}
-			op7 := getprop(ov7, "omitPadding");
-			if(op7.tag != JsRead->VUNDEF)
-				omit7 = truthy(op7);
-		}
-		ch7 := b64chars(url7);
-		out7 := "";
-		el7 := recv.o.elems;
-		n7 := recv.o.nelem;
-		for(i7 := 0; i7 < n7; i7 += 3){
-			b0 := int numval(el7[i7]) & 255;
-			b1 := 0;
-			b2 := 0;
-			have := 1;
-			if(i7 + 1 < n7){
-				b1 = int numval(el7[i7+1]) & 255;
-				have = 2;
-			}
-			if(i7 + 2 < n7){
-				b2 = int numval(el7[i7+2]) & 255;
-				have = 3;
-			}
-			k1 := b0 >> 2;
-			k2 := ((b0 & 3) << 4) | (b1 >> 4);
-			k3 := ((b1 & 15) << 2) | (b2 >> 6);
-			k4 := b2 & 63;
-			out7 += ch7[k1:k1+1];
-			out7 += ch7[k2:k2+1];
-			if(have == 3){
-				out7 += ch7[k3:k3+1];
-				out7 += ch7[k4:k4+1];
-			}else if(have == 2){
-				out7 += ch7[k3:k3+1];
-				if(!omit7)
-					out7 += "=";
-			}else if(!omit7)
-				out7 += "==";
-		}
-		return mkstr(out7);
+	if(id == N_TA_TOB64)
+		return u8tob64(recv, argv);
+	if(id == N_TA_SETFROMB64)
+		return u8fromb64(recv, argv);
+	if(id == N_TA_FROMB64){
+		svv7 := argat(argv, 0);
+		if(svv7.tag != JsRead->VSTR)
+			typethrow("first argument must be a string");
+		sv7 := svv7.s;
+		(ho7, handling7) := b64opts(argat(argv, 1));
+		mx7 := len sv7;
+		if(mx7 < 1)
+			mx7 = 1;
+		out7 := array[mx7] of int;
+		(n7, read7, err7) := frombase64p(sv7, ho7,
+			handling7, mx7, out7);
+		if(err7 != 0)
+			errthrow(E_SYNTAX, "invalid base64");
+		no8 := newtyped(TA_UINT8, n7);
+		for(i8 := 0; i8 < n7; i8++)
+			no8.elems[i8] = mkint(out7[i8]);
+		tamkbuf(no8);
+		return mkobj(no8);
 	}
-	if(id == N_TA_SETFROMB64 || id == N_TA_FROMB64){
-		sv7 := symstr(argat(argv, 0));
-		url8 := 0;
-		chunk8 := "loose";
-		ov8 := argat(argv, 1);
-		if(ov8.tag == JsRead->VOBJ){
-			av8 := getprop(ov8, "alphabet");
-			if(av8.tag == JsRead->VSTR){
-				if(av8.s == "base64url")
-					url8 = 1;
-				else if(av8.s != "base64")
-					typethrow("invalid alphabet");
-			}
-			lv8 := getprop(ov8, "lastChunkHandling");
-			if(lv8.tag == JsRead->VSTR){
-				if(lv8.s == "strict" ||
-				   lv8.s == "stop-before-partial")
-					chunk8 = lv8.s;
-				else if(lv8.s != "loose")
-					typethrow("invalid lastChunkHandling");
-			}
-		}
-		(bytes8, read8) := b64decode(sv7, url8, chunk8);
-		if(id == N_TA_FROMB64){
-			no8 := newtyped(TA_UINT8, len bytes8);
-			for(i8 := 0; i8 < len bytes8; i8++)
-				no8.elems[i8] = mkint(bytes8[i8]);
-			return mkobj(no8);
-		}
-		if(recv.tag != JsRead->VOBJ ||
-		   recv.o.nkind != OK_LIST || recv.o.takind == 0 ||
-		   recv.o.takind > TA_UINT8C)
-			typethrow("not a Uint8Array");
-		n8 := len bytes8;
-		if(n8 > recv.o.nelem)
-			n8 = recv.o.nelem;
-		for(i8b := 0; i8b < n8; i8b++)
-			recv.o.elems[i8b] = mkint(bytes8[i8b]);
-		tasynco(recv.o);
-		res8 := ref JsRead->Obj;
-		res8.nkind = OK_PLAIN;
-		setplain(res8, "read", mkint(read8));
-		setplain(res8, "written", mkint(n8));
-		return mkobj(res8);
-	}
-	if(id == N_TA_TOHEX){
-		if(recv.tag != JsRead->VOBJ || recv.o.nkind != OK_LIST ||
-		   recv.o.takind == 0 || recv.o.takind > TA_UINT8C)
-			typethrow("not a Uint8Array");
-		hexh := "0123456789abcdef";
-		hout := "";
-		for(i := 0; i < recv.o.nelem; i++){
-			b := int numval(recv.o.elems[i]) & 255;
-			hout += hexh[b/16:b/16+1] +
-				hexh[b%16:b%16+1];
-		}
-		return mkstr(hout);
-	}
-	if(id == N_TA_SETFROMHEX || id == N_TA_FROMHEX){
-		hv := symstr(argat(argv, 0));
+	if(id == N_TA_TOHEX)
+		return u8tohex(recv);
+	if(id == N_TA_SETFROMHEX)
+		return u8fromhex(recv, argv);
+	if(id == N_TA_FROMHEX){
+		hvv := argat(argv, 0);
+		if(hvv.tag != JsRead->VSTR)
+			typethrow("first argument must be a string");
+		hv := hvv.s;
 		if(len hv % 2 != 0)
 			errthrow(E_SYNTAX, "odd hex string");
 		hh := array[len hv / 2] of int;
@@ -38503,27 +38736,11 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				errthrow(E_SYNTAX, "invalid hex");
 			hh[i/2] = hi5 * 16 + lo5;
 		}
-		if(id == N_TA_FROMHEX){
-			no5 := newtyped(TA_UINT8, len hh);
-			for(i = 0; i < len hh; i++)
-				no5.elems[i] = mkint(hh[i]);
-			return mkobj(no5);
-		}
-		if(recv.tag != JsRead->VOBJ ||
-		   recv.o.nkind != OK_LIST || recv.o.takind == 0 ||
-		   recv.o.takind > TA_UINT8C)
-			typethrow("not a Uint8Array");
-		n5 := len hh;
-		if(n5 > recv.o.nelem)
-			n5 = recv.o.nelem;
-		for(i = 0; i < n5; i++)
-			recv.o.elems[i] = mkint(hh[i]);
-		tasynco(recv.o);
-		res5 := ref JsRead->Obj;
-		res5.nkind = OK_PLAIN;
-		setplain(res5, "read", mkint(len hv));
-		setplain(res5, "written", mkint(n5));
-		return mkobj(res5);
+		no5 := newtyped(TA_UINT8, len hh);
+		for(i = 0; i < len hh; i++)
+			no5.elems[i] = mkint(hh[i]);
+		tamkbuf(no5);
+		return mkobj(no5);
 	}
 	if(id == N_BIGINT_TOSTRING){
 		if(recv.tag == JsRead->VOBJ &&
@@ -50508,13 +50725,6 @@ if(root.tag != JsRead->VFUNC){
 	setplain(taproto, "constructor", mknative(N_TYPEDARRAY_CTOR));
 	markhidden(taproto, "constructor");
 	setplain(taproto, "set", tafn(mknative(N_TA_SET), "set"));
-	setplain(taproto, "toHex", tafn(mkn(N_TA_TOHEX, "toHex"), "toHex"));
-	setplain(taproto, "setFromHex",
-		tafn(mkn(N_TA_SETFROMHEX, "setFromHex"), "setFromHex"));
-	setplain(taproto, "toBase64",
-		tafn(mkn(N_TA_TOB64, "toBase64"), "toBase64"));
-	setplain(taproto, "setFromBase64",
-		tafn(mkn(N_TA_SETFROMB64, "setFromBase64"), "setFromBase64"));
 	setplain(taproto, "subarray", tafn(mknative(N_TA_SUBARRAY), "subarray"));
 	setplain(taproto, "slice", tafn(mknative(N_TA_SLICE), "slice"));
 	spt := ref JsRead->Obj;
@@ -50556,6 +50766,19 @@ if(root.tag != JsRead->VFUNC){
 			P_NONENUM | P_NONWRITE | P_NONCONF, 1);
 	}
 	}
+	u8proto := taprotos[TA_UINT8 - TA_INT8];
+	setplain(u8proto, "toHex",
+		tafn(mkn(N_TA_TOHEX, "toHex"), "toHex"));
+	setplain(u8proto, "setFromHex",
+		tafn(mkn(N_TA_SETFROMHEX, "setFromHex"), "setFromHex"));
+	setplain(u8proto, "toBase64",
+		tafn(mkn(N_TA_TOB64, "toBase64"), "toBase64"));
+	setplain(u8proto, "setFromBase64",
+		tafn(mkn(N_TA_SETFROMB64, "setFromBase64"), "setFromBase64"));
+	pfset(u8proto, "toHex", P_NONENUM, 1);
+	pfset(u8proto, "setFromHex", P_NONENUM, 1);
+	pfset(u8proto, "toBase64", P_NONENUM, 1);
+	pfset(u8proto, "setFromBase64", P_NONENUM, 1);
 	abufproto = ref JsRead->Obj;
 	abufproto.nkind = OK_PLAIN;
 	setplain(abufproto, "constructor",
