@@ -174,7 +174,7 @@ N_DTF_CTOR, N_DTF_RESOLVED, N_DTF_GETFORMAT, N_DTF_FORMAT, N_DTF_PARTS,
 N_DTF_RANGE, N_DTF_RANGEPARTS, N_DTF_SUPPORTED,
 N_NF_CTOR, N_NF_RESOLVED, N_NF_GETFORMAT, N_NF_FORMAT, N_NF_PARTS, N_NF_SUPPORTED,
 N_PLURAL_CTOR, N_PLURAL_SELECT, N_PLURAL_RESOLVED, N_PLURAL_SUPPORTED,
-N_COLL_CTOR, N_COLL_COMPARE, N_COLL_RESOLVED, N_COLL_SUPPORTED,
+N_COLL_CTOR, N_COLL_COMPARE, N_COLL_GETCOMPARE, N_COLL_RESOLVED, N_COLL_SUPPORTED,
 N_LIST_CTOR, N_LIST_FORMAT, N_LIST_PARTS, N_LIST_RESOLVED, N_LIST_SUPPORTED,
 N_RTF_CTOR, N_RTF_FORMAT, N_RTF_PARTS, N_RTF_RESOLVED, N_RTF_SUPPORTED,
 N_SEG_CTOR, N_SEG_SEGMENT, N_SEG_RESOLVED, N_SEG_SUPPORTED,
@@ -1750,7 +1750,7 @@ arr_cmp_el(g: ref G, rr: ref JsRead->R, x: JsRead->V, y: JsRead->V,
 		return 1;
 	if(y.tag == JsRead->VUNDEF)
 		return -1;
-	if(cmp.tag == JsRead->VFUNC || cmp.tag == VNATIVE){
+	if(callable(cmp)){
 		two := array[2] of JsRead->V;
 		two[0] = x;
 		two[1] = y;
@@ -23974,6 +23974,8 @@ intl_region_alias(reg: string, lang: string, script: string): string
 		return "RS";
 	if(r == "NT")
 		return "SA";
+	if(r == "554")
+		return "NZ";
 	return r;
 }
 
@@ -24037,9 +24039,14 @@ intl_canon_u(arr: array of string, n: int, i0: int): (string, int, int)
 	p3: string;
 	tv: string;
 	out: string;
+	dupk: int;
+	ki: int;
 	attrs := array[n + 2] of string;
 	kws := array[n + 2] of string;
 	types := array[n + 2] of string;
+	atmp: string;
+	ai: int;
+	aj: int;
 	i = i0;
 	na = 0;
 	nkw = 0;
@@ -24051,7 +24058,7 @@ intl_canon_u(arr: array of string, n: int, i0: int): (string, int, int)
 		lp = strlower(p);
 		if(len lp < 2 || len lp > 8)
 			return ("", i, 0);
-		if(na == 0 && nkw == 0 && len lp >= 3){
+		if(nkw == 0 && len lp >= 3){
 			attrs[na++] = lp;
 			have = 1;
 			i++;
@@ -24070,28 +24077,58 @@ intl_canon_u(arr: array of string, n: int, i0: int): (string, int, int)
 			types[nt++] = p3;
 			i++;
 		}
+		kstr = key;
 		if(key == "ca" && nt == 3 &&
 		   types[0] == "ethiopic" &&
 		   types[1] == "amete" &&
-		   types[2] == "alem"){
-			kws[nkw++] = "ca-ethioaa";
-			have = 1;
-			continue;
+		   types[2] == "alem")
+			kstr = "ca-ethioaa";
+		else{
+			ntypes = 0;
+			for(ti = 0; ti < nt; ti++){
+				tv = intl_u_type_alias(key, types[ti]);
+				if(intl_isboolkey(key) && tv == "yes")
+					continue;
+				if((key == "kn" || key == "kf" ||
+				    key == "fw") && tv == "true")
+					continue;
+				kstr += "-" + tv;
+				ntypes++;
+			}
 		}
-		kstr = key;
-		ntypes = 0;
-		for(ti = 0; ti < nt; ti++){
-			tv = intl_u_type_alias(key, types[ti]);
-			if(intl_isboolkey(key) && tv == "yes")
-				continue;
-			kstr += "-" + tv;
-			ntypes++;
+		dupk = -1;
+		for(ki = 0; ki < nkw; ki++){
+			exk := kws[ki];
+			if(exk == key ||
+			   (len exk > len key &&
+			    exk[0:len key] == key &&
+			    exk[len key:len key+1] == "-"))
+				dupk = ki;
 		}
-		kws[nkw++] = kstr;
+		if(dupk < 0)
+			kws[nkw++] = kstr;
 		have = 1;
 	}
 	if(have == 0)
 		return ("", i, 0);
+	for(ai = 1; ai < na; ai++){
+		atmp = attrs[ai];
+		aj = ai - 1;
+		while(aj >= 0 && strcmp2(attrs[aj], atmp) > 0){
+			attrs[aj+1] = attrs[aj];
+			aj--;
+		}
+		attrs[aj+1] = atmp;
+	}
+	for(ti = 1; ti < nkw; ti++){
+		tmpk := kws[ti];
+		kj := ti - 1;
+		while(kj >= 0 && strcmp2(kws[kj], tmpk) > 0){
+			kws[kj+1] = kws[kj];
+			kj--;
+		}
+		kws[kj+1] = tmpk;
+	}
 	out = "u";
 	for(ti = 0; ti < na; ti++)
 		out += "-" + attrs[ti];
@@ -24532,6 +24569,14 @@ intlcanonlist(v: JsRead->V): ref JsRead->Obj
 		listpush(out, mkstr(t));
 		return out;
 	}
+	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_PLAIN &&
+	   v.o.cls == IN_LOCALE){
+		(t, ok) := intlcanon(v.o.tstr);
+		if(!ok)
+			errthrow(E_RANGE, "invalid language tag");
+		listpush(out, mkstr(t));
+		return out;
+	}
 	if(v.tag == JsRead->VNULL)
 		typethrow("Cannot convert null to an object");
 	lvlen := mkundef();
@@ -24545,11 +24590,25 @@ intlcanonlist(v: JsRead->V): ref JsRead->Obj
 		n = 0;
 	if(n > 65536)
 		n = 65536;
+	boxsym := 0;
+	if(v.tag == JsRead->VOBJ &&
+	   (v.o.nkind == OK_SYMBOL || v.o.nkind == OK_BOX))
+		boxsym = 1;
 	for(i := 0; i < n; i++){
 		pk := sys->sprint("%d", i);
+		if(boxsym == 0){
+			if(v.tag != JsRead->VOBJ || v.o.nkind != OK_PROXY){
+				if(!hasprop(v, pk, 0))
+					continue;
+			}else if(!hasprop(v, pk, 0))
+				continue;
+		}
 		kv := getprop(v, pk);
-		if(kv.tag == JsRead->VUNDEF)
-			continue;
+		if(kv.tag == JsRead->VUNDEF){
+			if(boxsym != 0)
+				continue;
+			typethrow("language tag must be a string");
+		}
 		tag := "";
 		if(kv.tag == JsRead->VSTR)
 			tag = kv.s;
@@ -25476,6 +25535,44 @@ intllistinit(o: ref JsRead->Obj, opts: JsRead->V)
 	o.pval = mkobj(no);
 }
 
+intl_tokenlist(src: string): ref JsRead->Obj
+{
+	out := newlist();
+	start := 0;
+	for(i := 0; i <= len src; i++){
+		if(i == len src || src[i] == '|'){
+			if(i > start)
+				listpush(out, mkstr(src[start:i]));
+			start = i + 1;
+		}
+	}
+	return out;
+}
+
+intl_sorttokens(src: string): ref JsRead->Obj
+{
+	il := intl_tokenlist(src);
+	for(ix := 1; ix < il.nelem; ix++){
+		curk := strval(il.elems[ix]);
+		jy := ix - 1;
+		for(; jy >= 0 &&
+		   strcmp2(strval(il.elems[jy]), curk) > 0; jy--)
+			il.elems[jy+1] = il.elems[jy];
+		il.elems[jy+1] = mkstr(curk);
+	}
+	return il;
+}
+
+intl_currlist(): string
+{
+	return "|AED|AUD|BRL|CAD|CHF|CNY|CZK|DKK|EUR|GBP|HKD|HUF|IDR|ILS|INR|JPY|KRW|MXN|MYR|NOK|NZD|PHP|PLN|RUB|SAR|SEK|SGD|THB|TRY|TWD|USD|ZAR|";
+}
+
+intl_currencyok(s: string): int
+{
+	return indexof(intl_currlist(), "|" + s + "|") >= 0;
+}
+
 intldispinit(o: ref JsRead->Obj, opts: JsRead->V)
 {
 	if(opts.tag == JsRead->VUNDEF)
@@ -25622,6 +25719,319 @@ intldisp_dtfok(code: string): int
 {
 	oklist := "|era|year|quarter|month|weekOfYear|weekday|day|dayPeriod|hour|minute|second|timeZoneName|";
 	return indexof(oklist, "|" + code + "|") >= 0;
+}
+
+intl_variants(tag: string): string
+{
+	base := tag;
+	ui := indexof(base, "-u-");
+	if(ui >= 0)
+		base = base[0:ui];
+	xi := indexof(base, "-x-");
+	if(xi >= 0)
+		base = base[0:xi];
+	segs := array[64] of string;
+	ns := 0;
+	st := 0;
+	for(i := 0; i <= len base; i++){
+		if(i == len base || base[i] == '-'){
+			if(i > st && ns < 64)
+				segs[ns++] = base[st:i];
+			st = i + 1;
+		}
+	}
+	if(ns == 0)
+		return "";
+	idx := 1;
+	if(idx < ns && len segs[idx] == 4 &&
+	   intldisp_alpha(segs[idx]))
+		idx++;
+	if(idx < ns &&
+	   ((len segs[idx] == 2 && intldisp_alpha(segs[idx])) ||
+	    (len segs[idx] == 3 && intldisp_digits(segs[idx]))))
+		idx++;
+	vl := array[64] of string;
+	nv := 0;
+	for(; idx < ns && nv < 64; idx++)
+		vl[nv++] = strlower(segs[idx]);
+	for(a := 1; a < nv; a++){
+		tmp := vl[a];
+		b := a - 1;
+		while(b >= 0 && strcmp2(vl[b], tmp) > 0){
+			vl[b+1] = vl[b];
+			b--;
+		}
+		vl[b+1] = tmp;
+	}
+	out := "";
+	for(aa := 0; aa < nv; aa++){
+		if(aa > 0)
+			out += "-";
+		out += vl[aa];
+	}
+	return out;
+}
+
+intllocale_apply(tag: string, optv: JsRead->V, hasopt: int): string
+{
+	(t0, ok0) := intlcanon(tag);
+	if(ok0 == 0)
+		errthrow(E_RANGE, "invalid language tag");
+	if(hasopt == 0)
+		return t0;
+	opts := intltoopts(optv, 1);
+	ui := indexof(t0, "-u-");
+	xi := indexof(t0, "-x-");
+	baseEnd := len t0;
+	if(ui >= 0 && ui < baseEnd)
+		baseEnd = ui;
+	if(xi >= 0 && xi < baseEnd)
+		baseEnd = xi;
+	base := t0[0:baseEnd];
+	uraw := "";
+	if(ui >= 0){
+		uend := len t0;
+		if(xi > ui)
+			uend = xi;
+		uraw = t0[ui+3:uend];
+	}
+	priv := "";
+	if(xi >= 0)
+		priv = t0[xi:];
+	lang := intllang(base, 0);
+	script := intllang(base, 1);
+	region := intllang(base, 2);
+	variants := intl_variants(base);
+	xca := "";
+	xco := "";
+	xhc := "";
+	xkf := "";
+	xkn := "";
+	xnu := "";
+	xfw := "";
+	hca := 0;
+	hco := 0;
+	hhc := 0;
+	hkf := 0;
+	hkn := 0;
+	hnu := 0;
+	hfw := 0;
+	toks := array[128] of string;
+	nt := 0;
+	ts := 0;
+	for(ti := 0; ti <= len uraw; ti++){
+		if(ti == len uraw || uraw[ti] == '-'){
+			if(ti > ts && nt < 128)
+				toks[nt++] = uraw[ts:ti];
+			ts = ti + 1;
+		}
+	}
+	tp := 0;
+	while(tp < nt){
+		key := toks[tp++];
+		if(len key != 2)
+			continue;
+		val := "";
+		first := 1;
+		while(tp < nt && len toks[tp] != 2){
+			if(first == 0)
+				val += "-";
+			val += toks[tp];
+			first = 0;
+			tp++;
+		}
+		if((key == "kn" || key == "kf") && val == "true")
+			val = "";
+		if(key == "ca"){ xca = val; hca = 1; }
+		else if(key == "co"){ xco = val; hco = 1; }
+		else if(key == "hc"){ xhc = val; hhc = 1; }
+		else if(key == "kf"){ xkf = val; hkf = 1; }
+		else if(key == "kn"){ xkn = val; hkn = 1; }
+		else if(key == "nu"){ xnu = val; hnu = 1; }
+		else if(key == "fw"){ xfw = val; hfw = 1; }
+	}
+	ov := getprop(opts, "language");
+	if(ov.tag != JsRead->VUNDEF){
+		ls := strlower(intlcoerces(ov));
+		ll := len ls;
+		if(!intldisp_alpha(ls) ||
+		   !((ll >= 2 && ll <= 3) || (ll >= 5 && ll <= 8)))
+			errthrow(E_RANGE, "invalid language option");
+		(la, sa, ra) := intl_lang_alias(ls);
+		lang = la;
+	}
+	ov = getprop(opts, "script");
+	if(ov.tag != JsRead->VUNDEF){
+		ss := intlcoerces(ov);
+		if(len ss != 4 || !intldisp_alpha(ss))
+			errthrow(E_RANGE, "invalid script option");
+		script = intl_title(strlower(ss));
+	}
+	ov = getprop(opts, "region");
+	if(ov.tag != JsRead->VUNDEF){
+		rs := intlcoerces(ov);
+		if(len rs == 2 && intldisp_alpha(rs))
+			region = intl_region_alias(strupper(rs), lang,
+				script);
+		else if(len rs == 3 && intldisp_digits(rs))
+			region = intl_region_alias(rs, lang, script);
+		else
+			errthrow(E_RANGE, "invalid region option");
+	}
+	ov = getprop(opts, "variants");
+	if(ov.tag != JsRead->VUNDEF){
+		vs := intlcoerces(ov);
+		if(vs == "")
+			errthrow(E_RANGE, "invalid variants option");
+		segs := array[64] of string;
+		ns := 0;
+		st := 0;
+		for(i := 0; i <= len vs; i++){
+			if(i == len vs || vs[i] == '-'){
+				if(i == st || ns >= 64)
+					errthrow(E_RANGE,
+					  "invalid variants option");
+				sg := strlower(vs[st:i]);
+				sl := len sg;
+				okv := 0;
+				if(intl_allalnum(sg)){
+					if(sl >= 5 && sl <= 8)
+						okv = 1;
+					else if(sl == 4 &&
+					        int sg[0] >= '0' &&
+					        int sg[0] <= '9')
+						okv = 1;
+				}
+				if(okv == 0)
+					errthrow(E_RANGE,
+					  "invalid variants option");
+				for(j := 0; j < ns; j++)
+					if(segs[j] == sg)
+						errthrow(E_RANGE,
+						  "duplicate variant");
+				segs[ns++] = sg;
+				st = i + 1;
+			}
+		}
+		for(a := 1; a < ns; a++){
+			tmp := segs[a];
+			b := a - 1;
+			while(b >= 0 && strcmp2(segs[b], tmp) > 0){
+				segs[b+1] = segs[b];
+				b--;
+			}
+			segs[b+1] = tmp;
+		}
+		variants = "";
+		for(aa := 0; aa < ns; aa++){
+			if(aa > 0)
+				variants += "-";
+			variants += segs[aa];
+		}
+	}
+	ov = getprop(opts, "calendar");
+	if(ov.tag != JsRead->VUNDEF){
+		cs := strlower(intlcoerces(ov));
+		if(!intldisp_calok(cs))
+			errthrow(E_RANGE, "invalid calendar option");
+		xca = intl_u_type_alias("ca", cs);
+		hca = 1;
+	}
+	ov = getprop(opts, "collation");
+	if(ov.tag != JsRead->VUNDEF){
+		cs := strlower(intlcoerces(ov));
+		if(!intldisp_calok(cs))
+			errthrow(E_RANGE, "invalid collation option");
+		xco = cs;
+		hco = 1;
+	}
+	ov = getprop(opts, "hourCycle");
+	if(ov.tag != JsRead->VUNDEF){
+		hs := intlcoerces(ov);
+		if(hs != "h11" && hs != "h12" &&
+		   hs != "h23" && hs != "h24")
+			errthrow(E_RANGE, "invalid hourCycle option");
+		xhc = hs;
+		hhc = 1;
+	}
+	ov = getprop(opts, "caseFirst");
+	if(ov.tag != JsRead->VUNDEF){
+		ks := intlcoerces(ov);
+		if(ks != "upper" && ks != "lower" &&
+		   ks != "false")
+			errthrow(E_RANGE, "invalid caseFirst option");
+		xkf = ks;
+		hkf = 1;
+	}
+	ov = getprop(opts, "numeric");
+	if(ov.tag != JsRead->VUNDEF){
+		hkn = 1;
+		if(truthy(ov))
+			xkn = "";
+		else
+			xkn = "false";
+	}
+	ov = getprop(opts, "numberingSystem");
+	if(ov.tag != JsRead->VUNDEF){
+		ns2 := strlower(intlcoerces(ov));
+		if(!intldisp_calok(ns2))
+			errthrow(E_RANGE, "invalid numberingSystem option");
+		xnu = ns2;
+		hnu = 1;
+	}
+	ov = getprop(opts, "firstDayOfWeek");
+	if(ov.tag != JsRead->VUNDEF){
+		fws := strlower(intlcoerces(ov));
+		if(fws == "0" || fws == "7")
+			fws = "sun";
+		else if(fws == "1") fws = "mon";
+		else if(fws == "2") fws = "tue";
+		else if(fws == "3") fws = "wed";
+		else if(fws == "4") fws = "thu";
+		else if(fws == "5") fws = "fri";
+		else if(fws == "6") fws = "sat";
+		if(!intldisp_calok(fws))
+			errthrow(E_RANGE, "invalid firstDayOfWeek option");
+		xfw = fws;
+		hfw = 1;
+	}
+	out := lang;
+	if(script != "")
+		out += "-" + script;
+	if(region != "")
+		out += "-" + region;
+	if(variants != "")
+		out += "-" + variants;
+	ue := "";
+	if(hca)
+		ue += "-ca-" + xca;
+	if(hco)
+		ue += "-co-" + xco;
+	if(hfw)
+		ue += "-fw-" + xfw;
+	if(hhc)
+		ue += "-hc-" + xhc;
+	if(hkf){
+		if(xkf == "")
+			ue += "-kf";
+		else
+			ue += "-kf-" + xkf;
+	}
+	if(hkn){
+		if(xkn == "")
+			ue += "-kn";
+		else
+			ue += "-kn-" + xkn;
+	}
+	if(hnu)
+		ue += "-nu-" + xnu;
+	if(ue != "")
+		out += "-u" + ue;
+	out += priv;
+	(t2, ok2) := intlcanon(out);
+	if(ok2 == 0)
+		errthrow(E_RANGE, "invalid language tag");
+	return t2;
 }
 
 intllistparts(g: ref G, rr: ref JsRead->R, o: ref JsRead->Obj,
@@ -26258,6 +26668,447 @@ intldtfinit(o: ref JsRead->Obj, opts: JsRead->V)
 	o.tstr = intlextstrip(origloc, dropca, dropnu, dophc);
 }
 
+intlcollsupported(lang: string, co: string): int
+{
+	if(co == "phonebk")
+		return lang == "de";
+	if(co == "pinyin" || co == "stroke" || co == "big5han" ||
+	   co == "gb2312" || co == "unihan" || co == "zhuyin")
+		return lang == "zh";
+	if(co == "trad")
+		return lang == "es";
+	if(co == "dict")
+		return lang == "si";
+	if(co == "reformed")
+		return lang == "sv";
+	if(co == "searchjl")
+		return lang == "ko";
+	if(co == "phonetic")
+		return lang == "ln";
+	if(co == "direct")
+		return lang == "hi";
+	if(co == "compat")
+		return lang == "ar";
+	if(co == "ducet" || co == "emoji" || co == "eor")
+		return 1;
+	return 0;
+}
+
+intlcollmarkclass(cp: int): int
+{
+	if(cp == 16r0327)
+		return 202;
+	if(cp == 16r031B)
+		return 216;
+	if(cp >= 16r0323 && cp <= 16r0331)
+		return 220;
+	return 230;
+}
+
+intlcollisupper(cp: int): int
+{
+	if(cp >= 'A' && cp <= 'Z')
+		return 1;
+	if((cp >= 16rC0 && cp <= 16rD6) ||
+	   (cp >= 16rD8 && cp <= 16rDE))
+		return 1;
+	if(cp >= 16r100 && cp <= 16r17F && (cp % 2) == 0)
+		return 1;
+	if(cp >= 16r1E00 && cp <= 16r1EFF && (cp % 2) == 0)
+		return 1;
+	if(cp == 16r3A9 || cp == 16r2126 || cp == 16r212B)
+		return 1;
+	return 0;
+}
+
+intlcollstripunct(s: string): string
+{
+	out := "";
+	for(i := 0; i < len s; i++){
+		cp := int s[i];
+		if(cp <= 32 || (cp >= 33 && cp <= 47) ||
+		   (cp >= 58 && cp <= 64) ||
+		   (cp >= 91 && cp <= 96) ||
+		   (cp >= 123 && cp <= 126))
+			continue;
+		out += s[i:i+1];
+	}
+	return out;
+}
+
+intlcollexpand(cp: int, phonebk: int): (string, string)
+{
+	if(cp >= 'A' && cp <= 'Z')
+		return (utf8app("", cp + 32), "");
+	if(cp >= 'a' && cp <= 'z')
+		return (utf8app("", cp), "");
+	if(cp >= 16rC0 && cp <= 16rE5){
+		lo := cp;
+		if(lo < 16rE0)
+			lo += 32;
+		base := "a";
+		if(lo == 16rE6)
+			return ("ae", "");
+		if(lo == 16rE7)
+			return ("c", utf8app("", 16r327));
+		if(lo == 16rE4){
+			if(phonebk != 0)
+				return ("ae", "");
+			return ("a", utf8app("", 16r308));
+		}
+		if(lo == 16rE5)
+			return ("a", utf8app("", 16r30A));
+		mk := 16r300;
+		if(lo == 16rE0) mk = 16r300;
+		else if(lo == 16rE1) mk = 16r301;
+		else if(lo == 16rE2) mk = 16r302;
+		else if(lo == 16rE3) mk = 16r303;
+		else if(lo == 16rE4) mk = 16r308;
+		else if(lo == 16rE5) mk = 16r30A;
+		return (base, utf8app("", mk));
+	}
+	if(cp == 16rC6 || cp == 16rE6)
+		return ("ae", "");
+	if(cp == 16rC7 || cp == 16rE7)
+		return ("c", utf8app("", 16r327));
+	if(cp >= 16rC8 && cp <= 16rCB){
+		return ("e", utf8app("", 16r300 + (cp - 16rC8)));
+	}
+	if(cp >= 16rE8 && cp <= 16rEB){
+		return ("e", utf8app("", 16r300 + (cp - 16rE8)));
+	}
+	if(cp >= 16rCC && cp <= 16rCF)
+		return ("i", utf8app("", 16r300 + (cp - 16rCC)));
+	if(cp >= 16rEC && cp <= 16rEF)
+		return ("i", utf8app("", 16r300 + (cp - 16rEC)));
+	if(cp == 16rD1 || cp == 16rF1)
+		return ("n", utf8app("", 16r303));
+	if(cp >= 16rD2 && cp <= 16rD6){
+		if(cp == 16rD6){
+			if(phonebk != 0)
+				return ("oe", "");
+			return ("o", utf8app("", 16r308));
+		}
+		return ("o", utf8app("", 16r300 + (cp - 16rD2)));
+	}
+	if(cp >= 16rF2 && cp <= 16rF6){
+		if(cp == 16rF6){
+			if(phonebk != 0)
+				return ("oe", "");
+			return ("o", utf8app("", 16r308));
+		}
+		return ("o", utf8app("", 16r300 + (cp - 16rF2)));
+	}
+	if(cp == 16rD8 || cp == 16rF8)
+		return ("o", utf8app("", 16r338));
+	if(cp >= 16rD9 && cp <= 16rDC)
+		return ("u", utf8app("", 16r300 + (cp - 16rD9)));
+	if(cp >= 16rF9 && cp <= 16rFC){
+		if(cp == 16rFC){
+			if(phonebk != 0)
+				return ("ue", "");
+			return ("u", utf8app("", 16r308));
+		}
+		return ("u", utf8app("", 16r300 + (cp - 16rF9)));
+	}
+	if(cp == 16rDD || cp == 16rFD)
+		return ("y", utf8app("", 16r301));
+	if(cp == 16rDF)
+		return ("ss", "");
+	if(cp == 16rFF)
+		return ("y", utf8app("", 16r308));
+	if(cp == 16r102 || cp == 16r103)
+		return ("a", utf8app("", 16r306));
+	if(cp == 16r1AF || cp == 16r1B0)
+		return ("u", utf8app("", 16r31B));
+	if(cp == 16r1EA0 || cp == 16r1EA1)
+		return ("a", utf8app("", 16r323));
+	if(cp == 16r1E0A || cp == 16r1E0B)
+		return ("d", utf8app("", 16r307));
+	if(cp == 16r1E0C || cp == 16r1E0D)
+		return ("d", utf8app("", 16r323));
+	if(cp == 16r1E68 || cp == 16r1E69)
+		return ("s", utf8app(utf8app("", 16r323), 16r307));
+	if(cp == 16r1EE4 || cp == 16r1EE5)
+		return ("u", utf8app("", 16r323));
+	if(cp == 16r1EF0 || cp == 16r1EF1)
+		return ("u", utf8app(utf8app("", 16r31B), 16r323));
+	if(cp == 16r212B)
+		return ("a", utf8app("", 16r30A));
+	if(cp == 16r2126 || cp == 16r3A9 || cp == 16r3C9)
+		return ("ω", "");
+	if(cp == 16r1D15E)
+		return (utf8app(utf8app("", 16r1D157), 16r1D165), "");
+	if(cp == 16r2F82B)
+		return (utf8app("", 16r5317), "");
+	if(cp >= 16r300 && cp <= 16r36F)
+		return ("", utf8app("", cp));
+	if(cp >= 16rAC00 && cp <= 16rD7A3){
+		si := cp - 16rAC00;
+		l := 16r1100 + si / 588;
+		v := 16r1161 + (si % 588) / 28;
+		t := si % 28;
+		out := utf8app(utf8app("", l), v);
+		if(t != 0)
+			out = utf8app(out, 16r11A7 + t);
+		return (out, "");
+	}
+	return (utf8app("", cp), "");
+}
+
+intlcolldecomp(s: string, phonebk: int):
+	(string, string, string)
+{
+	prim := "";
+	marks := "";
+	casep := "";
+	pend := array[64] of int;
+	np := 0;
+	for(i := 0; i < len s; i++){
+		cp := int s[i];
+		(bs, ms) := intlcollexpand(cp, phonebk);
+		if(bs != ""){
+			if(np > 0){
+				for(a1 := 1; a1 < np; a1++){
+					tm1 := pend[a1];
+					b1 := a1 - 1;
+					while(b1 >= 0 &&
+					   intlcollmarkclass(pend[b1]) >
+					   intlcollmarkclass(tm1)){
+						pend[b1+1] = pend[b1];
+						b1--;
+					}
+					pend[b1+1] = tm1;
+				}
+				for(a2 := 0; a2 < np; a2++)
+					marks = utf8app(marks, pend[a2]);
+				np = 0;
+			}
+			prim += bs;
+			up := intlcollisupper(cp);
+			for(j1 := 0; j1 < len bs; j1++){
+				if(up != 0)
+					casep += "A";
+				else
+					casep += "a";
+			}
+			for(j2 := 0; j2 < len ms; j2++){
+				if(np < 64)
+					pend[np++] = int ms[j2];
+			}
+		}else{
+			for(j3 := 0; j3 < len ms; j3++){
+				if(np < 64)
+					pend[np++] = int ms[j3];
+			}
+		}
+	}
+	if(np > 0){
+		for(a3 := 1; a3 < np; a3++){
+			tm2 := pend[a3];
+			b2 := a3 - 1;
+			while(b2 >= 0 && intlcollmarkclass(pend[b2]) >
+			   intlcollmarkclass(tm2)){
+				pend[b2+1] = pend[b2];
+				b2--;
+			}
+			pend[b2+1] = tm2;
+		}
+		for(a4 := 0; a4 < np; a4++)
+			marks = utf8app(marks, pend[a4]);
+	}
+	return (prim, marks, casep);
+}
+
+intlcollresolve(tag: string, optco: string, hasco: int,
+	optnum: int, hasnum: int, optcf: string, hascf: int):
+	(string, string, int, string)
+{
+	(t0, ok) := intlcanon(tag);
+	if(ok == 0){
+		t0 = tag;
+	}
+	ui := indexof(t0, "-u-");
+	xi0 := indexof(t0, "-x-");
+	if(xi0 >= 0 && ui > xi0)
+		ui = -1;
+	base := t0;
+	uraw := "";
+	if(ui >= 0){
+		base = t0[0:ui];
+		uraw = t0[ui+3:];
+	}
+	lang := intllang(base, 0);
+	toks := array[128] of string;
+	nt := 0;
+	st := 0;
+	for(i := 0; i <= len uraw; i++){
+		if(i == len uraw || uraw[i] == '-'){
+			if(i > st && nt < 128)
+				toks[nt++] = uraw[st:i];
+			st = i + 1;
+		}
+	}
+	extco := "";
+	hasExtCo := 0;
+	extNum := 0;
+	hasExtNum := 0;
+	extCf := "";
+	hasExtCf := 0;
+	tp := 0;
+	while(tp < nt){
+		k2 := toks[tp++];
+		if(len k2 != 2)
+			continue;
+		val := "";
+		first := 1;
+		while(tp < nt && len toks[tp] != 2){
+			if(first == 0)
+				val += "-";
+			val += toks[tp];
+			first = 0;
+			tp++;
+		}
+		if(k2 == "co"){
+			extco = val;
+			hasExtCo = 1;
+		}else if(k2 == "kn"){
+			hasExtNum = 1;
+			extNum = 0;
+			if(val == "" || val == "true")
+				extNum = 1;
+		}else if(k2 == "kf"){
+			if(val == "upper" || val == "lower" ||
+			   val == "false"){
+				extCf = val;
+				hasExtCf = 1;
+			}
+		}
+	}
+	validExtCo := "";
+	if(hasExtCo != 0 && intlcollsupported(lang, extco))
+		validExtCo = extco;
+	validOptCo := "";
+	if(hasco != 0 && intlcollsupported(lang, optco))
+		validOptCo = optco;
+	rco := "default";
+	keepCo := "";
+	if(validOptCo != ""){
+		rco = validOptCo;
+		if(validExtCo != "" && validExtCo == validOptCo)
+			keepCo = validExtCo;
+	}else if(validExtCo != ""){
+		rco = validExtCo;
+		keepCo = validExtCo;
+	}
+	rnum := 0;
+	keepKn := 0;
+	knVal := "";
+	if(hasnum != 0){
+		rnum = optnum;
+		if(hasExtNum != 0 && extNum == optnum){
+			keepKn = 1;
+			if(extNum != 0)
+				knVal = "";
+			else
+				knVal = "false";
+		}
+	}else if(hasExtNum != 0){
+		rnum = extNum;
+		keepKn = 1;
+		if(extNum != 0)
+			knVal = "";
+		else
+			knVal = "false";
+	}
+	rcf := "false";
+	keepKf := 0;
+	if(hascf != 0){
+		rcf = optcf;
+		if(hasExtCf != 0 && extCf == optcf)
+			keepKf = 1;
+	}else if(hasExtCf != 0){
+		rcf = extCf;
+		keepKf = 1;
+	}
+	ext := "";
+	sep := "";
+	if(keepCo != ""){
+		if(ext != "")
+			sep = "-";
+		ext += sep + "co-" + keepCo;
+	}
+	if(keepKf != 0){
+		if(ext != "")
+			sep = "-";
+		ext += sep + "kf-" + extCf;
+	}
+	if(keepKn != 0){
+		if(ext != "")
+			sep = "-";
+		ext += sep + "kn";
+		if(knVal != "")
+			ext += "-" + knVal;
+	}
+	rloc := base;
+	if(ext != "")
+		rloc += "-u-" + ext;
+	return (rloc, rco, rnum, rcf);
+}
+
+intlcollinit(o: ref JsRead->Obj, opts: JsRead->V)
+{
+	ov := intltoopts(opts, 1);
+	usage := intlgetoptstr(ov, "usage", "sort|search", "sort");
+	intlgetoptstr(ov, "localeMatcher", "lookup|best fit", "best fit");
+	co := "";
+	hasCo := 0;
+	coraw := intloptraw(ov, "collation");
+	if(coraw.tag != JsRead->VUNDEF){
+		co = intlcoerces(coraw);
+		hasCo = 1;
+	}
+	num := 0;
+	hasNum := 0;
+	numraw := intloptraw(ov, "numeric");
+	if(numraw.tag != JsRead->VUNDEF){
+		hasNum = 1;
+		if(truthy(numraw))
+			num = 1;
+	}
+	cf := "";
+	hasCf := 0;
+	cfraw := intloptraw(ov, "caseFirst");
+	if(cfraw.tag != JsRead->VUNDEF){
+		cf = intlcoerces(cfraw);
+		if(cf != "upper" && cf != "lower" && cf != "false")
+			errthrow(E_RANGE, "invalid caseFirst option");
+		hasCf = 1;
+	}
+	sens := intlgetoptstr(ov, "sensitivity",
+		"base|accent|case|variant", "variant");
+	ip := 0;
+	ipraw := intloptraw(ov, "ignorePunctuation");
+	if(ipraw.tag != JsRead->VUNDEF){
+		if(truthy(ipraw))
+			ip = 1;
+	}else if(intllang(o.tstr, 0) == "th")
+		ip = 1;
+	(rloc, rco, rnum, rcf) := intlcollresolve(o.tstr,
+		co, hasCo, num, hasNum, cf, hasCf);
+	o.tstr = rloc;
+	no := ref JsRead->Obj;
+	no.nkind = OK_PLAIN;
+	setplain(no, "@@norm", mkbool(1));
+	setplain(no, "usage", mkstr(usage));
+	setplain(no, "sensitivity", mkstr(sens));
+	setplain(no, "ignorePunctuation", mkbool(ip));
+	setplain(no, "collation", mkstr(rco));
+	setplain(no, "numeric", mkbool(rnum));
+	setplain(no, "caseFirst", mkstr(rcf));
+	o.pval = mkobj(no);
+}
+
 intlnew(cls: int, argv: array of JsRead->V): JsRead->V
 {
 	loc := "en-US";
@@ -26305,6 +27156,8 @@ intlnew(cls: int, argv: array of JsRead->V): JsRead->V
 		intlseginit(o, opts);
 	else if(cls == IN_DISP)
 		intldispinit(o, opts);
+	else if(cls == IN_COLL)
+		intlcollinit(o, opts);
 	return mkobj(o);
 }
 
@@ -29221,10 +30074,14 @@ intlresolved(o: ref JsRead->Obj): JsRead->V
 	}else if(o.cls == IN_COLL){
 		setplain(r, "usage", mkstr(intlstr(o, "usage", "sort")));
 		setplain(r, "sensitivity", mkstr(intlstr(o, "sensitivity", "variant")));
-		setplain(r, "ignorePunctuation", mkbool(0));
-		setplain(r, "collation", mkstr("default"));
-		setplain(r, "numeric", mkbool(0));
-		setplain(r, "caseFirst", mkstr("false"));
+		setplain(r, "ignorePunctuation",
+			mkbool(truthy(intlopt(o, "ignorePunctuation"))));
+		setplain(r, "collation",
+			mkstr(intlstr(o, "collation", "default")));
+		setplain(r, "numeric",
+			mkbool(truthy(intlopt(o, "numeric"))));
+		setplain(r, "caseFirst",
+			mkstr(intlstr(o, "caseFirst", "false")));
 	}else if(o.cls == IN_PLURAL){
 		setplain(r, "type", mkstr(intlstr(o, "type", "cardinal")));
 		setplain(r, "minimumIntegerDigits", mkint(1));
@@ -29304,7 +30161,7 @@ intlgetprop(v: JsRead->V, name: string): JsRead->V
 	}
 	if(c == IN_COLL){
 		if(name == "compare")
-			return bindfn(mknative(N_COLL_COMPARE), v);
+			return bindfn(mkn(N_COLL_COMPARE, "compare"), v);
 		if(name == "resolvedOptions") return mknative(N_COLL_RESOLVED);
 	}
 	if(c == IN_PLURAL){
@@ -29359,6 +30216,14 @@ intlgetprop(v: JsRead->V, name: string): JsRead->V
 			return mkstr(t);
 		}
 		if(name == "baseName") return mkstr(intlbasename(o.tstr));
+		if(name == "variants"){
+			vv := intl_variants(o.tstr);
+			if(vv == "") return mkundef();
+			return mkstr(vv);
+		}
+		if(name == "firstDayOfWeek"){
+			return intlext(o, "fw", "", 0);
+		}
 		if(name == "calendar") return intlext(o, "ca", "gregory", 0);
 		if(name == "collation") return intlext(o, "co", "default", 0);
 		if(name == "hourCycle") return intlext(o, "hc", "h12", 0);
@@ -29367,7 +30232,7 @@ intlgetprop(v: JsRead->V, name: string): JsRead->V
 		if(name == "numeric"){
 			x := intlext(o, "kn", "", 0);
 			if(x.tag == JsRead->VSTR)
-				return mkbool(strval(x) == "true");
+				return mkbool(strval(x) != "false");
 			return mkbool(0);
 		}
 		if(name == "timeZone"){
@@ -29401,13 +30266,15 @@ intllang(tag: string, want: int): string
 		return arr[0];
 	idx := 1;
 	if(want == 1){
-		if(idx < len arr && len arr[idx] == 4)
+		if(idx < len arr && len arr[idx] == 4 &&
+		   intl_allalpha(arr[idx]))
 			return arr[idx];
 		return "";
 	}
-	if(idx < len arr && len arr[idx] == 4)
+	if(idx < len arr && len arr[idx] == 4 &&
+	   intl_allalpha(arr[idx]))
 		idx++;
-	if(idx < len arr && (len arr[idx] == 2 || len arr[idx] == 3))
+	if(idx < len arr && intl_isregion(arr[idx]))
 		return arr[idx];
 	return "";
 }
@@ -29421,6 +30288,9 @@ intlbasename(tag: string): string
 		out += "-" + sc;
 	if(rg != "")
 		out += "-" + rg;
+	vv := intl_variants(tag);
+	if(vv != "")
+		out += "-" + vv;
 	return out;
 }
 
@@ -29431,23 +30301,42 @@ intlext(o: ref JsRead->Obj, key: string, def: string, force: int): JsRead->V
 	if(ov.tag == JsRead->VSTR)
 		return ov;
 	tag := o.tstr;
-	for(i := 0; i + 2 < len tag; i++){
-		if(tag[i] == '-' && tag[i+1] == 'u' && tag[i+2] == '-'){
-			j := i + 3;
-			while(j + 1 < len tag){
-				k := j;
-				while(k < len tag && tag[k] != '-') k++;
-				key2 := tag[j:k];
-				if(k >= len tag)
-					break;
-				m := k + 1;
-				while(m < len tag && tag[m] != '-') m++;
-				val := tag[k+1:m];
-				if(key2 == key)
-					return mkstr(val);
-				j = m + 1;
+	ui := indexof(tag, "-u-");
+	if(ui >= 0){
+		ext := tag[ui+3:];
+		toks := array[128] of string;
+		nt := 0;
+		st := 0;
+		for(i := 0; i <= len ext; i++){
+			if(i == len ext || ext[i] == '-'){
+				if(i > st && nt < 128)
+					toks[nt++] = ext[st:i];
+				st = i + 1;
 			}
 		}
+		found := 0;
+		fval := "";
+		tp := 0;
+		while(tp < nt){
+			k2 := toks[tp++];
+			if(len k2 != 2)
+				continue;
+			val := "";
+			first := 1;
+			while(tp < nt && len toks[tp] != 2){
+				if(first == 0)
+					val += "-";
+				val += toks[tp];
+				first = 0;
+				tp++;
+			}
+			if(k2 == key){
+				found = 1;
+				fval = val;
+			}
+		}
+		if(found != 0)
+			return mkstr(fval);
 	}
 	if(force)
 		return mkstr(def);
@@ -35351,7 +36240,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return mkobj(ls);
 		}
 		if(id == N_INTL_SUPPORTEDVALUESOF){
-			key := strval(argat(argv, 0));
+			key := intlcoerces(argat(argv, 0));
 			no := newlist();
 			if(key == "calendar"){
 				cals := array[] of {"buddhist", "chinese",
@@ -35362,24 +36251,17 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					"iso8601", "japanese", "persian", "roc"};
 				for(cali := 0; cali < len cals; cali++)
 					listpush(no, mkstr(cals[cali]));
-			}else if(key == "collation"){
-				listpush(no, mkstr("emoji"));
-				listpush(no, mkstr("eor"));
-			}else if(key == "currency"){
-				listpush(no, mkstr("USD"));
-				listpush(no, mkstr("EUR"));
-				listpush(no, mkstr("JPY"));
-				listpush(no, mkstr("GBP"));
-			}else if(key == "numberingSystem"){
-				listpush(no, mkstr("latn"));
-				listpush(no, mkstr("arab"));
-			}else if(key == "timeZone"){
+			}else if(key == "collation")
+				return mkobj(intl_tokenlist("|big5han|compat|dict|direct|ducet|emoji|eor|gb2312|phonebk|phonetic|pinyin|reformed|searchjl|stroke|trad|unihan|zhuyin|"));
+			else if(key == "currency")
+				return mkobj(intl_tokenlist(intl_currlist()));
+			else if(key == "numberingSystem")
+				return mkobj(intl_sorttokens(intlnslist()));
+			else if(key == "timeZone")
 				return mkobj(tzzonelist());
-			}else if(key == "unit"){
-				listpush(no, mkstr("meter"));
-				listpush(no, mkstr("second"));
-				listpush(no, mkstr("byte"));
-			}else
+			else if(key == "unit")
+				return mkobj(intl_tokenlist("|acre|bit|byte|celsius|centimeter|day|degree|fahrenheit|fluid-ounce|foot|gallon|gigabit|gigabyte|gram|hectare|hour|inch|kilobit|kilobyte|kilogram|kilometer|liter|megabit|megabyte|meter|microsecond|mile|mile-scandinavian|milliliter|millimeter|millisecond|minute|month|nanosecond|ounce|percent|petabyte|pound|second|stone|terabit|terabyte|week|yard|year|"));
+			else
 				errthrow(E_RANGE, "invalid key");
 			return mkobj(no);
 		}
@@ -35405,26 +36287,47 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return intlnew(IN_DUR, argv);
 		}
 		if(id == N_LOCALE_CTOR){
+			if(newtargetv.tag == JsRead->VUNDEF)
+				typethrow("constructor requires new");
 			v := argat(argv, 0);
-			if(v.tag != JsRead->VSTR && v.tag != JsRead->VOBJ)
-				typethrow("locale tag required");
-			tag := v.s;
-			if(v.tag == JsRead->VOBJ){
-				if(tdis(v, TD_NONE))
-					tag = "";
-				else
+			tag := "";
+			if(v.tag == JsRead->VSTR)
+				tag = v.s;
+			else if(v.tag == JsRead->VOBJ && v.o.nkind == OK_SYMBOL)
+				typethrow("Cannot convert a Symbol to a string");
+			else if(v.tag == JsRead->VOBJ ||
+			        v.tag == JsRead->VFUNC ||
+			        v.tag == VNATIVE){
+				if(!tdis(v, TD_NONE) &&
+				   v.tag == JsRead->VOBJ &&
+				   v.o.nkind == OK_PLAIN &&
+				   v.o.cls == IN_LOCALE)
 					tag = v.o.tstr;
+				else
+					tag = intlcoerces(v);
+			}else
+				typethrow("locale tag required");
+			optv := mkundef();
+			hasopt := 0;
+			if(argv != nil && len argv >= 2){
+				optv = argv[1];
+				if(optv.tag != JsRead->VUNDEF){
+					if(optv.tag == JsRead->VNULL)
+						typethrow("options must be object");
+					hasopt = 1;
+				}
 			}
-			(t, ok) := intlcanon(tag);
-			if(!ok)
-				errthrow(E_RANGE, "invalid language tag");
+			t := intllocale_apply(tag, optv, hasopt);
 			o := ref JsRead->Obj;
 			o.nkind = OK_PLAIN;
 			o.cls = IN_LOCALE;
 			o.tstr = t;
-			if(argv != nil && len argv >= 2 && argv[1].tag == JsRead->VOBJ)
-				o.pval = argv[1];
+			if(hasopt != 0)
+				o.pval = intltoopts(optv, 1);
 			o.proto = intlpro[intlproidx(IN_LOCALE)];
+			sppl := subproto();
+			if(sppl != nil)
+				o.proto = sppl;
 			return mkobj(o);
 		}
 		if((id >= N_DTF_RESOLVED && id <= N_LOCALE_GETWEEK) ||
@@ -35590,10 +36493,53 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				if(x == 1.0) return mkstr("one");
 				return mkstr("other");
 			}
-			if(id == N_COLL_COMPARE){
+			if(id == N_COLL_GETCOMPARE){
 				intlthis(recv, IN_COLL);
-				c := strcmp2(strval(argat(argv, 0)), strval(argat(argv, 1)));
-				return mkint(c);
+				return bindfn(mkn(N_COLL_COMPARE, "compare"),
+					recv);
+			}
+			if(id == N_COLL_COMPARE){
+				ocm := intlthis(recv, IN_COLL);
+				s1 := intlcoerces(argat(argv, 0));
+				s2 := intlcoerces(argat(argv, 1));
+				usage := intlstr(ocm, "usage", "sort");
+				sens := intlstr(ocm, "sensitivity", "variant");
+				coll := intlstr(ocm, "collation", "default");
+				lang := intllang(ocm.tstr, 0);
+				if(intlopt(ocm, "ignorePunctuation").tag ==
+				   JsRead->VBOOL &&
+				   truthy(intlopt(ocm, "ignorePunctuation"))){
+					s1 = intlcollstripunct(s1);
+					s2 = intlcollstripunct(s2);
+				}
+				deSearch := lang == "de" &&
+					usage == "search" &&
+					sens == "variant";
+				phonebk := coll == "phonebk" || deSearch;
+				(b1, m1, c1) := intlcolldecomp(s1, phonebk);
+				(b2, m2, c2) := intlcolldecomp(s2, phonebk);
+				cmp := strcmp2(b1, b2);
+				if(cmp != 0)
+					return mkint(cmp);
+				if(sens == "base")
+					return mkint(0);
+				if(sens != "case"){
+					cmp = strcmp2(m1, m2);
+					if(cmp != 0)
+						return mkint(cmp);
+					if(sens == "accent")
+						return mkint(0);
+				}
+				cmp = strcmp2(c1, c2);
+				if(cmp != 0)
+					return mkint(cmp);
+				if(sens == "case")
+					return mkint(0);
+				if(deSearch)
+					return mkint(strcmp2(strlower(s1),
+						strlower(s2)));
+				return mkint(strcmp2(b1 + m1 + c1,
+					b2 + m2 + c2));
 			}
 			if(id == N_LIST_FORMAT){
 				lfo := intlthis(recv, IN_LIST);
@@ -35702,10 +36648,17 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				}else if(dtyp == "script")
 					dok = len code == 4 &&
 						intldisp_alpha(code);
-				else if(dtyp == "currency")
-					dok = len code == 3 &&
-						intldisp_alpha(code);
-				else if(dtyp == "calendar")
+				else if(dtyp == "currency"){
+					if(len code == 3 &&
+					   intldisp_alpha(code) &&
+					   intl_currencyok(
+					    strupper(code)))
+						return mkstr(code);
+					if(intlstr(odn, "fallback", "code") ==
+					   "none")
+						return mkundef();
+					return mkstr(code);
+				}else if(dtyp == "calendar")
 					dok = intldisp_calok(code);
 				else if(dtyp == "dateTimeField")
 					dok = intldisp_dtfok(code);
@@ -35742,13 +36695,30 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				if(id == N_LOCALE_GETWEEK){
 					wi := ref JsRead->Obj;
 					wi.nkind = OK_PLAIN;
-					setplain(wi, "firstDay", mkint(7));
+					fd := 7;
+					fwv := intlext(recv.o, "fw", "", 0);
+					if(fwv.tag == JsRead->VSTR){
+						fs := strlower(fwv.s);
+						if(fs == "mon") fd = 1;
+						else if(fs == "tue") fd = 2;
+						else if(fs == "wed") fd = 3;
+						else if(fs == "thu") fd = 4;
+						else if(fs == "fri") fd = 5;
+						else if(fs == "sat") fd = 6;
+					}
+					setplain(wi, "firstDay", mkint(fd));
 					we := newlist();
 					listpush(we, mkint(6));
 					listpush(we, mkint(7));
 					setplain(wi, "weekend", mkobj(we));
-					setplain(wi, "minimalDays", mkint(1));
 					return mkobj(wi);
+				}
+				if(id == N_LOCALE_GETTZ){
+					if(intllang(recv.o.tstr, 2) == "")
+						return mkundef();
+					no := newlist();
+					listpush(no, mkstr("UTC"));
+					return mkobj(no);
 				}
 				no := newlist();
 				if(id == N_LOCALE_GETCAL)
@@ -56801,7 +57771,10 @@ if(root.tag != JsRead->VFUNC){
 	setplain(intlpro[1], "format", mkobj(accn));
 	# Collator
 	setplain(intlpro[2], "constructor", mknative(N_COLL_CTOR));
-	setplain(intlpro[2], "compare", mknative(N_COLL_COMPARE));
+	cacc := ref JsRead->Obj;
+	cacc.nkind = OK_ACCESSOR;
+	cacc.gfn = mkn(N_COLL_GETCOMPARE, "get compare");
+	setplain(intlpro[2], "compare", mkobj(cacc));
 	setplain(intlpro[2], "resolvedOptions", mknative(N_COLL_RESOLVED));
 	setplain(intlpro[2], "@@toStringTag", mkstr("Intl.Collator"));
 	# PluralRules
@@ -56851,9 +57824,10 @@ if(root.tag != JsRead->VFUNC){
 	setplain(intlpro[9], "getNumberingSystems", mkn(N_LOCALE_GETNUM, "getNumberingSystems"));
 	setplain(intlpro[9], "getTimeZones", mkn(N_LOCALE_GETTZ, "getTimeZones"));
 	setplain(intlpro[9], "getTextInfo", mkn(N_LOCALE_GETTEXT, "getTextInfo"));
-	lnames := array[] of {"language", "script", "region", "baseName",
-		"calendar", "collation", "hourCycle", "numberingSystem",
-		"caseFirst", "numeric", "timeZone", "textInfo", "weekInfo"};
+	lnames := array[] of {"language", "script", "region", "variants",
+		"baseName", "calendar", "collation", "hourCycle",
+		"numberingSystem", "caseFirst", "numeric", "timeZone",
+		"textInfo", "weekInfo", "firstDayOfWeek"};
 	for(li := 0; li < len lnames; li++){
 		la := ref JsRead->Obj;
 		la.nkind = OK_ACCESSOR;
@@ -56884,6 +57858,7 @@ if(root.tag != JsRead->VFUNC){
 	setplain(setlns, "DurationFormat", mkn(N_DUR_CTOR, "DurationFormat"));
 	setplain(setlns, "Locale", mkn(N_LOCALE_CTOR, "Locale"));
 	setplain(intlns, "@@toStringTag", mkstr("Intl"));
+	pfset(intlns, "@@toStringTag", P_NONENUM | P_NONWRITE, 1);
 	setg(g, "Intl", mkobj(intlns));
 	nat("DateTimeFormat", N_DTF_CTOR);
 	nat("NumberFormat", N_NF_CTOR);
