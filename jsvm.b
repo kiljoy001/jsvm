@@ -37576,9 +37576,9 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				mv := getprop(xv, "@@iterator");
 				if(mv.tag == JsRead->VFUNC || mv.tag == VNATIVE){
 					it := callv(g, rr, mv, xv, nil);
+					# GetIteratorDirect just reads next; a
+					# non-callable value fails at the first step
 					nv := getprop(it, "next");
-					if(nv.tag != JsRead->VFUNC && nv.tag != VNATIVE)
-						typethrow("iterator has no next method");
 					pushv(fr, it);
 					pushv(fr, nv);
 					# an enumerator marker: unwinding past this
@@ -37683,6 +37683,8 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			}
 			if(gen != 0 &&
 			   (itv.tag == JsRead->VOBJ || itv.tag == JsRead->VFUNC)){
+				if(nxt.tag != JsRead->VFUNC && nxt.tag != VNATIVE)
+					typethrow("iterator next is not a function");
 				# IteratorStepValue: any abrupt completion while
 				# stepping marks the record done, so unwinding must
 				# not call return
@@ -37753,8 +37755,19 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				fr.sp -= 3;
 			else if(itv.tag == JsRead->VOBJ || itv.tag == JsRead->VFUNC){
 				rv := getprop(itv, "return");
-				if(rv.tag == JsRead->VFUNC || rv.tag == VNATIVE)
-					callv(g, rr, rv, itv, nil);
+				if(rv.tag != JsRead->VUNDEF &&
+				   rv.tag != JsRead->VNULL &&
+				   rv.tag != JsRead->VFUNC &&
+				   rv.tag != VNATIVE)
+					typethrow("iterator return is not a function");
+				if(rv.tag == JsRead->VFUNC || rv.tag == VNATIVE){
+					# a normal completion requires an object
+					# result from return (7.4.6 step 9)
+					rcv := callv(g, rr, rv, itv, nil);
+					if(rcv.tag != JsRead->VOBJ &&
+					   rcv.tag != JsRead->VFUNC)
+						typethrow("iterator return did not return an object");
+				}
 				fr.sp -= 3;
 			}else
 				fr.sp -= 3;
