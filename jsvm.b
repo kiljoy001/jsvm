@@ -30596,21 +30596,86 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 	}
 	if(id == N_REGEX_ESCAPE){
 		av := argat(argv, 0);
-		if(av.tag == JsRead->VOBJ && av.o.nkind == OK_SYMBOL)
-			typethrow("Cannot convert a Symbol to a string");
-		str := strval(toprim(curg, currr, av, "string"));
+		if(av.tag != JsRead->VSTR)
+			typethrow("RegExp.escape requires a string");
+		str := av.s;
 		out := "";
+		hx := "0123456789abcdef";
 		for(i := 0; i < len str; i++){
-			c := str[i];
-			if(c == '^' || c == '$' || c == '\\' || c == '.' ||
-			   c == '*' || c == '+' || c == '?' || c == '(' ||
-			   c == ')' || c == '[' || c == ']' || c == '{' ||
-			   c == '}' || c == '|' || c == '/'){
-				out += "\\" + str[i:i+1];
-			}else if(i == 0 && c >= '0' && c <= '9')
-				out += sys->sprint("\\x%02x", int c);
-			else
-				out += str[i:i+1];
+			cp := int str[i];
+			ch := str[i:i+1];
+			# initial ASCII letter or digit
+			if(len out == 0 &&
+			   ((cp >= '0' && cp <= '9') ||
+			    (cp >= 'A' && cp <= 'Z') ||
+			    (cp >= 'a' && cp <= 'z'))){
+				out += "\\x" +
+					hx[(cp >> 4):((cp >> 4) + 1)] +
+					hx[(cp & 15):((cp & 15) + 1)];
+				continue;
+			}
+			if(cp == 9){
+				out += "\\t";
+				continue;
+			}
+			if(cp == 10){
+				out += "\\n";
+				continue;
+			}
+			if(cp == 11){
+				out += "\\v";
+				continue;
+			}
+			if(cp == 12){
+				out += "\\f";
+				continue;
+			}
+			if(cp == 13){
+				out += "\\r";
+				continue;
+			}
+			if(cp == '^' || cp == '$' || cp == '\\' ||
+			   cp == '.' || cp == '*' || cp == '+' ||
+			   cp == '?' || cp == '(' || cp == ')' ||
+			   cp == '[' || cp == ']' || cp == '{' ||
+			   cp == '}' || cp == '|' || cp == '/'){
+				out += "\\" + ch;
+				continue;
+			}
+			esc := 0;
+			if(cp == ',' || cp == '-' || cp == '=' ||
+			   cp == '<' || cp == '>' || cp == '#' ||
+			   cp == '&' || cp == '!' || cp == '%' ||
+			   cp == ':' || cp == ';' || cp == '@' ||
+			   cp == '~' || cp == 39 || cp == '`' ||
+			   cp == '"')
+				esc = 1;
+			if(cp == ' ' || cp == 160 || cp == 16r1680 ||
+			   (cp >= 16r2000 && cp <= 16r200A) ||
+			   cp == 16r2028 || cp == 16r2029 ||
+			   cp == 16r202F || cp == 16r205F ||
+			   cp == 16r3000 || cp == 16rFEFF)
+				esc = 1;
+			if(cp >= 16rD800 && cp <= 16rDFFF)
+				esc = 1;
+			if(esc){
+				if(cp <= 16rFF)
+					out += "\\x" +
+						hx[(cp >> 4):((cp >> 4) + 1)] +
+						hx[(cp & 15):((cp & 15) + 1)];
+				else{
+					out += "\\u";
+					out += hx[((cp >> 12) & 15):
+						(((cp >> 12) & 15) + 1)];
+					out += hx[((cp >> 8) & 15):
+						(((cp >> 8) & 15) + 1)];
+					out += hx[((cp >> 4) & 15):
+						(((cp >> 4) & 15) + 1)];
+					out += hx[(cp & 15):
+						((cp & 15) + 1)];
+				}
+			}else
+				out += ch;
 		}
 		return mkstr(out);
 	}
