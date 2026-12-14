@@ -2063,6 +2063,75 @@ arr_reduce_generic(recv: JsRead->V, id: int,
 	return acc8;
 }
 
+addbigidx(idxs: ref JsRead->Obj, x: real)
+{
+	for(i := 0; i < idxs.nelem; i++)
+		if(numval(idxs.elems[i]) == x)
+			return;
+	listpush(idxs, mkreal(x));
+}
+
+arr_unshift_big(recv: JsRead->V, lenr: real,
+                argv: array of JsRead->V, karg: int): JsRead->V
+{
+	i: int;
+	j: int;
+	nm: string;
+	ix: real;
+	frm: real;
+	x: real;
+	cv: real;
+	frmKey: string;
+	toKey: string;
+	val: JsRead->V;
+	ks := arr_bigkeys(recv, lenr + real karg + 1.0);
+	idxs := newlist();
+	for(i = 0; i < ks.nelem; i++){
+		nm = strval(ks.elems[i]);
+		ix = arrnamer(nm);
+		if(ix < 0.0)
+			continue;
+		if(ix < lenr)
+			addbigidx(idxs, ix);
+		if(ix >= real karg && ix < lenr + real karg){
+			frm = ix - real karg;
+			if(frm >= 0.0 && frm < lenr)
+				addbigidx(idxs, frm);
+		}
+	}
+	for(i = 1; i < idxs.nelem; i++){
+		ck := idxs.elems[i];
+		cv = numval(ck);
+		j = i - 1;
+		for(; j >= 0 && numval(idxs.elems[j]) < cv; j--)
+			idxs.elems[j+1] = idxs.elems[j];
+		idxs.elems[j+1] = ck;
+	}
+	for(i = 0; i < idxs.nelem; i++){
+		x = numval(idxs.elems[i]);
+		if(x < 0.0 || x >= lenr)
+			continue;
+		frmKey = strval(idxval(x));
+		toKey = strval(idxval(x + real karg));
+		if(hasprop(recv, frmKey, 0)){
+			val = getprop(recv, frmKey);
+			setprop(recv, toKey, val);
+			if(setok == 0)
+				typethrow("cannot set property");
+		}else{
+			if(delprop(recv, mkstr(toKey)) == 0)
+				typethrow("cannot delete property");
+		}
+	}
+	for(j = 0; j < karg; j++){
+		setprop(recv, strval(idxval(real j)), argv[j]);
+		if(setok == 0)
+			typethrow("cannot set property");
+	}
+	arrsetprop(recv, "length", idxval(lenr + real karg));
+	return idxval(lenr + real karg);
+}
+
 array_mutator_big(id: int, recv: JsRead->V, argv: array of JsRead->V,
                   lenr: real): JsRead->V
 {
@@ -2078,6 +2147,186 @@ array_mutator_big(id: int, recv: JsRead->V, argv: array of JsRead->V,
 	dst: real;
 	snm: string;
 	dkey: JsRead->V;
+	karg: int;
+	newlen: real;
+	keyv: string;
+	argcs: int;
+	icnt: int;
+	st: real;
+	delc: real;
+	rem: ref JsRead->Obj;
+	lower: real;
+	upper: real;
+	lkey: string;
+	ukey: string;
+	lpresent: int;
+	upresent: int;
+	lowv: JsRead->V;
+	upv: JsRead->V;
+	if(id == N_ARR_UNSHIFT){
+		karg = 0;
+		if(argv != nil)
+			karg = len argv;
+		if(karg == 0){
+			arrsetprop(recv, "length", idxval(lenr));
+			return idxval(lenr);
+		}
+		if(lenr + real karg > 9007199254740991.0)
+			typethrow("Too many arguments");
+		return arr_unshift_big(recv, lenr, argv, karg);
+	}
+	if(id == N_ARR_REVERSE){
+		for(lower = 0.0; lower < lenr / 2.0;
+		    lower = lower + 1.0){
+			upper = lenr - 1.0 - lower;
+			lkey = strval(idxval(lower));
+			ukey = strval(idxval(upper));
+			lpresent = hasprop(recv, lkey, 0);
+			lowv = mkundef();
+			if(lpresent != 0)
+				lowv = getprop(recv, lkey);
+			upresent = hasprop(recv, ukey, 0);
+			upv = mkundef();
+			if(upresent != 0)
+				upv = getprop(recv, ukey);
+			if(lpresent != 0 && upresent != 0){
+				setprop(recv, lkey, upv);
+				if(setok == 0)
+					typethrow("cannot set property");
+				setprop(recv, ukey, lowv);
+				if(setok == 0)
+					typethrow("cannot set property");
+			}else if(lpresent == 0 && upresent != 0){
+				setprop(recv, lkey, upv);
+				if(setok == 0)
+					typethrow("cannot set property");
+				if(delprop(recv, mkstr(ukey)) == 0)
+					typethrow("cannot delete property");
+			}else if(lpresent != 0 && upresent == 0){
+				if(delprop(recv, mkstr(lkey)) == 0)
+					typethrow("cannot delete property");
+				setprop(recv, ukey, lowv);
+				if(setok == 0)
+					typethrow("cannot set property");
+			}
+		}
+		return recv;
+	}
+	if(id == N_ARR_PUSH){
+		karg = 0;
+		if(argv != nil)
+			karg = len argv;
+		if(lenr + real karg > 9007199254740991.0)
+			typethrow("Too many arguments");
+		for(karg = 0; karg < len argv; karg++)
+			arrsetindex(recv, idxval(lenr + real karg),
+				argv[karg]);
+		karg = 0;
+		if(argv != nil)
+			karg = len argv;
+		newlen = lenr + real karg;
+		arrsetprop(recv, "length", idxval(newlen));
+		return idxval(newlen);
+	}
+	if(id == N_ARR_POP){
+		if(lenr <= 0.0){
+			arrsetprop(recv, "length", mkint(0));
+			return mkundef();
+		}
+		newlen = lenr - 1.0;
+		keyv = strval(mkreal(newlen));
+		v = getprop(recv, keyv);
+		if(delprop(recv, mkstr(keyv)) == 0)
+			typethrow("Cannot delete property");
+		arrsetprop(recv, "length", idxval(newlen));
+		return v;
+	}
+	if(id == N_ARR_SPLICE){
+		argcs = 0;
+		if(argv != nil)
+			argcs = len argv;
+		st = 0.0;
+		if(argcs >= 1)
+			st = tointreal(argv[0], 0.0);
+		if(st < 0.0)
+			st += lenr;
+		if(st < 0.0)
+			st = 0.0;
+		if(st > lenr)
+			st = lenr;
+		icnt = 0;
+		if(argcs > 2)
+			icnt = argcs - 2;
+		if(argcs == 0)
+			delc = 0.0;
+		else if(argcs == 1)
+			delc = lenr - st;
+		else{
+			delc = tointreal(argv[1], 0.0);
+			if(delc < 0.0)
+				delc = 0.0;
+			if(delc > lenr - st)
+				delc = lenr - st;
+		}
+		if(lenr - delc + real icnt > 9007199254740991.0)
+			typethrow("Cannot splice beyond integer limit");
+		if(delc > 4294967295.0)
+			errthrow(E_RANGE, "Invalid array length");
+		rem = newlist();
+		kf = 0.0;
+		for(; kf < delc; kf = kf + 1.0){
+			src = st + kf;
+			dkey = idxval(src);
+			if(hasprop(recv, strval(dkey), 0))
+				listpush(rem, getprop(recv,
+					strval(dkey)));
+			else
+				listpush(rem, mkundef());
+		}
+		if(real icnt < delc){
+			kf = st + delc;
+			for(; kf < lenr; kf = kf + 1.0){
+				srcc := idxval(kf);
+				dkey = idxval(kf - delc + real icnt);
+				if(hasprop(recv, strval(srcc), 0))
+					arrsetindex(recv, dkey,
+						getprop(recv,
+						 strval(srcc)));
+				else if(delprop(recv, dkey) == 0)
+					typethrow("cannot delete property");
+			}
+			kf = lenr - 1.0;
+			for(; kf >= lenr - delc + real icnt;
+			    kf = kf - 1.0){
+				dkey = idxval(kf);
+				if(delprop(recv, dkey) == 0)
+					typethrow("cannot delete property");
+				if(kf == 0.0)
+					break;
+			}
+		}else if(real icnt > delc){
+			kf = lenr - 1.0;
+			for(; kf >= st; kf = kf - 1.0){
+				src = kf;
+				dst = kf - delc + real icnt;
+				snm = strval(idxval(src));
+				dkey = idxval(dst);
+				if(hasprop(recv, snm, 0))
+					arrsetindex(recv, dkey,
+						getprop(recv, snm));
+				else if(delprop(recv, dkey) == 0)
+					typethrow("cannot delete property");
+				if(kf == 0.0)
+					break;
+			}
+		}
+		for(i := 0; i < icnt; i++)
+			arrsetindex(recv, idxval(st + real i),
+				argv[i + 2]);
+		newlen = lenr - delc + real icnt;
+		arrsetprop(recv, "length", idxval(newlen));
+		return mkobj(rem);
+	}
 	if(id == N_ARR_FILL){
 		v = argat(argv, 0);
 		lo = 0.0;
@@ -2163,7 +2412,7 @@ array_mutator(id: int, recv: JsRead->V, argv: array of JsRead->V): JsRead->V
 		else if(isinfx(xl) || xl > 9007199254740991.0)
 			lr = 9007199254740991.0;
 		else
-			lr = real truncr(xl);
+			lr = dtruncr(xl);
 		lv: JsRead->V;
 		if(lr <= 2147483647.0)
 			lv = mkint(truncr(lr));
@@ -2173,7 +2422,10 @@ array_mutator(id: int, recv: JsRead->V, argv: array of JsRead->V): JsRead->V
 		return lv;
 	}
 	lr0 := arrlenreal(recv);
-	if((id == N_ARR_FILL || id == N_ARR_COPYWITHIN) &&
+	if((id == N_ARR_FILL || id == N_ARR_COPYWITHIN ||
+	    id == N_ARR_PUSH || id == N_ARR_POP ||
+	    id == N_ARR_SPLICE || id == N_ARR_REVERSE ||
+	    id == N_ARR_UNSHIFT) &&
 	   lr0 > 2147483647.0)
 		return array_mutator_big(id, recv, argv, lr0);
 	n: int;
@@ -5298,7 +5550,9 @@ getproprecv(p: ref JsRead->Obj, recv: JsRead->V, name: string): JsRead->V
 	if(q == nil){
 		if(p == objproto)
 			return mkundef();
-		q = objproto;
+		q = implicitproto(p);
+		if(q == nil)
+			return mkundef();
 	}
 	if(q != nil && q != p)
 		return getproprecv(q, recv, name);
@@ -35486,6 +35740,13 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return acc;
 		}
 		if(id == N_ARR_LASTINDEX){
+			if(recv.tag == JsRead->VOBJ &&
+			   recv.o.nkind == OK_LIST &&
+			   recv.o.takind == 0 &&
+			   hasplain(recv.o, "@@alen"))
+				return arr_indexof_big(recv,
+					N_ARR_LASTINDEX, argv,
+					arrlenreal(recv));
 			target := argat(argv, 0);
 			n = taN;
 			if(n == 0)
@@ -35633,8 +35894,11 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				n = 0;
 			if(o.takind != 0){
 				tavalidate(recv);
-				if(taoob(recv) != 0)
+				if(taoob(recv) != 0){
+					if(tamethod == 0)
+						return orig2;
 					typethrow("typed array is out of bounds");
+				}
 				curLen := talen(o);
 				if(hi > curLen)
 					hi = curLen;
@@ -35722,6 +35986,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					setplain(remv.o, holekey(i),
 						mkbool(1));
 			}
+			setprop(remv, "length", mkint(dc));
 			if(o.nelem != oldlen || o.frozen != 0 ||
 			   (pfget(o, "@@length") & P_NONWRITE) != 0){
 				arr_splice_rest(recv, oldlen, st, dc, ni,
@@ -39105,7 +39370,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					typethrow("comparator is not a function");
 			}
 			lv0 := getprop(recv, "length");
-			if(lv0.tag == JsRead->VREAL &&
+			if(id != N_ARR_TOSPLICED && lv0.tag == JsRead->VREAL &&
 			   !isnanx(lv0.r) && lv0.r > 4294967295.0)
 				errthrow(E_RANGE, "invalid array length");
 		}
@@ -39252,37 +39517,48 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		}
 		if(id == N_ARR_TOSPLICED){
 			no := newlist();
-			lensp := alenv(recv);
+			lensp := arrlenreal(recv);
 			argc4b := 0;
 			if(argv != nil)
 				argc4b = len argv;
-			st := 0;
-			dc := 0;
+			st: real;
+			dc: real;
+			st = 0.0;
+			dc = 0.0;
 			if(argc4b >= 1){
-				st = tointarg(argv[0], 0);
-				if(st < 0)
+				st = tointreal(argv[0], 0.0);
+				if(st < 0.0)
 					st += lensp;
-				if(st < 0)
-					st = 0;
+				if(st < 0.0)
+					st = 0.0;
 				if(st > lensp)
 					st = lensp;
 				if(argc4b == 1)
 					dc = lensp - st;
 				else{
-					dc = tointarg(argv[1], 0);
-					if(dc < 0)
-						dc = 0;
+					dc = tointreal(argv[1], 0.0);
+					if(dc < 0.0)
+						dc = 0.0;
 					if(dc > lensp - st)
 						dc = lensp - st;
 				}
 			}
-			for(i = 0; i < st; i++)
-				listpush(no, getindex(recv, mkint(i)));
+			insc := 0;
+			if(argc4b > 2)
+				insc = argc4b - 2;
+			nlen := lensp - dc + real insc;
+			if(nlen > 9007199254740991.0)
+				typethrow("Invalid array length");
+			if(nlen > 4294967295.0)
+				errthrow(E_RANGE, "Invalid array length");
+			kf := 0.0;
+			for(; kf < st; kf = kf + 1.0)
+				listpush(no, getindex(recv, idxval(kf)));
 			if(argv != nil)
 				for(i = 2; i < len argv; i++)
 					listpush(no, argv[i]);
-			for(i = st+dc; i < lensp; i++)
-				listpush(no, getindex(recv, mkint(i)));
+			for(kf = st + dc; kf < lensp; kf = kf + 1.0)
+				listpush(no, getindex(recv, idxval(kf)));
 			return mkobj(no);
 		}
 		if(id == N_ARR_WITH){
@@ -43481,6 +43757,24 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					mkint(n + len argv));
 				return mkint(n + len argv);
 			}
+			if(hasplain(o, "@@alen")){
+				lrP := arrlenreal(recv);
+				kargc := 0;
+				if(argv != nil)
+					kargc = len argv;
+				for(pkp := 0; pkp < kargc; pkp++)
+					arrsetindex(recv,
+						idxval(lrP + real pkp),
+						argv[pkp]);
+				nlP := lrP + real kargc;
+				if(nlP > 4294967295.0)
+					errthrow(E_RANGE,
+						"Invalid array length");
+				setprop(recv, "length", idxval(nlP));
+				if(setok == 0)
+					typethrow("Cannot assign property");
+				return idxval(nlP);
+			}
 			if(o.frozen != 0 ||
 			   (pfget(o, "@@length") & P_NONWRITE) != 0)
 				return array_mutator(id, recv, argv);
@@ -43533,6 +43827,13 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				sep = symstr(argv[0]);
 			return mkstr(joinarraylen(o, sep, lnj));
 		N_ARR_INDEXOF =>
+			if(recv.tag == JsRead->VOBJ &&
+			   recv.o.nkind == OK_LIST &&
+			   recv.o.takind == 0 &&
+			   hasplain(recv.o, "@@alen"))
+				return arr_indexof_big(recv,
+					N_ARR_INDEXOF, argv,
+					arrlenreal(recv));
 			target := argat(argv, 0);
 			n = o.nelem;
 			if(n == 0)
@@ -45552,6 +45853,7 @@ Frame: adt {
 	args:	array of JsRead->V;
 	argc:	int;
 	argslots:	int;
+	argshared:	int;
 	argcells:	array of ref JsRead->Obj;
 	ncatch:	int;
 	pending:	JsRead->V;
@@ -48823,13 +49125,8 @@ concatspread(v: JsRead->V): int
 		if(v.o.nkind == OK_LIST)
 			return v.o.takind == 0 &&
 				v.o.tstr != "@@args";
-		if(v.o.nkind == OK_PROXY){
-			tv := v.o.pval;
-			if(tv.tag == JsRead->VOBJ &&
-			   tv.o.nkind == OK_LIST &&
-			   tv.o.takind == 0)
-				return 1;
-		}
+		if(v.o.nkind == OK_PROXY)
+			return isarrayval(v);
 	}
 	return 0;
 }
@@ -49058,6 +49355,17 @@ arrspeciescreatev(recv: JsRead->V, nv: JsRead->V): JsRead->V
 {
 	# ArraySpeciesCreate is only consulted when the receiver IsArray
 	isarr := 0;
+	nreal := 0.0;
+	if(nv.tag == JsRead->VINT)
+		nreal = real nv.b;
+	else if(nv.tag == JsRead->VREAL)
+		nreal = nv.r;
+	else if(nv.tag == JsRead->VOBJ && nv.o.nkind == OK_BOX &&
+	   (nv.o.pval.tag == JsRead->VINT ||
+	    nv.o.pval.tag == JsRead->VREAL))
+		nreal = numval(nv.o.pval);
+	else
+		nreal = numval(nv);
 	if(recv.tag == JsRead->VOBJ){
 		if(recv.o.nkind == OK_LIST && recv.o.takind == 0)
 			isarr = 1;
@@ -49071,8 +49379,12 @@ arrspeciescreatev(recv: JsRead->V, nv: JsRead->V): JsRead->V
 				isarr = 1;
 		}
 	}
-	if(!isarr)
+	if(!isarr){
+		if(isnanx(nreal) || nreal < 0.0 ||
+		   nreal > 4294967295.0)
+			errthrow(E_RANGE, "Invalid array length");
 		return mkobj(newlist());
+	}
 	sp := mkundef();
 	cv := getprop(recv, "constructor");
 	if((cv.tag == JsRead->VOBJ && cv.o.nkind != OK_SYMBOL) ||
@@ -49083,8 +49395,12 @@ arrspeciescreatev(recv: JsRead->V, nv: JsRead->V): JsRead->V
 	}else
 		sp = cv;
 	if(sp.tag == JsRead->VUNDEF ||
-	   (sp.tag == VNATIVE && sp.b == N_ARRAY_CTOR))
+	   (sp.tag == VNATIVE && sp.b == N_ARRAY_CTOR)){
+		if(isnanx(nreal) || nreal < 0.0 ||
+		   nreal > 4294967295.0)
+			errthrow(E_RANGE, "Invalid array length");
 		return mkobj(newlist());
+	}
 	if(sp.tag != JsRead->VFUNC && sp.tag != VNATIVE &&
 	   !(sp.tag == JsRead->VOBJ && sp.o.nkind == OK_BOUND))
 		typethrow("species is not a constructor");
@@ -50512,6 +50828,7 @@ frameinit(fr: ref Frame, f: ref JsRead->Func,
 			fr.args[i].tag = JsRead->VUNDEF;
 	}
 	fr.argslots = na;
+	fr.argshared = 0;
 	fr.argcells = nil;
 }
 
@@ -50539,6 +50856,11 @@ acquireframe(f: ref JsRead->Func, args: array of JsRead->V,
 
 releaseframe(fr: ref Frame)
 {
+	if(fr.argshared != 0){
+		fr.args = nil;
+		fr.argslots = 0;
+		fr.argshared = 0;
+	}
 	fr.f = nil;
 	fr.rr = nil;
 	fr.env = nil;
@@ -51358,6 +51680,11 @@ reenter(fr: ref Frame, fv: JsRead->V, argv: array of JsRead->V, recv: JsRead->V)
 		for(i = 0; i < nl; i++)
 			fr.loc[i].tag = JsRead->VUNDEF;
 	fr.cells = nil;
+	if(fr.argshared != 0){
+		fr.args = nil;
+		fr.argslots = 0;
+		fr.argshared = 0;
+	}
 	fr.argc = 0;
 	if(argv != nil)
 		fr.argc = len argv;
@@ -51936,8 +52263,10 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 					for(ci := 0; ci < nh; ci++)
 						cp[ci] = fr.args[ci];
 					o.elems = cp;
-				}else
+				}else{
 					o.elems = fr.args;
+					fr.argshared = 1;
+				}
 				o.nelem = nh;
 				o.off = nh;
 				o.tstr = "@@args";
