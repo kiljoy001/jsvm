@@ -1574,6 +1574,36 @@ arrprotoprop(recv: JsRead->V, i: int, v: JsRead->V): int
 	return 0;
 }
 
+arr_has_elemkey(o: ref JsRead->Obj): int
+{
+	for(i := 0; i < o.nprop; i++)
+		if(elemprop(o.props[i].name) >= 0)
+			return 1;
+	return 0;
+}
+
+arr_has_protoidx(o: ref JsRead->Obj): int
+{
+	hp: ref JsRead->Obj;
+	hp = o.proto;
+	if(hp == nil)
+		hp = arrproto;
+	for(hdi := 0; hdi < 64 && hp != nil; hdi++){
+		for(hpi := 0; hpi < hp.nprop; hpi++)
+			if(arrayname(hp.props[hpi].name) >= 0)
+				return 1;
+		if(hp == arrproto)
+			break;
+		if(hp.proto != nil)
+			hp = hp.proto;
+		else if(hp == objproto)
+			break;
+		else
+			hp = objproto;
+	}
+	return 0;
+}
+
 # mutators perform Set(..., true): fail on frozen objects and read-only length
 arrmutcheck(recv: JsRead->V)
 {
@@ -1621,8 +1651,22 @@ arrhasidx(o: ref JsRead->Obj, i: int): int
 arrsetthrow(o: ref JsRead->Obj, i: int, v: JsRead->V)
 {
 	ek := elemkey(i);
-	if(hasplain(o, ek) && (pfget(o, ek) & P_NONWRITE) != 0)
-		typethrow("Cannot assign to read only property");
+	if(hasplain(o, ek)){
+		evx := getplain(o, ek);
+		if(evx.tag == JsRead->VOBJ &&
+		   evx.o.nkind == OK_ACCESSOR){
+			if(evx.o.sfn.tag == JsRead->VFUNC ||
+			   evx.o.sfn.tag == VNATIVE)
+				callv(curg, currr, evx.o.sfn,
+					mkobj(o),
+					array[1] of {* => v});
+			else
+				typethrow("property has no setter");
+			return;
+		}
+		if((pfget(o, ek) & P_NONWRITE) != 0)
+			typethrow("Cannot assign to read only property");
+	}
 	if(o.frozen == 1)
 		typethrow("object is not extensible");
 	if(i >= o.nelem || hasplain(o, holekey(i))){
@@ -35041,7 +35085,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(o.takind != 0)
 				lenf = talen(o);
 			v := argat(argv, 0);
-			if(o.takind != 0)
+			if(o.takind != 0 && tamethod != 0)
 				v = tacoerce(o.takind, v);
 			lo := 0;
 			hi := lenf;
@@ -35091,9 +35135,13 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				}
 			}
 			for(i = lo; i < hi; i++){
-				if(o.takind != 0)
-					taset1(o, i, v);
-				else
+				if(o.takind != 0){
+					vvf := v;
+					if(tamethod == 0)
+						vvf = tacoerce(o.takind,
+							v);
+					taset1(o, i, vvf);
+				}else
 					arrsetthrow(o, i, v);
 			}
 			return orig2;
@@ -35178,6 +35226,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return orig2;
 		}
 		if(id == N_ARR_SPLICE){
+			if(arr_has_protoidx(o) != 0 ||
+			   arr_has_elemkey(o) != 0)
+				return array_mutator(id, recv, argv);
 			if(o.takind == 0 &&
 			   (pfget(o, "@@length") & P_NONWRITE) != 0)
 				typethrow("attempt to change a readonly array length");
@@ -35218,15 +35269,26 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					setplain(remv.o, holekey(i),
 						mkbool(1));
 			}
+			oldsp := o.nelem;
+			newn := oldsp - dc + ni;
 			ne := newlist();
-			for(i = 0; i < st; i++)
-				listpush(ne, o.elems[i]);
+			ensure_len(ne, newn);
+			for(i = 0; i < st; i++){
+				ne.elems[i] = o.elems[i];
+				if(holeget(o, i))
+					holeset(ne, i);
+			}
 			for(i = 0; i < ni; i++)
-				listpush(ne, argv[i+2]);
-			for(i = st+dc; i < o.nelem; i++)
-				listpush(ne, o.elems[i]);
+				ne.elems[st+i] = argv[i+2];
+			for(i = st+dc; i < oldsp; i++){
+				di := i - dc + ni;
+				ne.elems[di] = o.elems[i];
+				if(holeget(o, i))
+					holeset(ne, di);
+			}
 			o.elems = ne.elems;
-			o.nelem = ne.nelem;
+			o.nelem = newn;
+			o.hbits = ne.hbits;
 			return remv;
 		}
 		if(id == N_ARR_FLAT || id == N_ARR_FLATMAP){
@@ -42711,6 +42773,11 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(id == N_ARR_MAP || id == N_ARR_FILTER ||
 		   id == N_ARR_FOREACH)
 			needcb(argv);
+		if(id == N_ARR_JOIN &&
+		   !(recv.tag == JsRead->VOBJ &&
+		     recv.o.nkind == OK_LIST))
+			return mkstr(arr_join_generic(g, rr, recv,
+				argv));
 		if(id == N_ARR_FOREACH &&
 		   !(recv.tag == JsRead->VOBJ &&
 		     recv.o.nkind == OK_LIST)){
@@ -43030,6 +43097,19 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(cmp.tag != JsRead->VUNDEF && !callable(cmp))
 				typethrow("comparator is not a function");
 			j: int;
+			if(o.takind != 0 && tamethod == 0){
+				xsrt := numval(toprim(g, rr,
+					getprop(recv, "length"), "number"));
+				lensrt := 0;
+				if(!isnanx(xsrt) && xsrt > 0.0){
+					if(isinfx(xsrt) || xsrt > 1000000.0)
+						lensrt = 1000000;
+					else
+						lensrt = truncr(xsrt);
+				}
+				arr_sort_generic(g, rr, recv, lensrt, cmp);
+				return orig;
+			}
 			if(o.takind != 0){
 				lens := talen(o);
 				svt := newlist();
@@ -46947,6 +47027,8 @@ inv_own(tv: JsRead->V, name: string): int
 {
 	if(tv.tag == JsRead->VOBJ){
 		if(tv.o.nkind == OK_LIST){
+			if(name == "length")
+				return 1;
 			i := arrayname(name);
 			if(i >= 0){
 				if(hasplain(tv.o, holekey(i)))
@@ -46974,6 +47056,9 @@ inv_flags(tv: JsRead->V, name: string): int
 {
 	if(tv.tag == JsRead->VOBJ){
 		if(tv.o.nkind == OK_LIST){
+			if(name == "length")
+				return P_NONENUM | P_NONCONF |
+					pfget(tv.o, "@@length");
 			i := arrayname(name);
 			if(i >= 0){
 				ek := elemkey(i);
@@ -46996,6 +47081,8 @@ inv_get(tv: JsRead->V, name: string): JsRead->V
 {
 	if(tv.tag == JsRead->VOBJ){
 		if(tv.o.nkind == OK_LIST){
+			if(name == "length")
+				return getprop(mkobj(tv.o), "length");
 			i := arrayname(name);
 			if(i >= 0){
 				ek := elemkey(i);
@@ -48129,7 +48216,8 @@ cset(tgt: JsRead->V, k: int, val: JsRead->V)
 {
 	# CreateDataPropertyOrThrow: define a configurable data property
 	if(tgt.tag == JsRead->VOBJ && tgt.o.nkind == OK_LIST &&
-	   tgt.o.takind == 0){
+	   tgt.o.takind == 0 && tgt.o.frozen == 0 &&
+	   (pfget(tgt.o, "@@length") & P_NONWRITE) == 0){
 		# ordinary arrays: write the element slot directly. Going
 		# through the generic define path appends one plain property
 		# per index, which is quadratic for large results.
@@ -48141,12 +48229,16 @@ cset(tgt: JsRead->V, k: int, val: JsRead->V)
 				# an explicitly defined element is replaced by a
 				# plain data property
 				delprop(tgt, mkstr(ek));
+				if(k > tgt.o.nelem)
+					addhole(tgt.o, tgt.o.nelem, k);
 				ensure_len(tgt.o, k + 1);
 				tgt.o.elems[k] = val;
 				delprop(tgt, mkstr(holekey(k)));
 				return;
 			}
 		}else{
+			if(k > tgt.o.nelem)
+				addhole(tgt.o, tgt.o.nelem, k);
 			ensure_len(tgt.o, k + 1);
 			tgt.o.elems[k] = val;
 			delprop(tgt, mkstr(holekey(k)));
@@ -48178,6 +48270,8 @@ cset(tgt: JsRead->V, k: int, val: JsRead->V)
 # @@isConcatSpreadable / IsArray for concat
 concatspread(v: JsRead->V): int
 {
+	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_SYMBOL)
+		return 0;
 	if(v.tag == JsRead->VOBJ || v.tag == JsRead->VFUNC){
 		isc := getprop(v, "@@isConcatSpreadable");
 		if(isc.tag != JsRead->VUNDEF)
@@ -48208,8 +48302,13 @@ cdefine(tgt: JsRead->V, k: int, val: JsRead->V)
 		setindex(tgt, mkint(k), val);
 		return;
 	}
+	if(tgt.tag == JsRead->VOBJ && tgt.o.nkind == OK_LIST &&
+	   tgt.o.takind == 0){
+		cset(tgt, k, val);
+		return;
+	}
 	if(tgt.tag == JsRead->VOBJ &&
-	   (tgt.o.nkind == OK_PLAIN || tgt.o.nkind == OK_LIST)){
+	   tgt.o.nkind == OK_PLAIN){
 		d := ref JsRead->Obj;
 		d.nkind = OK_PLAIN;
 		setplain(d, "value", val);
@@ -49147,6 +49246,45 @@ tasetok(o: ref JsRead->Obj, i: int): int
 joinarray(o: ref JsRead->Obj, sep: string): string
 {
 	return joinarraylen(o, sep, o.nelem);
+}
+
+arr_join_generic(g: ref G, rr: ref JsRead->R, recv: JsRead->V,
+                 argv: array of JsRead->V): string
+{
+	lv := getprop(recv, "length");
+	x := numval(toprim(g, rr, lv, "number"));
+	n := 0;
+	if(!isnanx(x) && x > 0.0){
+		if(isinfx(x) || x > 1000000.0)
+			n = 1000000;
+		else
+			n = truncr(x);
+	}
+	sep := ",";
+	if(argv != nil && len argv >= 1 &&
+	   argv[0].tag != JsRead->VUNDEF){
+		sp := argv[0];
+		if(sp.tag == JsRead->VOBJ && sp.o.nkind == OK_SYMBOL)
+			typethrow("cannot convert a Symbol to a string");
+		if(sp.tag == JsRead->VOBJ || sp.tag == JsRead->VFUNC)
+			sp = toprim(g, rr, sp, "string");
+		sep = strval(sp);
+	}
+	out := "";
+	for(i := 0; i < n; i++){
+		if(i > 0)
+			out += sep;
+		ev := getindex(recv, mkint(i));
+		if(ev.tag == JsRead->VUNDEF || ev.tag == JsRead->VNULL)
+			continue;
+		if(ev.tag == JsRead->VOBJ &&
+		   ev.o.nkind == OK_SYMBOL)
+			typethrow("cannot convert a Symbol to a string");
+		if(ev.tag == JsRead->VOBJ || ev.tag == JsRead->VFUNC)
+			ev = toprim(g, rr, ev, "string");
+		out += strval(ev);
+	}
+	return out;
 }
 
 joinarraylen(o: ref JsRead->Obj, sep: string, lnj: int): string
@@ -51539,13 +51677,22 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			pushv(fr, mkobj(io));
 		K_FOR_IN_NEXT =>
 			ev := topv(fr);
-			if(ev.tag == JsRead->VOBJ && ev.o.nkind == OK_FORIN &&
-			   ev.o.off < ev.o.nelem){
-				k := ev.o.elems[ev.o.off];
-				ev.o.off++;
-				pushv(fr, k);
-				pushv(fr, mkbool(0));
-			}else{
+			foundf := 0;
+			if(ev.tag == JsRead->VOBJ &&
+			   ev.o.nkind == OK_FORIN){
+				while(ev.o.off < ev.o.nelem){
+					kf := ev.o.elems[ev.o.off];
+					ev.o.off++;
+					if(hasprop(ev.o.pval, strval(kf),
+					   0) != 0){
+						pushv(fr, kf);
+						pushv(fr, mkbool(0));
+						foundf = 1;
+						break;
+					}
+				}
+			}
+			if(foundf == 0){
 				pushv(fr, mkundef());
 				pushv(fr, mkbool(1));
 			}
