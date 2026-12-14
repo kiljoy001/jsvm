@@ -21179,6 +21179,11 @@ rxesc(s: string, i: int): (int, int)
 			j := i + 2;
 			ok := 0;
 			while(j < len s && s[j] != '}'){
+				if(s[j] == '0'){
+					j++;
+					ok = 1;
+					continue;
+				}
 				h := rxhex(int s[j]);
 				if(h < 0) break;
 				v = v * 16 + h;
@@ -48200,11 +48205,18 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				errthrow(E_RANGE, "Invalid count value");
 			if(n == 0 || s == "")
 				return mkstr("");
-			if(rx > 1000000.0 || n > 1000000 / len s)
+			if(rx > 67108864.0 || n > 67108864 / len s)
 				errthrow(E_RANGE, "Invalid string length");
 			out := "";
-			for(i := 0; i < n; i++)
-				out += s;
+			base := s;
+			k := n;
+			while(k > 0){
+				if((k & 1) != 0)
+					out += base;
+				k = k >> 1;
+				if(k > 0)
+					base += base;
+			}
 			return mkstr(out);
 		N_STR_CONCAT =>
 			out := s;
