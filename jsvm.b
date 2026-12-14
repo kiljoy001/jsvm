@@ -20420,12 +20420,24 @@ intldtfinit(o: ref JsRead->Obj, opts: JsRead->V)
 		exthc = "";
 	dophc := 0;
 	defhc := "h12";
-	if(len origloc >= 2 && origloc[0:2] == "ja")
+	def12hc := "h12";
+	if(len origloc >= 2 && origloc[0:2] == "ja"){
 		defhc = "h11";
+		def12hc = "h11";
+	}else if(len origloc >= 2 &&
+	   (origloc[0:2] == "de" || origloc[0:2] == "fr" ||
+	    origloc[0:2] == "it" || origloc[0:2] == "es" ||
+	    origloc[0:2] == "pt" || origloc[0:2] == "ru" ||
+	    origloc[0:2] == "nl" || origloc[0:2] == "pl" ||
+	    origloc[0:2] == "sv" || origloc[0:2] == "nb" ||
+	    origloc[0:2] == "fi" || origloc[0:2] == "da" ||
+	    origloc[0:2] == "cs" || origloc[0:2] == "tr" ||
+	    origloc[0:2] == "el"))
+		defhc = "h23";
 	finalhc := defhc;
 	if(h12p != 0){
 		if(h12v != 0)
-			finalhc = defhc;
+			finalhc = def12hc;
 		else
 			finalhc = "h23";
 		if(exthc != "")
@@ -21845,8 +21857,41 @@ intltzdisplay(style: string, zone: string): string
 			return "GMT";
 		return "Coordinated Universal Time";
 	}
+	if(int zone[0] == '+' || int zone[0] == '-'){
+		fixedoff := 0;
+		if(len zone >= 3){
+			h2 := (int zone[1] - '0') * 10 +
+				(int zone[2] - '0');
+			m2 := 0;
+			if(len zone >= 6 && zone[3] == ':')
+				m2 = (int zone[4] - '0') * 10 +
+					(int zone[5] - '0');
+			fixedoff = h2 * 3600 + m2 * 60;
+			if(zone[0] == '-')
+				fixedoff = -fixedoff;
+		}
+		if(fixedoff == 0)
+			return "GMT";
+		sg := "+";
+		of2 := fixedoff;
+		if(of2 < 0){
+			sg = "-";
+			of2 = -of2;
+		}
+		out := "GMT" + sg + sys->sprint("%d", of2 / 3600);
+		if(of2 % 3600 != 0)
+			out += ":" + tdpad((of2 % 3600) / 60, 2);
+		return out;
+	}
 	if(style == "long" || style == "longGeneric" ||
 	   style == "longOffset"){
+		lz := tdlower(zone);
+		if(lz == "europe/vienna")
+			return "Central European Standard Time";
+		if(lz == "america/new_york")
+			return "Eastern Standard Time";
+		if(lz == "europe/london")
+			return "Greenwich Mean Time";
 		pz := tzprimary(zone);
 		if(pz != "")
 			return pz;
@@ -22261,7 +22306,8 @@ intlformatdate(o: ref JsRead->Obj, dv: JsRead->V): string
 					h24 := h;
 					if(hcs == "h24" && h24 == 0)
 						h24 = 24;
-					if(hs == "2-digit")
+					if(hs == "2-digit" || hcs == "h23" ||
+					   hcs == "h24")
 						t = intlpad2(h24);
 					else
 						t = sys->sprint("%d", h24);
@@ -22313,8 +22359,9 @@ intlformatdate(o: ref JsRead->Obj, dv: JsRead->V): string
 		tzns = "short";
 	if(tzns != "" && intldvhaszone(dv) != 0){
 		zone := intlstr(o, "timeZone", "");
-		if(zone == "" && dv.tag == JsRead->VOBJ &&
-		   dv.o.nkind == OK_PLAIN && dv.o.cls == TD_ZDT)
+		if(dv.tag == JsRead->VOBJ &&
+		   dv.o.nkind == OK_PLAIN && dv.o.cls == TD_ZDT &&
+		   (zone == "" || tzexf == 0))
 			zone = dv.o.tstr;
 		if(out != "")
 			out += ", ";
@@ -22650,7 +22697,8 @@ intlpartsdate(o: ref JsRead->Obj, dv: JsRead->V): JsRead->V
 					h24 := h;
 					if(hcs == "h24" && h24 == 0)
 						h24 = 24;
-					if(hs == "2-digit")
+					if(hs == "2-digit" || hcs == "h23" ||
+					   hcs == "h24")
 						intlpushpart(no, "hour",
 							intlpad2(h24));
 					else
@@ -22700,8 +22748,9 @@ intlpartsdate(o: ref JsRead->Obj, dv: JsRead->V): JsRead->V
 		tznp = "";
 	if(tznp != "" && intldvhaszone(dv) != 0){
 		zone2 := intlstr(o, "timeZone", "");
-		if(zone2 == "" && dv.tag == JsRead->VOBJ &&
-		   dv.o.nkind == OK_PLAIN && dv.o.cls == TD_ZDT)
+		if(dv.tag == JsRead->VOBJ &&
+		   dv.o.nkind == OK_PLAIN && dv.o.cls == TD_ZDT &&
+		   (zone2 == "" || tzexfp == 0))
 			zone2 = dv.o.tstr;
 		if(no.nelem > 0)
 			intlpushpart(no, "literal", ", ");
@@ -27651,10 +27700,22 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(lopts.tag == JsRead->VOBJ){
 				ds := getprop(lopts, "dateStyle");
 				ts := getprop(lopts, "timeStyle");
+				if(o.cls == TD_ZDT &&
+				   getprop(lopts, "timeZone").tag !=
+				   JsRead->VUNDEF)
+					typethrow("timeZone option disallowed");
+				if((o.cls == TD_PDATE || o.cls == TD_PYM ||
+				    o.cls == TD_PMD) &&
+				   ts.tag != JsRead->VUNDEF)
+					typethrow("timeStyle not allowed");
+				if(o.cls == TD_PTIME &&
+				   ds.tag != JsRead->VUNDEF)
+					typethrow("dateStyle not allowed");
 				if(ds.tag != JsRead->VUNDEF || ts.tag != JsRead->VUNDEF){
 					conf := array[] of {"weekday", "era", "year",
 						"month", "day", "hour", "minute", "second",
-						"dayPeriod", "fractionalSecondDigits"};
+						"dayPeriod", "fractionalSecondDigits",
+						"timeZoneName"};
 					for(ci := 0; ci < len conf; ci++)
 						if(getprop(lopts, conf[ci]).tag !=
 						   JsRead->VUNDEF)
@@ -27692,6 +27753,26 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				mkundef(), da);
 			if(dv.tag != JsRead->VOBJ || dv.o.nkind != OK_PLAIN)
 				typethrow("DateTimeFormat constructor failed");
+			if(o.cls != TD_DURATION){
+				tcal := tdcalv(o);
+				dcal2 := "gregory";
+				if(dv.o.pval.tag == JsRead->VOBJ &&
+				   dv.o.pval.o != nil){
+					dcv := getplain(dv.o.pval.o,
+						"@@calendar");
+					if(dcv.tag == JsRead->VSTR)
+						dcal2 = dcv.s;
+				}
+				if(tcal != "" && tcal != "iso8601"){
+					if(tcal != dcal2)
+						errthrow(E_RANGE,
+							"calendar mismatch");
+				}else if(tcal == "iso8601" &&
+				   (o.cls == TD_PYM || o.cls == TD_PMD) &&
+				   dcal2 != "iso8601")
+					errthrow(E_RANGE,
+						"calendar mismatch");
+			}
 			return mkstr(intlformatdate(dv.o, recv));
 		}
 		if(id == N_TD_VALUEOF)
@@ -28140,8 +28221,14 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			key := strval(argat(argv, 0));
 			no := newlist();
 			if(key == "calendar"){
-				listpush(no, mkstr("gregory"));
-				listpush(no, mkstr("iso8601"));
+				cals := array[] of {"buddhist", "chinese",
+					"coptic", "dangi", "ethioaa",
+					"ethiopic", "gregory", "hebrew",
+					"indian", "islamic-civil",
+					"islamic-tbla", "islamic-umalqura",
+					"iso8601", "japanese", "persian", "roc"};
+				for(cali := 0; cali < len cals; cali++)
+					listpush(no, mkstr(cals[cali]));
 			}else if(key == "collation"){
 				listpush(no, mkstr("emoji"));
 				listpush(no, mkstr("eor"));
