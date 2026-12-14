@@ -3984,9 +3984,13 @@ defpropobj(o: ref JsRead->Obj, key: string, desc: ref JsRead->Obj): int
 		return 1;
 	}
 	if(o.nkind == OK_LIST && o.takind == 0 && key == "length"){
-		lfl := pfget(o, "@@length") | P_NONENUM | P_NONCONF;
 		if(hasget || hasset)
 			typethrow("Invalid property descriptor");
+		ln: real;
+		ln = 0.0;
+		if(hasval)
+			ln = arraylenval(dget(desc, "value"));
+		lfl := pfget(o, "@@length") | P_NONENUM | P_NONCONF;
 		if((lfl & P_NONCONF) != 0){
 			if(hasc && truthy(dget(desc, "configurable")))
 				typethrow("Cannot redefine property");
@@ -3997,50 +4001,70 @@ defpropobj(o: ref JsRead->Obj, key: string, desc: ref JsRead->Obj): int
 				typethrow("Cannot redefine property");
 		}
 		if(hasval){
-			x := numval(toprim(curg, currr, dget(desc, "value"),
-				"number"));
-			if(isnanx(x) || x < 0.0 || x > 4294967295.0)
-				errthrow(E_RANGE, "Invalid array length");
-			n := truncr(x);
-			if(real n != x)
-				errthrow(E_RANGE, "Invalid array length");
-			if(n > 1000000)
-				typethrow("array too large");
-			if((lfl & P_NONWRITE) != 0 && n != o.nelem)
-				typethrow("Cannot redefine property");
-			if(n < o.nelem){
-				stop := n;
-				for(k := o.nelem - 1; k >= n; k--){
-					ek := elemkey(k);
-					if(hasplain(o, ek) &&
-					   (pfget(o, ek) & P_NONCONF) != 0){
-						stop = k + 1;
-						break;
-					}
-				}
-				o.nelem = stop;
-				drop_elemprops(o, stop);
-				if(stop > n){
-					if(hasw && !truthy(dget(desc,
-					   "writable")))
-						lfl = lfl | P_NONWRITE;
-					lfl = lfl | P_NONENUM |
-						P_NONCONF;
-					setplain(o, "@@length",
-						mkint(o.nelem));
-					pfset(o, "@@length", 7, 0);
-					for(i9 := 0; i9 < o.nprop; i9++)
-						if(o.props[i9].name ==
-						   "@@length"){
-							o.props[i9].flags =
-								lfl;
+			lc: real;
+			lc = real o.nelem;
+			if(hasplain(o, "@@alen"))
+				lc = numval(getplain(o, "@@alen"));
+			if((lfl & P_NONWRITE) != 0){
+				if(ln != lc)
+					typethrow("Cannot redefine property");
+				if(hasw && truthy(dget(desc, "writable")))
+					typethrow("Cannot redefine property");
+			}
+			if(ln < lc){
+				if(ln > 1000000.0){
+					delhighidxprops(o, ln);
+					setplain(o, "@@alen", mkreal(ln));
+				}else{
+					n := truncr(ln);
+					stop := n;
+					for(k := o.nelem - 1; k >= n; k--){
+						ek := elemkey(k);
+						if(hasplain(o, ek) &&
+						   (pfget(o, ek) & P_NONCONF) != 0){
+							stop = k + 1;
 							break;
 						}
-					typethrow("Cannot redefine property");
+					}
+					if(stop < o.nelem){
+						o.nelem = stop;
+						drop_elemprops(o, stop);
+					}
+					if(stop > n){
+						if(hasw && !truthy(dget(desc,
+						   "writable")))
+							lfl = lfl | P_NONWRITE;
+						lfl = lfl | P_NONENUM |
+							P_NONCONF;
+						setplain(o, "@@length",
+							mkint(o.nelem));
+						pfset(o, "@@length", 7, 0);
+						for(i9 := 0; i9 < o.nprop; i9++)
+							if(o.props[i9].name ==
+							   "@@length"){
+								o.props[i9].flags =
+									lfl;
+								break;
+							}
+						typethrow("Cannot redefine property");
+					}
+					delhighidxprops(o, ln);
+					if(hasplain(o, "@@alen"))
+						delprop(mkobj(o),
+							mkstr("@@alen"));
+					if(o.nelem < n){
+						addhole(o, o.nelem, n);
+						ensure_len(o, n);
+					}
 				}
+			}else if(ln > 1000000.0){
+				setplain(o, "@@alen", mkreal(ln));
 			}else{
+				n := truncr(ln);
 				addhole(o, o.nelem, n);
 				ensure_len(o, n);
+				if(hasplain(o, "@@alen"))
+					delprop(mkobj(o), mkstr("@@alen"));
 			}
 		}
 		if(hasw){
@@ -4050,7 +4074,11 @@ defpropobj(o: ref JsRead->Obj, key: string, desc: ref JsRead->Obj): int
 				lfl = lfl | P_NONWRITE;
 		}
 		lfl = lfl | P_NONENUM | P_NONCONF;
-		setplain(o, "@@length", mkint(o.nelem));
+		if(hasplain(o, "@@alen"))
+			setplain(o, "@@length",
+				getplain(o, "@@alen"));
+		else
+			setplain(o, "@@length", mkint(o.nelem));
 		pfset(o, "@@length", 7, 0);
 		for(i := 0; i < o.nprop; i++)
 			if(o.props[i].name == "@@length"){
@@ -6923,25 +6951,25 @@ setprop(v: JsRead->V, name: string, val: JsRead->V)
 				setplain(o, "@@lenredef", val);
 				return;
 			}
-			if((pfget(o, "@@length") & P_NONWRITE) != 0 ||
-			   o.frozen == 1){
+			ln := arraylenval(val);
+			lfl := pfget(o, "@@length");
+			if((lfl & P_NONWRITE) != 0 || o.frozen == 1){
 				setok = 0;
 				if(curstrict != 0)
 					typethrow("attempt to set a readonly property");
 				return;
 			}
-			x := numval(toprim(curg, currr, val, "number"));
-			if(isnanx(x) || x < 0.0 || x > 4294967295.0 ||
-			   real (big x) != x)
-				errthrow(E_RANGE, "Invalid array length");
-			if(x > 1000000.0){
-				setplain(o, "@@alen", mkreal(x));
+			lc := real o.nelem;
+			if(hasplain(o, "@@alen"))
+				lc = numval(getplain(o, "@@alen"));
+			if(ln > 1000000.0){
+				setplain(o, "@@alen", mkreal(ln));
 				return;
 			}
 			if(hasplain(o, "@@alen"))
 				delprop(mkobj(o), mkstr("@@alen"));
-			n := truncr(x);
-			if(n < o.nelem){
+			n := truncr(ln);
+			if(ln < lc){
 				stop := n;
 				for(dj := n; dj < o.nelem; dj++){
 					ek9 := elemkey(dj);
@@ -6953,10 +6981,18 @@ setprop(v: JsRead->V, name: string, val: JsRead->V)
 					o.nelem = stop;
 					drop_elemprops(o, stop);
 				}
-				if(stop > n && curstrict != 0){
+				if(stop > n){
 					setplain(o, "@@length",
 						mkint(o.nelem));
-					typethrow("cannot delete a non-configurable element");
+					setok = 0;
+					if(curstrict != 0)
+						typethrow("cannot delete a non-configurable element");
+					return;
+				}
+				delhighidxprops(o, ln);
+				if(o.nelem < n){
+					addhole(o, o.nelem, n);
+					ensure_len(o, n);
 				}
 			}else{
 				addhole(o, o.nelem, n);
@@ -9360,6 +9396,76 @@ tointarg(v: JsRead->V, def: int): int
 	return truncr(x);
 }
 
+touint32real(x: real): real
+{
+	if(isnanx(x) || isinfx(x) || x == 0.0)
+		return 0.0;
+	fl: real;
+	if(mt != nil)
+		fl = mt->floor(x);
+	else if(x >= 0.0)
+		fl = real (int x);
+	else
+		fl = real (int x - 1);
+	m := fl - 4294967296.0 * (mt->floor(fl / 4294967296.0));
+	if(m < 0.0)
+		m += 4294967296.0;
+	return m;
+}
+
+# ArraySetLength's paired ToUint32/ToNumber coercions of Desc.[[Value]]
+arraylenval(v: JsRead->V): real
+{
+	p1 := toprim(curg, currr, v, "number");
+	if(p1.tag == JsRead->VBIG)
+		typethrow("Cannot convert a BigInt to a number");
+	if(p1.tag == JsRead->VOBJ && p1.o.nkind == OK_SYMBOL)
+		typethrow("Cannot convert a Symbol to a number");
+	u := touint32real(numval(p1));
+	p2 := toprim(curg, currr, v, "number");
+	if(p2.tag == JsRead->VBIG)
+		typethrow("Cannot convert a BigInt to a number");
+	if(p2.tag == JsRead->VOBJ && p2.o.nkind == OK_SYMBOL)
+		typethrow("Cannot convert a Symbol to a number");
+	x2 := numval(p2);
+	if(isnanx(x2) || isinfx(x2) || x2 != u)
+		errthrow(E_RANGE, "Invalid array length");
+	return u;
+}
+
+arrayindexge(s: string, lim: real): int
+{
+	if(s == "" || len s > 10)
+		return 0;
+	if(s[0] == '0' && len s > 1)
+		return 0;
+	v := 0.0;
+	for(i := 0; i < len s; i++){
+		c := int s[i];
+		if(c < '0' || c > '9')
+			return 0;
+		v = v * 10.0 + real (c - '0');
+	}
+	if(v >= 4294967295.0)
+		return 0;
+	if(v >= lim)
+		return 1;
+	return 0;
+}
+
+delhighidxprops(o: ref JsRead->Obj, lim: real)
+{
+	i := 0;
+	while(i < o.nprop){
+		nm := o.props[i].name;
+		if(arrayindexge(nm, lim) != 0 &&
+		   (pfget(o, nm) & P_NONCONF) == 0)
+			delprop(mkobj(o), mkstr(nm));
+		else
+			i++;
+	}
+}
+
 # ToUint32, clamped to the VM's maximum usable array/string length
 touint32arg(v: JsRead->V): int
 {
@@ -9478,7 +9584,10 @@ isarrayval(v: JsRead->V): int
 {
 	if(v.tag != JsRead->VOBJ)
 		return 0;
-	if(v.o.nkind == OK_LIST && v.o.takind == 0)
+	if(v.o == arrproto)
+		return 1;
+	if(v.o.nkind == OK_LIST && v.o.takind == 0 &&
+	   v.o.tstr != "@@args")
 		return 1;
 	if(v.o.nkind == OK_PROXY){
 		if(v.o.refkind != 0)
@@ -33752,10 +33861,32 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(id == N_ARR_FROM || id == N_ARR_OF){
 			no := newlist();
 			if(id == N_ARR_OF){
+				alen := 0;
 				if(argv != nil)
-					for(i = 0; i < len argv; i++)
-						listpush(no, argv[i]);
-				return mkobj(no);
+					alen = len argv;
+				a: JsRead->V;
+				if(isctorv(recv) != 0){
+					cargs := array[1] of JsRead->V;
+					cargs[0] = mkint(alen);
+					a = constructv(g, rr, recv,
+						mkundef(), cargs);
+				}else
+					a = mkobj(newlist());
+				if(argv != nil)
+					for(i = 0; i < alen; i++)
+						cset(a, i, argv[i]);
+				oldstA := curstrict;
+				curstrict = 1;
+				{
+					setprop(a, "length",
+						mkint(alen));
+				} exception exA {
+				* =>
+					curstrict = oldstA;
+					raise exA;
+				}
+				curstrict = oldstA;
+				return a;
 			}
 			x := argat(argv, 0);
 			if(x.tag == JsRead->VUNDEF || x.tag == JsRead->VNULL)
@@ -39988,15 +40119,23 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		return mkobj(o);
 	}
 	if(id == N_ARRAY_CTOR){
-		o := ref JsRead->Obj;
-		o.nkind = OK_LIST;
+		o := newlist();
 		sp0 := subproto();
 		if(sp0 != nil)
 			o.proto = sp0;
-		if(argv != nil && len argv == 1 && argv[0].tag == JsRead->VINT){
-			n := argv[0].b;
-			if(n < 0 || n > 1000000)
+		if(argv != nil && len argv == 1 &&
+		   (argv[0].tag == JsRead->VINT ||
+		    argv[0].tag == JsRead->VREAL)){
+			x := numval(argv[0]);
+			if(isnanx(x) || isinfx(x) || x < 0.0 ||
+			   x > 4294967295.0 ||
+			   real (big x) != x)
 				errthrow(E_RANGE, "Invalid array length");
+			if(x > 1000000.0){
+				setplain(o, "@@alen", mkreal(x));
+				return mkobj(o);
+			}
+			n := truncr(x);
 			o.nelem = n;
 			o.elems = array[n] of JsRead->V;
 			for(i := 0; i < n; i++){
@@ -46947,6 +47086,14 @@ cset(tgt: JsRead->V, k: int, val: JsRead->V)
 		setplain(dd, "writable", mkbool(1));
 		setplain(dd, "enumerable", mkbool(1));
 		setplain(dd, "configurable", mkbool(1));
+		if(tgt.o.nkind == OK_PROXY){
+			defok = 1;
+			proxy_define(tgt, sys->sprint("%d", k),
+				dd, mkobj(dd));
+			if(defok == 0)
+				typethrow("Cannot define property");
+			return;
+		}
 		if(defpropobj(tgt.o, sys->sprint("%d", k), dd) == 0)
 			typethrow("Cannot define property");
 		return;
@@ -52347,6 +52494,7 @@ if(root.tag != JsRead->VFUNC){
 	natlen[N_OBJ_VALUES] = 1;
 	natlen[N_OBJ_ENTRIES] = 1;
 	natlen[N_OBJ_OWNNAMES] = 1;
+	natlen[N_ARR_ISARRAY] = 1;
 	natlen[N_THROWTT] = 0;
 	natlen[N_PROMISECAP_EXEC] = 2;
 	natlen[N_PROMISE_TRY] = 1;
