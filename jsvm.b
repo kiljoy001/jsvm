@@ -213,7 +213,8 @@ N_TA_TOHEX, N_TA_SETFROMHEX, N_TA_FROMHEX, N_TA_TOB64,
 N_TA_SETFROMB64, N_TA_FROMB64, N_REGEX_COMPILE,
 N_REGEX_ESCAPE, N_AGF_CTOR, N_ITER_ADISPOSE,
 N_WEAKREF_CTOR, N_WEAKREF_DEREF, N_FINREG_CTOR, N_FINREG_REGISTER,
-N_FINREG_UNREGISTER, N_FINREG_CLEANUP, N_AGGERR_CTOR: con iota;
+N_FINREG_UNREGISTER, N_FINREG_CLEANUP, N_AGGERR_CTOR,
+N_NUM_TOLOCALE, N_BIG_TOLOCALE: con iota;
 
 # Temporal instance classes (Obj.cls for OK_PLAIN instances)
 TD_NONE, TD_PDATE, TD_PTIME, TD_DATETIME, TD_DURATION, TD_INSTANT,
@@ -6421,6 +6422,34 @@ inttostr(n: int, radix: int): string
 	if(neg)
 		out = "-" + out;
 	return out;
+}
+
+# ECMAScript ToInt32 for bitwise operators (Limbo's int conversion rounds)
+toint32v(v: JsRead->V): int
+{
+	if(v.tag == JsRead->VOBJ || v.tag == JsRead->VFUNC)
+		v = toprim(curg, currr, v, "number");
+	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_SYMBOL)
+		typethrow("Cannot convert a Symbol to a number");
+	if(v.tag == JsRead->VBIG)
+		typethrow("Cannot mix BigInt and other types");
+	x := numval(v);
+	if(isnanx(x) || isinfx(x) || x == 0.0)
+		return 0;
+	neg := 0;
+	if(x < 0.0){
+		neg = 1;
+		x = -x;
+	}
+	if(mt != nil)
+		x = mt->fmod(mt->floor(x), 4294967296.0);
+	else if(x >= 4294967296.0)
+		x = 0.0;
+	if(x >= 2147483648.0)
+		x = x - 4294967296.0;
+	if(neg != 0)
+		x = -x;
+	return truncr(x);
 }
 
 # ToIndex: Infinity -> RangeError, BigInt -> TypeError, NaN -> 0
@@ -19534,6 +19563,59 @@ dynfind(fr: ref Frame, name: string): int
 	return best;
 }
 
+tabigsortcmp(a: JsRead->V, b: JsRead->V): int
+{
+	ag := a.g;
+	if(ag == nil || ag.w == 0)
+		ag = wbfrombig(tobig(a));
+	bg := b.g;
+	if(bg == nil || bg.w == 0)
+		bg = wbfrombig(tobig(b));
+	return wbcmp(ag, bg);
+}
+
+# %TypedArray%.prototype sort comparison: comparator result is ToNumber'd
+# immediately; the default comparison is numeric (BigInt for BigInt arrays)
+tasortcmp(kind: int, a: JsRead->V, b: JsRead->V, cmp: JsRead->V,
+          g: ref G, rr: ref JsRead->R): int
+{
+	if(cmp.tag != JsRead->VUNDEF){
+		two := array[2] of JsRead->V;
+		two[0] = a;
+		two[1] = b;
+		cv := callv(g, rr, cmp, mkundef(), two);
+		z := numval(toprim(g, rr, cv, "number"));
+		if(isnanx(z) || z == 0.0)
+			return 0;
+		if(z < 0.0)
+			return -1;
+		return 1;
+	}
+	if(kind == TA_BIGINT64 || kind == TA_BIGUINT64)
+		return tabigsortcmp(a, b);
+	x := numval(a);
+	y := numval(b);
+	if(isnanx(x) && isnanx(y))
+		return 0;
+	if(isnanx(x))
+		return 1;
+	if(isnanx(y))
+		return -1;
+	if(x < y)
+		return -1;
+	if(x > y)
+		return 1;
+	if(x == 0.0 && y == 0.0){
+		xn := 1.0 / x < 0.0;
+		yn := 1.0 / y < 0.0;
+		if(xn && !yn)
+			return -1;
+		if(!xn && yn)
+			return 1;
+	}
+	return 0;
+}
+
 native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsRead->V): JsRead->V
 {
 	# one-shot: true only when this very native invocation is a [[Construct]]
@@ -28627,6 +28709,50 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return mkundef();
 		}
 		if(id == N_ARR_TOREVERSED || id == N_ARR_TOSORTED){
+			if(o.takind != 0 && tamethod != 0){
+				if(id == N_ARR_TOREVERSED){
+					lnt := talen(o);
+					ta := newtyped(o.takind, lnt);
+					for(i = 0; i < lnt; i++)
+						ta.elems[i] = taelem(o,
+							lnt - 1 - i);
+					tamkbuf(ta);
+					return mkobj(ta);
+				}
+				cmp := argat(argv, 0);
+				if(cmp.tag != JsRead->VUNDEF &&
+				   !callable(cmp))
+					typethrow("comparator is not a function");
+				lnt := talen(o);
+				no := newlist();
+				for(i = 0; i < lnt; i++)
+					listpush(no, taelem(o, i));
+				for(i = 1; i < no.nelem; i++){
+					v := no.elems[i];
+					j = i - 1;
+					while(j >= 0){
+						c := tasortcmp(o.takind,
+							no.elems[j], v, cmp,
+							g, rr);
+						if(c <= 0)
+							break;
+						no.elems[j+1] = no.elems[j];
+						j--;
+					}
+					no.elems[j+1] = v;
+				}
+				ta := newtyped(o.takind, lnt);
+				for(i = 0; i < lnt; i++)
+					ta.elems[i] = no.elems[i];
+				tamkbuf(ta);
+				return mkobj(ta);
+			}
+			if(id == N_ARR_TOSORTED){
+				cmpv := argat(argv, 0);
+				if(cmpv.tag != JsRead->VUNDEF &&
+				   !callable(cmpv))
+					typethrow("comparator is not a function");
+			}
 			no := newlist();
 			for(i = 0; i < o.nelem; i++)
 				listpush(no, o.elems[i]);
@@ -28725,7 +28851,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		}
 		if(id == N_ARR_TOLOCALE){
 			out := "";
-			for(i = 0; i < o.nelem; i++){
+			lenl := o.nelem;
+			if(o.takind != 0)
+				lenl = talen(o);
+			for(i = 0; i < lenl; i++){
 				if(i > 0)
 					out += ",";
 				if(hasplain(o, holekey(i)))
@@ -30966,6 +31095,22 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		}
 		return mkstr(bigtostr(recv.bigv, rd));
 	}
+	if(id == N_NUM_TOLOCALE){
+		nv := recv;
+		if(nv.tag == JsRead->VOBJ && nv.o.nkind == OK_BOX)
+			nv = nv.o.pval;
+		if(nv.tag != JsRead->VINT && nv.tag != JsRead->VREAL)
+			typethrow("not a number");
+		return mkstr(strval(nv));
+	}
+	if(id == N_BIG_TOLOCALE){
+		bv := recv;
+		if(bv.tag == JsRead->VOBJ && bv.o.nkind == OK_BOX)
+			bv = bv.o.pval;
+		if(bv.tag != JsRead->VBIG)
+			typethrow("not a BigInt");
+		return native(N_BIGINT_TOSTRING, g, rr, bv, nil);
+	}
 	if(id == N_STR_ITER){
 		if(recv.tag == JsRead->VUNDEF || recv.tag == JsRead->VNULL)
 			typethrow("cannot convert to object");
@@ -31998,6 +32143,30 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(cmp.tag != JsRead->VUNDEF && !callable(cmp))
 				typethrow("comparator is not a function");
 			j: int;
+			if(o.takind != 0 && tamethod != 0){
+				lens := talen(o);
+				svt := newlist();
+				for(i := 0; i < lens; i++)
+					listpush(svt, taelem(o, i));
+				for(i = 1; i < svt.nelem; i++){
+					vt := svt.elems[i];
+					j = i - 1;
+					while(j >= 0){
+						c := tasortcmp(o.takind,
+							svt.elems[j], vt,
+							cmp, g, rr);
+						if(c <= 0)
+							break;
+						svt.elems[j+1] =
+							svt.elems[j];
+						j--;
+					}
+					svt.elems[j+1] = vt;
+				}
+				for(i = 0; i < svt.nelem; i++)
+					taset1(o, i, svt.elems[i]);
+				return orig;
+			}
 			len0 := o.nelem;
 			sv := newlist();
 			# read every present element exactly once (getters run here)
@@ -39107,8 +39276,8 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				pushv(fr, mkbig(xb));
 				continue;
 			}
-			x := int numval(toprim(g, rr, av, "number"));
-			y := int numval(toprim(g, rr, bv, "number"));
+			x := toint32v(av);
+			y := toint32v(bv);
 			if(kind[op] == K_AND)
 				x = x & y;
 			else if(kind[op] == K_OR)
@@ -39133,7 +39302,7 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				else
 					pushv(fr, mkbig(-tobig(ov) - big 1));
 			}else
-				pushv(fr, mkint(~int numval(ov)));
+				pushv(fr, mkint(~toint32v(ov)));
 		K_DEFINE_ARRAY_EL =>
 			val := fr.stk[fr.sp-1];
 			key := fr.stk[fr.sp-2];
@@ -41147,9 +41316,12 @@ if(root.tag != JsRead->VFUNC){
 	bigproto.nkind = OK_PLAIN;
 	setplain(bigproto, "constructor", mkn(N_BIGINT_CTOR, "BigInt"));
 	setplain(bigproto, "toString", mkn(N_BIGINT_TOSTRING, "toString"));
+	setplain(bigproto, "toLocaleString",
+		mkn(N_BIG_TOLOCALE, "toLocaleString"));
 	setplain(bigproto, "valueOf", mkn(N_BIGINT_VALUEOF, "valueOf"));
 	pfset(bigproto, "constructor", P_NONENUM, 1);
 	pfset(bigproto, "toString", P_NONENUM, 1);
+	pfset(bigproto, "toLocaleString", P_NONENUM, 1);
 	pfset(bigproto, "valueOf", P_NONENUM, 1);
 	setplain(bigproto, "@@toStringTag", mkstr("BigInt"));
 	pfset(bigproto, "@@toStringTag", P_NONENUM | P_NONWRITE, 1);
@@ -41471,6 +41643,11 @@ if(root.tag != JsRead->VFUNC){
 		setplain(taproto, nm,
 			tafn(arrproto.props[i].val, nm));
 	}
+	setplain(taproto, "@@iterator", getplain(taproto, "values"));
+	setplain(taproto, "toString",
+		getplain(arrproto, "toString"));
+	setplain(taproto, "constructor", mknative(N_TYPEDARRAY_CTOR));
+	markhidden(taproto, "constructor");
 	setplain(taproto, "set", tafn(mknative(N_TA_SET), "set"));
 	setplain(taproto, "toHex", tafn(mkn(N_TA_TOHEX, "toHex"), "toHex"));
 	setplain(taproto, "setFromHex",
@@ -41506,9 +41683,6 @@ if(root.tag != JsRead->VFUNC){
 		setplain(tp2, "constructor",
 			mknative(N_TA_INT8 + tpi));
 		markhidden(tp2, "constructor");
-		setplain(tp2, "@@toStringTag",
-			mkstr(taname(TA_INT8 + tpi)));
-		pfset(tp2, "@@toStringTag", P_NONENUM | P_NONWRITE, 1);
 		setplain(tp2, "BYTES_PER_ELEMENT",
 			mkint(tabytes(TA_INT8 + tpi)));
 		pfset(tp2, "BYTES_PER_ELEMENT",
@@ -41562,6 +41736,8 @@ if(root.tag != JsRead->VFUNC){
 	setplain(numproto, "toFixed", mkn(N_NUM_TOFIXED, "toFixed"));
 	setplain(numproto, "toExponential", mkn(N_NUM_TOEXP, "toExponential"));
 	setplain(numproto, "toPrecision", mkn(N_NUM_TOPREC, "toPrecision"));
+	setplain(numproto, "toLocaleString",
+		mkn(N_NUM_TOLOCALE, "toLocaleString"));
 	strproto = ref JsRead->Obj;
 	strproto.nkind = OK_STRPROTO;
 	setplain(strproto, "constructor", mkn(N_STRING, "constructor"));
