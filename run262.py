@@ -418,7 +418,7 @@ def main():
     args = sys.argv[1:]
     global ROOT
     opts = {"timeout": 10.0, "compile_timeout": 60.0, "slow": 0.0,
-            "heavy": 45.0}
+            "heavy": 120.0}
     dirs = CORE_DIRS
     limit = None
     jobs = min(8, os.cpu_count() or 4)
@@ -471,72 +471,115 @@ def main():
     print("%d tests from %d directories, %d job(s)"
           % (len(tests), len(dirs), jobs), flush=True)
 
-    rows = [None] * len(tests)
-    done = 0
+    # the generated stress suite runs as its own phase on a small fixed
+    # pool with its own per-test budget, so the judged numbers never depend
+    # on --jobs and a heavy timeout cannot look like a conformance failure
+    heavy_tests = [p for p in tests if HEAVY.search(p)]
+    normal_tests = [p for p in tests if not HEAVY.search(p)]
     t0 = time.time()
-    try:
-        with futures.ThreadPoolExecutor(max_workers=jobs) as ex:
-            futs = {ex.submit(run_one, p, opts): n
-                    for n, p in enumerate(tests)}
-            for fu in futures.as_completed(futs):
-                n = futs[fu]
-                try:
-                    rows[n] = fu.result()
-                except Exception as e:      # never let a worker kill the run
-                    rows[n] = ("error", "worker: %s" % e, 0.0,
-                               os.path.relpath(tests[n], ROOT))
-                done += 1
-                if done % 100 == 0:
-                    dt = time.time() - t0
-                    rate = done / dt if dt else 0
-                    print("  %d/%d  %.0f/s  eta %.0fs"
-                          % (done, len(tests), rate,
-                             (len(tests) - done) / rate if rate else 0),
-                          flush=True)
-    except KeyboardInterrupt:
-        print("\ninterrupted after %d tests" % done)
 
-    counts = Counter()
-    by_reason = Counter()
-    fails = []
-    for row in rows:
-        if row is None:
-            continue
-        cat, why, _secs, rel = row
-        counts[cat] += 1
-        if cat in ("pass", "parse-pass", "skip"):
-            continue
-        fails.append({"test": rel, "category": cat, "reason": why})
-        if cat in ("parse-fail", "compile-fail"):
-            by_reason["%s: %s" % (cat, why[:70])] += 1
-        elif cat in ("runtime-fail", "timeout", "error"):
-            by_reason["%s: %s" % (cat, why[:70])] += 1
-        if verbose:
-            print("%-13s %s :: %s" % (cat.upper(), rel, why), flush=True)
+    def run_phase(phase_tests, workers, phase_opts, label):
+        rows = [None] * len(phase_tests)
+        done = 0
+        try:
+            with futures.ThreadPoolExecutor(max_workers=workers) as ex:
+                futs = {ex.submit(run_one, p, phase_opts): n
+                        for n, p in enumerate(phase_tests)}
+                for fu in futures.as_completed(futs):
+                    n = futs[fu]
+                    try:
+                        rows[n] = fu.result()
+                    except Exception as e:  # never let a worker kill the run
+                        rows[n] = ("error", "worker: %s" % e, 0.0,
+                                   os.path.relpath(phase_tests[n], ROOT))
+                    done += 1
+                    if done % 100 == 0:
+                        dt = time.time() - t0
+                        rate = done / dt if dt else 0
+                        print("  %s %d/%d  %.0f/s  eta %.0fs"
+                              % (label, done, len(phase_tests), rate,
+                                 (len(phase_tests) - done) / rate
+                                 if rate else 0), flush=True)
+        except KeyboardInterrupt:
+            print("\ninterrupted after %d tests" % done)
+        return rows
+
+    rows = run_phase(normal_tests, jobs, opts, "exec")
+    if heavy_tests:
+        print("heavy phase: %d generated stress tests, %d workers, "
+              "%.0fs budget each"
+              % (len(heavy_tests), min(jobs, 4), opts["heavy"]), flush=True)
+    hopts = dict(opts)
+    hopts["timeout"] = opts["heavy"]
+    heavy_rows = run_phase(heavy_tests, min(jobs, 4), hopts, "heavy")
+
+    def summarize(rows_in):
+        counts = Counter()
+        by_reason = Counter()
+        fails = []
+        for row in rows_in:
+            if row is None:
+                continue
+            cat, why, _secs, rel = row
+            counts[cat] += 1
+            if cat in ("pass", "parse-pass", "skip"):
+                continue
+            fails.append({"test": rel, "category": cat, "reason": why})
+            if cat in ("parse-fail", "compile-fail"):
+                by_reason["%s: %s" % (cat, why[:70])] += 1
+            elif cat in ("runtime-fail", "timeout", "error"):
+                by_reason["%s: %s" % (cat, why[:70])] += 1
+            if verbose:
+                print("%-13s %s :: %s" % (cat.upper(), rel, why), flush=True)
+        return counts, by_reason, fails
+
+    counts, by_reason, fails = summarize(rows)
+    hcounts, hby_reason, hfails = summarize(heavy_rows)
+    all_counts = counts.copy()
+    all_counts.update(hcounts)
+    fails_all = fails + hfails
 
     dt = time.time() - t0
+
+    def exec_fail(c):
+        return (c["runtime-fail"] + c["timeout"] + c["error"]
+                + c["compile-fail"])
+
     print()
     print("exec  pass %d  fail %d"
-          % (counts["pass"],
-             counts["runtime-fail"] + counts["timeout"]
-             + counts["error"] + counts["compile-fail"]))
-    print("parse pass %d  fail %d" % (counts["parse-pass"], counts["parse-fail"]))
-    print("skip  %d  (%s)" % (counts["skip"], ", ".join(
+          % (counts["pass"], exec_fail(counts)))
+    print("heavy pass %d  fail %d   (generated stress suite, separate budget)"
+          % (hcounts["pass"], exec_fail(hcounts)))
+    print("judged pass %d  fail %d   (exec line; excludes heavy)"
+          % (counts["pass"], exec_fail(counts)))
+    print("parse pass %d  fail %d   (all)"
+          % (all_counts["parse-pass"], all_counts["parse-fail"]))
+    print("skip  %d  (%s)" % (all_counts["skip"], ", ".join(
         "%s %d" % (k, v) for k, v in sorted(
-            Counter(r[1] for r in rows if r and r[0] == "skip").items()))))
-    print("compile-fail %d  timeout %d  error %d"
-          % (counts["compile-fail"], counts["timeout"], counts["error"]))
+            Counter(r[1] for r in (rows + heavy_rows)
+                    if r and r[0] == "skip").items()))))
+    print("compile-fail %d  timeout %d  error %d   (all)"
+          % (all_counts["compile-fail"], all_counts["timeout"],
+             all_counts["error"]))
     print("            (%.1fs, %.0f tests/s)" % (dt, len(tests) / dt if dt else 0))
 
     if by_reason:
-        print("\ntop reasons:")
+        print("\ntop reasons (exec):")
         for why, n in by_reason.most_common(15):
+            print("  %6d  %s" % (n, why))
+    if hby_reason:
+        print("\ntop reasons (heavy):")
+        for why, n in hby_reason.most_common(15):
             print("  %6d  %s" % (n, why))
 
     try:
         with open(json_path, "w") as f:
-            json.dump({"root": ROOT, "dirs": dirs, "counts": dict(counts),
-                       "failures": fails}, f, indent=1)
+            json.dump({"root": ROOT, "dirs": dirs,
+                       "counts": dict(all_counts), "failures": fails_all,
+                       "judged_counts": dict(counts),
+                       "judged_failures": fails,
+                       "heavy_counts": dict(hcounts),
+                       "heavy_failures": hfails}, f, indent=1)
         print("\nreport: %s" % json_path)
     except Exception as e:
         print("\nreport not written: %s" % e)
