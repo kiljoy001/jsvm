@@ -7106,6 +7106,165 @@ mathv(g: ref G, rr: ref JsRead->R, v: JsRead->V): real
 	return numval(v);
 }
 
+# exact fixed-point accumulator for Math.sumPrecise: 75 words of 30 bits
+# counts units of 2^-1074, enough for any sum of finite doubles
+SUMW: con 75;
+SUMMASK: con 16r3FFFFFFF;
+
+sumaddw(arr: array of int, idx: int, val: int)
+{
+	c := val;
+	i := idx;
+	while(c != 0 && i < len arr){
+		s := arr[i] + c;
+		arr[i] = s & SUMMASK;
+		c = s >> 30;
+		i++;
+	}
+}
+
+sumaddreal(pos: array of int, neg: array of int, x: real)
+{
+	ax := x;
+	toneg := 0;
+	if(ax < 0.0){
+		toneg = 1;
+		ax = -ax;
+	}
+	bits := mt->realbits64(ax);
+	expb := int ((bits >> 52) & big 16r7FF);
+	frac := bits & big 16rFFFFFFFFFFFFF;
+	mant := frac;
+	shift := 0;
+	if(expb != 0){
+		mant = frac | (big 1 << 52);
+		shift = expb - 1;
+	}
+	if(mant == big 0)
+		return;
+	wi := shift / 30;
+	br := shift % 30;
+	for(k := 0; k < 2; k++){
+		part := int ((mant >> (30 * k)) & big 16r3FFFFFFF);
+		if(part == 0)
+			continue;
+		sh := big part << br;
+		lo := int (sh & big 16r3FFFFFFF);
+		hi := int ((sh >> 30) & big 16r3FFFFFFF);
+		if(toneg != 0){
+			sumaddw(neg, wi + k, lo);
+			sumaddw(neg, wi + k + 1, hi);
+		}else{
+			sumaddw(pos, wi + k, lo);
+			sumaddw(pos, wi + k + 1, hi);
+		}
+	}
+}
+
+sumcmp(a: array of int, b: array of int): int
+{
+	for(i := len a - 1; i >= 0; i--){
+		if(a[i] != b[i]){
+			if(a[i] > b[i])
+				return 1;
+			return -1;
+		}
+	}
+	return 0;
+}
+
+sumsub(a: array of int, b: array of int)
+{
+	borrow := 0;
+	for(i := 0; i < len a; i++){
+		d := a[i] - b[i] - borrow;
+		if(d < 0){
+			d += 1 << 30;
+			borrow = 1;
+		}else
+			borrow = 0;
+		a[i] = d;
+	}
+}
+
+sumget(arr: array of int, posx: int): int
+{
+	if(posx < 0)
+		return 0;
+	w := posx / 30;
+	if(w >= len arr)
+		return 0;
+	return (arr[w] >> (posx % 30)) & 1;
+}
+
+sumhigh(arr: array of int): int
+{
+	for(i := len arr - 1; i >= 0; i--){
+		if(arr[i] != 0){
+			w := arr[i];
+			b := 0;
+			while(w > 1){
+				w = w >> 1;
+				b++;
+			}
+			return i * 30 + b;
+		}
+	}
+	return -1;
+}
+
+sumtoreal(mag: array of int, hb: int): real
+{
+	if(hb < 0)
+		return 0.0;
+	topExp := hb - 1074;
+	if(topExp < -1022){
+		m := big 0;
+		for(i1 := 0; i1 <= hb; i1++)
+			if(sumget(mag, i1) != 0)
+				m = m | (big 1 << i1);
+		x := real m;
+		x = x / 4503599627370496.0;
+		x = x / 4.49423283715579e307;
+		return x;
+	}
+	sig := big 0;
+	te := topExp;
+	if(hb > 52){
+		for(i2 := hb; i2 > hb - 53; i2--)
+			sig = (sig << 1) | big sumget(mag, i2);
+		nextb := sumget(mag, hb - 53);
+		sticky := 0;
+		for(i3 := hb - 54; i3 >= 0; i3--)
+			if(sumget(mag, i3) != 0){
+				sticky = 1;
+				break;
+			}
+		if(nextb != 0 && (sticky != 0 ||
+		   (sig & big 1) != big 0))
+			sig = sig + big 1;
+		if(sig >= (big 1 << 53)){
+			sig = sig >> 1;
+			te++;
+		}
+	}else{
+		for(i6 := hb; i6 >= 0; i6--)
+			sig = (sig << 1) | big sumget(mag, i6);
+		sig = sig << (52 - hb);
+	}
+	if(te > 1023)
+		return infval();
+	x := real sig;
+	se := te - 52;
+	if(se >= 0){
+		for(i4 := 0; i4 < se; i4++)
+			x = x * 2.0;
+	}else
+		for(i5 := 0; i5 < -se; i5++)
+			x = x / 2.0;
+	return x;
+}
+
 applycb(g: ref G, rr: ref JsRead->R, cb: JsRead->V)
 {
 	if(trace)
@@ -30924,7 +31083,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			sg = -1.0;
 			x = -x;
 		}
-		if(x > 65504.0)
+		if(x >= 65520.0)
 			return mkreal(sg * infval());
 		e := 0;
 		m := x;
@@ -30945,7 +31104,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(fr > 0.5 || (fr == 0.5 && mt->floor(f / 2.0) * 2.0 != f))
 				f += 1.0;
 			if(f == 0.0)
-				return mkreal(0.0);
+				return mkreal(sg * 0.0);
 			return mkreal(sg * (f / 16777216.0));
 		}
 		y := m * 1024.0;
@@ -30974,28 +31133,94 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 	}
 	if(id == N_MATH_SUMPRECISE){
 		xv := argat(argv, 0);
-		acc9 := 0.0;
-		if(xv.tag == JsRead->VOBJ && xv.o.nkind == OK_LIST){
-			for(i9 := 0; i9 < xv.o.nelem; i9++)
-				acc9 += numval(xv.o.elems[i9]);
-		}else if(xv.tag == JsRead->VSTR){
-			return mkreal(0.0);
-		}else if(xv.tag == JsRead->VOBJ){
-			iv9 := getprop(xv, "@@iterator");
-			if(iv9.tag != JsRead->VFUNC &&
-			   iv9.tag != VNATIVE)
-				typethrow("not iterable");
-			it9 := callv(g, rr, iv9, xv, nil);
-			nv9 := getprop(it9, "next");
-			for(;;){
-				rs9b := callv(g, rr, nv9, it9, nil);
-				if(truthy(getprop(rs9b, "done")))
-					break;
-				acc9 += numval(getprop(rs9b, "value"));
-			}
-		}else
+		if(xv.tag != JsRead->VOBJ && xv.tag != JsRead->VFUNC &&
+		   xv.tag != JsRead->VSTR)
 			typethrow("not iterable");
-		return mkreal(acc9);
+		iv9 := getprop(xv, "@@iterator");
+		if(!callable(iv9))
+			typethrow("not iterable");
+		it9 := callv(g, rr, iv9, xv, nil);
+		nv9 := getprop(it9, "next");
+		if(!callable(nv9))
+			typethrow("iterator next is not a function");
+		pos9 := array[SUMW] of int;
+		neg9 := array[SUMW] of int;
+		allnegzero := 1;
+		anynan := 0;
+		posinf := 0;
+		neginf := 0;
+		for(;;){
+			rs9b := callv(g, rr, nv9, it9, nil);
+			if(rs9b.tag != JsRead->VOBJ &&
+			   rs9b.tag != JsRead->VFUNC)
+				typethrow("iterator result is not an object");
+			if(truthy(getprop(rs9b, "done")))
+				break;
+			val9 := getprop(rs9b, "value");
+			if(val9.tag != JsRead->VINT &&
+			   val9.tag != JsRead->VREAL){
+				rv9b := getprop(it9, "return");
+				if(callable(rv9b)){
+					{
+						callv(g, rr, rv9b, it9, nil);
+					} exception e9 {
+					* =>
+						anynan = anynan;
+					}
+				}
+				typethrow("sumPrecise element is not a number");
+			}
+			x9 := numval(val9);
+			if(isnanx(x9)){
+				anynan = 1;
+				allnegzero = 0;
+				continue;
+			}
+			if(isinfx(x9)){
+				if(x9 > 0.0)
+					posinf = 1;
+				else
+					neginf = 1;
+				allnegzero = 0;
+				continue;
+			}
+			if(x9 == 0.0){
+				if(!(1.0 / x9 < 0.0))
+					allnegzero = 0;
+				continue;
+			}
+			allnegzero = 0;
+			if(mt == nil)
+				typethrow("math unavailable");
+			sumaddreal(pos9, neg9, x9);
+		}
+		if(anynan != 0 || (posinf != 0 && neginf != 0))
+			return mkreal(nanval());
+		if(posinf != 0)
+			return mkreal(infval());
+		if(neginf != 0)
+			return mkreal(-infval());
+		cmp9 := sumcmp(pos9, neg9);
+		if(cmp9 == 0){
+			if(allnegzero != 0)
+				return mkreal(-0.0);
+			return mkreal(0.0);
+		}
+		negres := 0;
+		rs9: real;
+		if(cmp9 < 0){
+			negres = 1;
+			sumsub(neg9, pos9);
+			hb9 := sumhigh(neg9);
+			rs9 = sumtoreal(neg9, hb9);
+		}else{
+			sumsub(pos9, neg9);
+			hb9 := sumhigh(pos9);
+			rs9 = sumtoreal(pos9, hb9);
+		}
+		if(negres != 0)
+			rs9 = -rs9;
+		return mkreal(rs9);
 	}
 	if(id >= N_MATH_SIN && id <= N_MATH_ATANH){
 		if(id == N_MATH_HYPOT){
@@ -31371,17 +31596,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					"precision out of range");
 			if(x == 0.0)
 				x = 0.0;
-			if(have != 0){
-				if(d > 20){
-					sbb := sys->sprint("%.*e", 20, x);
-					eb := indexof(sbb, "e");
-					return mkstr(sbb[0:eb] +
-						zerosn(d - 20) +
-						normexp(sbb[eb:]));
-				}
-				return mkstr(normexp(sys->sprint(
-					"%.*e", d, x)));
-			}
+			if(have != 0)
+				return mkstr(fmtexp(x, d));
 			return mkstr(trimexp(sys->sprint(
 				"%.15e", x)));
 		}
@@ -31401,40 +31617,22 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				return mkstr("0");
 			return mkstr("0." + zerosn(d - 1));
 		}
-		sc := sys->sprint("%.*e", d - 1, x);
-		if(d > 21){
-			ep0 := indexof(sc, "e");
-			sc = sc[0:ep0] + zerosn(d - 21) +
-				sc[ep0:];
-		}
-		ep := indexof(sc, "e");
-		e := 0;
-		eneg := 0;
-		ei := ep + 1;
-		if(ei < len sc && (sc[ei] == '-' || sc[ei] == '+')){
-			if(sc[ei] == '-')
-				eneg = 1;
-			ei++;
-		}
-		for(; ei < len sc; ei++)
-			e = e * 10 + int sc[ei] - '0';
-		if(eneg != 0)
-			e = -e;
 		neg := 0;
-		si := 0;
-		if(len sc > 0 && sc[0] == '-'){
+		ax9 := x;
+		if(ax9 < 0.0){
 			neg = 1;
-			si = 1;
+			ax9 = -ax9;
 		}
-		md := "";
-		for(k := si; k < ep; k++)
-			if(sc[k] != '.')
-				md += sc[k:k+1];
+		epr9 := d + 6;
+		if(epr9 < 40)
+			epr9 = 40;
+		(dg9, e9) := exdigits(ax9, epr9);
+		(md, e) := rounddigits(dg9, e9, d);
 		if(e < -6 || e >= d){
 			res := md[0:1];
 			if(d > 1)
 				res += "." + md[1:];
-			if(eneg != 0)
+			if(e < 0)
 				res += "e-" + inttostr(-e, 10);
 			else
 				res += "e+" + inttostr(e, 10);
@@ -32154,21 +32352,27 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				x = real n;
 			}
 		N_MATH_ROUND =>
-			if(isnanx(a) || isinfx(a))
+			if(isnanx(a) || isinfx(a) || a == 0.0)
 				x = a;
-			else if(a == 0.0)
+			else if(a >= 4503599627370496.0 ||
+				a <= -4503599627370496.0)
 				x = a;
 			else{
+				fl := 0.0;
 				if(mt != nil)
-					x = mt->floor(a + 0.5);
+					fl = mt->floor(a);
 				else{
-					n := int (a + 0.5);
-					if(real n > a + 0.5)
+					n := int a;
+					if(real n > a)
 						n--;
-					x = real n;
+					fl = real n;
 				}
-				if(x == 0.0 && a < 0.0)
-					x = -0.0;
+				fr := a - fl;
+				if(fr >= 0.5)
+					fl = fl + 1.0;
+				if(fl == 0.0 && a < 0.0)
+					fl = -0.0;
+				x = fl;
 			}
 		N_MATH_SQRT =>
 			if(mt != nil)
@@ -34564,6 +34768,173 @@ zerosn(n: int): string
 	return out;
 }
 
+# decimal digits of a positive finite real, with prec digits after the point
+exdigits(x: real, prec: int): (string, int)
+{
+	s := sys->sprint("%.*e", prec, x);
+	ep := indexof(s, "e");
+	if(ep < 0)
+		ep = len s;
+	dg := "";
+	for(i := 0; i < ep; i++)
+		if(s[i] != '.')
+			dg += s[i:i+1];
+	ei := ep + 1;
+	eneg := 0;
+	if(ei < len s && (s[ei] == '-' || s[ei] == '+')){
+		if(s[ei] == '-')
+			eneg = 1;
+		ei++;
+	}
+	e := 0;
+	for(; ei < len s; ei++)
+		if(s[ei] >= '0' && s[ei] <= '9')
+			e = e * 10 + int s[ei] - '0';
+	if(eneg != 0)
+		e = -e;
+	return (dg, e);
+}
+
+# round a decimal digit string to n significant digits, ties away
+rounddigits(dg: string, e: int, n: int): (string, int)
+{
+	if(n <= 0)
+		return ("", e);
+	if(len dg <= n){
+		s2 := dg;
+		while(len s2 < n)
+			s2 += "0";
+		return (s2, e);
+	}
+	up := 0;
+	if(dg[n] >= '5')
+		up = 1;
+	b := array[n] of byte;
+	for(i := 0; i < n; i++)
+		b[i] = byte dg[i];
+	k := n - 1;
+	while(up != 0 && k >= 0){
+		dv := int b[k] - '0' + 1;
+		if(dv >= 10){
+			b[k] = byte '0';
+			k--;
+		}else{
+			b[k] = byte ('0' + dv);
+			up = 0;
+		}
+	}
+	if(up != 0){
+		out := "1";
+		for(i = 1; i < n; i++)
+			out += "0";
+		return (out, e + 1);
+	}
+	return (string b, e);
+}
+
+fmtexp(x: real, d: int): string
+{
+	neg := 0;
+	ax := x;
+	if(ax < 0.0){
+		neg = 1;
+		ax = -ax;
+	}
+	if(ax == 0.0){
+		out0 := "0";
+		if(d > 0)
+			out0 += "." + zerosn(d);
+		return out0 + "e+0";
+	}
+	eprec := d + 6;
+	if(eprec < 40)
+		eprec = 40;
+	(dg, e) := exdigits(ax, eprec);
+	(rd, re) := rounddigits(dg, e, d + 1);
+	out := rd[0:1];
+	if(d > 0)
+		out += "." + rd[1:];
+	if(re < 0)
+		out += "e-" + inttostr(-re, 10);
+	else
+		out += "e+" + inttostr(re, 10);
+	if(neg != 0)
+		out = "-" + out;
+	return out;
+}
+
+# ECMAScript Number::toString shortest round-tripping representation
+jsnumstr(x: real): string
+{
+	if(isnanx(x))
+		return "NaN";
+	if(isinfx(x)){
+		if(x > 0.0)
+			return "Infinity";
+		return "-Infinity";
+	}
+	if(x == 0.0)
+		return "0";
+	neg := 0;
+	ax := x;
+	if(x < 0.0){
+		neg = 1;
+		ax = -x;
+	}
+	(dg, e) := exdigits(ax, 40);
+	best := "";
+	be := e;
+	bk := 0;
+	for(p := 1; p <= 17; p++){
+		(rd, re) := rounddigits(dg, e, p);
+		cand := rd[0:1];
+		if(p > 1)
+			cand += "." + rd[1:];
+		cand += "e" + inttostr(re, 10);
+		(cv, ce, ok) := decparse(cand, 0);
+		if(ok != 0 && cv == ax){
+			best = rd;
+			be = re;
+			bk = p;
+			break;
+		}
+	}
+	if(bk == 0){
+		best = dg;
+		be = e;
+		bk = len best;
+		if(bk > 17)
+			best = best[0:17];
+		if(bk > 17)
+			bk = 17;
+	}
+	while(bk > 1 && best[bk-1] == '0'){
+		bk--;
+		best = best[0:bk];
+	}
+	k := bk;
+	n := be + 1;
+	out: string;
+	if(k <= n && n <= 21){
+		out = best + zerosn(n - k);
+	}else if(0 < n && n <= 21)
+		out = best[0:n] + "." + best[n:];
+	else if(-6 < n && n <= 0)
+		out = "0." + zerosn(-n) + best;
+	else{
+		out = best[0:1];
+		if(k > 1)
+			out += "." + best[1:];
+		if(n - 1 < 0)
+			out += "e-" + inttostr(-(n - 1), 10);
+		else
+			out += "e+" + inttostr(n - 1, 10);
+	}
+	if(neg != 0)
+		out = "-" + out;
+	return out;
+}
+
 # parse the longest decimal prefix at t[start:]; returns (value, end, ok)
 decparse(t: string, start: int): (real, int, int)
 {
@@ -34658,15 +35029,29 @@ decparse(t: string, start: int): (real, int, int)
 	if(scaleExp < -400)
 		return (0.0, i, 1);
 	if(scaleExp >= 0){
-		if(mt != nil)
-			x = x * mt->pow10(scaleExp);
-		else
+		if(mt != nil){
+			rem := scaleExp;
+			while(rem > 0){
+				ch := rem;
+				if(ch > 300)
+					ch = 300;
+				x = x * mt->pow10(ch);
+				rem -= ch;
+			}
+		}else
 			for(k = 0; k < scaleExp; k++)
 				x = x * 10.0;
 	}else{
-		if(mt != nil)
-			x = x / mt->pow10(-scaleExp);
-		else
+		if(mt != nil){
+			rem := -scaleExp;
+			while(rem > 0){
+				ch := rem;
+				if(ch > 300)
+					ch = 300;
+				x = x / mt->pow10(ch);
+				rem -= ch;
+			}
+		}else
 			for(k = 0; k < -scaleExp; k++)
 				x = x / 10.0;
 	}
@@ -37501,33 +37886,8 @@ strval(v: JsRead->V): string
 		return v.s;
 	if(v.tag == JsRead->VINT)
 		return sys->sprint("%d", v.b);
-	if(v.tag == JsRead->VREAL){
-		if(isnanx(v.r))
-			return "NaN";
-		if(v.r >= 1.0e-6 && v.r < 1.0e21)
-			return fmtdec(v.r);
-		if(v.r <= -1.0e-6 && v.r > -1.0e21)
-			return fmtdec(v.r);
-		if(v.r > infval())
-			return "Infinity";
-		if(v.r < -infval())
-			return "-Infinity";
-		if(v.r == 0.0)
-			return "0";
-		if(v.r > -1.0e21 && v.r < 1.0e21){
-			if(v.r >= 2147483648.0 || v.r <= -2147483648.0)
-				return sys->sprint("%.0f", v.r);
-			n := int v.r;
-			if(real n == v.r)
-				return sys->sprint("%.0f", v.r);
-		}
-		if(v.r > -1.0e-6 && v.r < 1.0e-6)
-			return sys->sprint("%g", v.r);
-		n := int v.r;
-		if(real n == v.r && v.r > -2147483648.0 && v.r < 2147483648.0)
-			return sys->sprint("%d", n);
-		return sys->sprint("%g", v.r);
-	}
+	if(v.tag == JsRead->VREAL)
+		return jsnumstr(v.r);
 	if(v.tag == JsRead->VBIG){
 		if(v.g != nil && v.g.w != 0)
 			return wbstr(v.g);
@@ -42651,6 +43011,7 @@ if(root.tag != JsRead->VFUNC){
 		pfset(matho, mathconsts[mci],
 			P_NONENUM | P_NONWRITE | P_NONCONF, 1);
 	setplain(matho, "@@toStringTag", mkstr("Math"));
+	pfset(matho, "@@toStringTag", P_NONWRITE | P_NONENUM, 1);
 	setg(g, "Math", mkobj(matho));
 	jso := ref JsRead->Obj;
 	jso.nkind = OK_PLAIN;

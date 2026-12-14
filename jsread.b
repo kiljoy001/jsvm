@@ -196,19 +196,23 @@ bits2real(u: big): real
 	e := int ((u >> 52) & big 16r7FF);
 	m := u & big 16rFFFFFFFFFFFFF;
 	x: real;
-	if(e == 0)
+	if(e == 0){
+		# subnormal: m / 2^52 is exact, then one correctly
+		# rounded division by 2^1022 gives m / 2^1074
 		x = real m;
-	else if(e == 16r7FF)
+		x = x / 4503599627370496.0;
+		x = x / 4.4942328371557898e307;
+	}else if(e == 16r7FF)
 		x = 1.0e308 * 10.0;	# inf/nan: print something large
 	else{
 		x = real m + 4503599627370496.0;	# 2^52
 		exp := e - 1075;
 		i: int;
 		if(exp >= 0){
-			for(i = 0; i < exp && i < 1024; i++)
+			for(i = 0; i < exp; i++)
 				x = x * 2.0;
 		}else{
-			for(i = 0; i < -exp && i < 1024; i++)
+			for(i = 0; i < -exp; i++)
 				x = x / 2.0;
 		}
 	}
