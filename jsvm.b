@@ -20977,6 +20977,137 @@ rxislower(c: int): int
 	return c;
 }
 
+rxupper(c: int): int
+{
+	if(c >= 'a' && c <= 'z')
+		return c - 32;
+	if(c == 16rB5)
+		return 16r39C;
+	if(c == 16rDF)
+		return -1;
+	if(c >= 16rE0 && c <= 16rF6 && c != 16rF7)
+		return c - 32;
+	if(c >= 16rF8 && c <= 16rFE)
+		return c - 32;
+	if(c == 16rFF)
+		return 16r178;
+	if(c == 16r17F)
+		return 'S';
+	if(c == 16r345)
+		return 16r399;
+	if(c >= 16r3B1 && c <= 16r3C1)
+		return c - 32;
+	if(c == 16r3C2)
+		return 16r3A3;
+	if(c >= 16r3C3 && c <= 16r3CB)
+		return c - 32;
+	if(c == 16r3CC)
+		return 16r38C;
+	if(c == 16r3CD)
+		return 16r38E;
+	if(c == 16r3CE)
+		return 16r38F;
+	if(c == 16r3D0)
+		return 16r392;
+	if(c == 16r3D1)
+		return 16r398;
+	if(c == 16r3D5)
+		return 16r3A6;
+	if(c == 16r3D6)
+		return 16r3A0;
+	if(c == 16r3F0)
+		return 16r39A;
+	if(c == 16r3F1)
+		return 16r3A1;
+	if(c == 16r3F5)
+		return 16r395;
+	if(c == 16r1E60 || c == 16r1E61)
+		return 16r1E60;
+	if(c == 16r1E9B)
+		return 16r1E60;
+	if(c == 16r1FBE)
+		return 16r399;
+	if(c == 16r212A)
+		return 'K';
+	return c;
+}
+
+rxcanon(c: int, uni: int): int
+{
+	up: int;
+	if(uni != 0){
+		if(c >= 'A' && c <= 'Z')
+			return c + 32;
+		if(c >= 16rC0 && c <= 16rDE && c != 16rD7)
+			return c + 32;
+		if(c == 16rB5 || c == 16r39C || c == 16r3BC)
+			return 16r3BC;
+		if(c == 16r345 || c == 16r399 || c == 16r3B9)
+			return 16r3B9;
+		if(c == 16r3C2 || c == 16r3A3 || c == 16r3C3)
+			return 16r3C3;
+		if(c == 16r3D0 || c == 16r392 || c == 16r3B2)
+			return 16r3B2;
+		if(c == 16r3D1 || c == 16r398 || c == 16r3B8)
+			return 16r3B8;
+		if(c == 16r3D5 || c == 16r3A6 || c == 16r3C6)
+			return 16r3C6;
+		if(c == 16r3D6 || c == 16r3A0 || c == 16r3C0)
+			return 16r3C0;
+		if(c == 16r3F0 || c == 16r39A || c == 16r3BA)
+			return 16r3BA;
+		if(c == 16r3F1 || c == 16r3A1 || c == 16r3C1)
+			return 16r3C1;
+		if(c == 16r3F5 || c == 16r395 || c == 16r3B5)
+			return 16r3B5;
+		if(c == 16r1E9B || c == 16r1E60 || c == 16r1E61)
+			return 16r1E61;
+		if(c == 16r1FBE)
+			return 16r3B9;
+		if(c == 16r17F || c == 's' || c == 'S')
+			return 's';
+		if(c == 16r212A || c == 'k' || c == 'K')
+			return 'k';
+		if(c == 16r212B || c == 16rE5 || c == 16rC5)
+			return 16rE5;
+		if(c == 16rDF || c == 16r1E9E)
+			return 16rDF;
+		if(c == 16rFF || c == 16r178)
+			return 16r178;
+		up = rxupper(c);
+		if(up >= 0 && up != c){
+			if(up >= 'A' && up <= 'Z')
+				return up + 32;
+			return up;
+		}
+		return c;
+	}
+	up = rxupper(c);
+	if(up < 0)
+		return c;
+	if(c >= 128 && up < 128)
+		return c;
+	return up;
+}
+
+rxinrangeci(ai: int, cp: int, uni: int): int
+{
+	off := rxoff[ai];
+	cnt := rxcnt[ai];
+	cc := rxcanon(cp, uni);
+	for(k := 0; k < cnt; k++){
+		lo := rxbounds[off+k*2];
+		hi := rxbounds[off+k*2+1];
+		if(cp >= lo && cp <= hi)
+			return 1;
+		if(cc >= lo && cc <= hi)
+			return 1;
+		if(lo == hi && rxcanon(lo, uni) == cc)
+			return 1;
+	}
+	return 0;
+}
+
 rxadd(kind: int, ch: int, neg: int, set: string, mn: int, mx: int)
 {
 	if(rxn >= RX_MAX)
@@ -22988,7 +23119,9 @@ rxatom(text: string, pos: int, ai: int): int
 				cp0 = cpx;
 				rxadv = adv0;
 			}
-			return rxislower(cp0) == rxislower(rxch[ai]);
+			uni := (rxaflags[ai] & (16 | 128)) != 0;
+			return rxcanon(cp0, uni) ==
+				rxcanon(rxch[ai], uni);
 		}
 		return c == rxch[ai];
 	}
@@ -22997,25 +23130,22 @@ rxatom(text: string, pos: int, ai: int): int
 		rxadv = adv;
 		hit7 := 0;
 		bs7 := rxset[ai];
+		uni7 := (rxaflags[ai] & (16 | 128)) != 0;
 		if(cp < 128 && cp < len bs7 && bs7[cp] == '1')
 			hit7 = 1;
 		if(hit7 == 0)
 			hit7 = rxinrange(ai, cp);
 		# under ignoreCase the property set is canonicalised as well
 		if(hit7 == 0 && (rxaflags[ai] & 2) != 0){
-			altc := cp;
-			if(cp >= 'a' && cp <= 'z')
-				altc = cp - 32;
-			else if(cp >= 'A' && cp <= 'Z')
-				altc = cp + 32;
-			else
-				altc = rxislower(cp);
-			if(altc != cp){
-				if(altc < 128 && altc < len bs7 &&
-				   bs7[altc] == '1')
+			ccan := rxcanon(cp, uni7);
+			if(ccan != cp){
+				if(ccan < 128 && ccan < len bs7 &&
+				   bs7[ccan] == '1')
 					hit7 = 1;
+				if(hit7 == 0 && ccan < 128)
+					hit7 = rxinrange(ai, ccan);
 				if(hit7 == 0)
-					hit7 = rxinrange(ai, altc);
+					hit7 = rxinrangeci(ai, cp, uni7);
 			}
 		}
 		if(rxneg[ai])
@@ -23023,18 +23153,23 @@ rxatom(text: string, pos: int, ai: int): int
 		return hit7;
 	}
 	if(k == 2){
+		uni2 := (rxaflags[ai] & (16 | 128)) != 0;
 		lc := c;
 		if(((rxaflags[ai] & 2)) != 0)
-			lc = rxislower(c);
+			lc = rxcanon(c, uni2);
 		hit := 0;
 		bs := rxset[ai];
+		if(c < 128 && c < len bs && bs[c] == '1')
+			hit = 1;
 		if(lc < 128 && lc < len bs && bs[lc] == '1')
 			hit = 1;
-		if(((rxaflags[ai] & 2)) != 0){
-			uc := c;
-			if(c >= 'a' && c <= 'z')
-				uc = c - 32;
-			if(uc < 128 && uc < len bs && bs[uc] == '1')
+		if(((rxaflags[ai] & 2)) != 0 && hit == 0 && lc < 128){
+			ml := lc;
+			if(ml >= 'a' && ml <= 'z')
+				ml = ml - 32;
+			else if(ml >= 'A' && ml <= 'Z')
+				ml = ml + 32;
+			if(ml < len bs && bs[ml] == '1')
 				hit = 1;
 		}
 		if(rxneg[ai])
