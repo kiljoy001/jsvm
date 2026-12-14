@@ -6026,6 +6026,24 @@ setprop(v: JsRead->V, name: string, val: JsRead->V)
 		return;
 	}
 	if(v.tag == JsRead->VFUNC){
+		if(name == "__proto__" &&
+		   !hasfprop(v.f, "__proto__")){
+			if(val.tag == JsRead->VOBJ &&
+			   val.o.nkind != OK_SYMBOL){
+				setfprop(v.f, "@@super", val);
+				return;
+			}
+			if(val.tag == JsRead->VFUNC ||
+			   val.tag == VNATIVE){
+				setfprop(v.f, "@@super", val);
+				return;
+			}
+			if(val.tag == JsRead->VNULL){
+				setfprop(v.f, "@@super", val);
+				return;
+			}
+			return;
+		}
 		fpv := getfprop(v.f, name);
 		if(fpv.tag == JsRead->VOBJ &&
 		   fpv.o.nkind == OK_ACCESSOR){
@@ -27964,7 +27982,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 	if(id == N_FUNC_HASINSTANCE){
 		ct := recv;
 		ov := argat(argv, 0);
-		if(ct.tag == JsRead->VOBJ && ct.o.nkind == OK_BOUND)
+		while(ct.tag == JsRead->VOBJ &&
+		      ct.o.nkind == OK_BOUND)
 			ct = ct.o.pval;
 		if(!callable(ct))
 			return mkbool(0);
@@ -27972,7 +27991,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(pv2.tag != JsRead->VOBJ ||
 		   pv2.o.nkind == OK_SYMBOL)
 			typethrow("prototype is not an object");
-		if(ov.tag != JsRead->VOBJ && ov.tag != JsRead->VFUNC)
+		if(!((ov.tag == JsRead->VOBJ &&
+		      ov.o.nkind != OK_SYMBOL) ||
+		     ov.tag == JsRead->VFUNC || ov.tag == VNATIVE))
 			return mkbool(0);
 		curp := ov;
 		for(d2 := 0; d2 < 64; d2++){
@@ -40284,6 +40305,14 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(recv.tag == JsRead->VOBJ &&
 		   recv.o == funcproto)
 			return mkstr("function () { [native code] }");
+		if(recv.tag == VNATIVE){
+			nmft := getprop(recv, "name");
+			if(nmft.tag == JsRead->VSTR &&
+			   nmft.s != "")
+				return mkstr("function " + nmft.s +
+					"() { [native code] }");
+			return mkstr("function () { [native code] }");
+		}
 		return mkstr(strval(recv));
 	}
 	if(id == N_THROWTT)
@@ -50663,7 +50692,34 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			ct := popv(fr);
 			av := popv(fr);
 			yes := 0;
-			if(ct.tag == VNATIVE){
+			instcustom := 0;
+			instres := mkbool(0);
+			if(!((ct.tag == JsRead->VOBJ &&
+			      ct.o.nkind != OK_SYMBOL) ||
+			     ct.tag == JsRead->VFUNC ||
+			     ct.tag == VNATIVE))
+				typethrow("Right-hand side of instanceof is not an object");
+			hv1 := getprop(ct, "@@hasInstance");
+			if(hv1.tag != JsRead->VUNDEF &&
+			   hv1.tag != JsRead->VNULL){
+				if(!callable(hv1))
+					typethrow("@@hasInstance is not callable");
+				if(!(hv1.tag == VNATIVE &&
+				     hv1.b == N_FUNC_HASINSTANCE)){
+					onei := array[1] of JsRead->V;
+					onei[0] = av;
+					instres = callv(curg, currr, hv1,
+						ct, onei);
+					instcustom = 1;
+				}
+			}else if(ct.tag != JsRead->VFUNC &&
+			   ct.tag != VNATIVE &&
+			   !(ct.tag == JsRead->VOBJ &&
+			     ct.o.nkind == OK_PROXY))
+				typethrow("Right-hand side of instanceof is not callable");
+			if(instcustom != 0)
+				yes = truthy(instres);
+			else if(ct.tag == VNATIVE){
 				if(ct.b >= N_ERROR && ct.b <= N_URIERROR){
 					cls := E_ERROR;
 					if(ct.b == N_TYPEERROR)
@@ -52720,6 +52776,12 @@ if(root.tag != JsRead->VFUNC){
 	setplain(symo, "isConcatSpreadable", wksym("@@isConcatSpreadable"));
 	setplain(symo, "unscopables", wksym("@@unscopables"));
 	setplain(symo, "asyncIterator", wksym("@@asyncIterator"));
+	symn := array[] of {"iterator", "toPrimitive",
+		"toStringTag", "species", "match", "matchAll",
+		"replace", "search", "split", "hasInstance",
+		"isConcatSpreadable", "unscopables", "asyncIterator"};
+	for(sidx := 0; sidx < len symn; sidx++)
+		pfset(symo, symn[sidx], 7, 1);
 	setg(g, "eval", mknative(N_EVAL));
 	setg(g, "__directeval", mknative(N_DIRECTEVAL));
 	setg(g, "__dynget", mknative(N_DYNGET));
