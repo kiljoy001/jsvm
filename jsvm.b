@@ -327,6 +327,7 @@ wsetproto: ref JsRead->Obj;
 errorproto: ref JsRead->Obj;
 errprotos: array of ref JsRead->Obj;
 constructing: int;
+natctor: int;
 trace: int;
 quiet: int;
 symcount: int;
@@ -18852,6 +18853,9 @@ dynfind(fr: ref Frame, name: string): int
 
 native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsRead->V): JsRead->V
 {
+	# one-shot: true only when this very native invocation is a [[Construct]]
+	wasctor := natctor;
+	natctor = 0;
 	rej := tdreject;
 	tdreject = 0;
 	if(isamethodid(id) && recv.tag == JsRead->VOBJ &&
@@ -23905,6 +23909,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		return old;
 	}
 	if(id == N_BIGINT_CTOR){
+		# BigInt has [[Construct]] but throws for any NewTarget
+		if(wasctor)
+			typethrow("BigInt is not a constructor");
 		x := argat(argv, 0);
 		# ToBigInt: ToPrimitive with hint number first
 		if(x.tag == JsRead->VOBJ || x.tag == JsRead->VFUNC)
@@ -24372,6 +24379,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		return mkobj(o);
 	}
 	if(id == N_SYMBOL){
+		# Symbol has [[Construct]] but throws for any NewTarget
+		if(wasctor)
+			typethrow("Symbol is not a constructor");
 		symcount++;
 		o := ref JsRead->Obj;
 		o.nkind = OK_SYMBOL;
@@ -25392,10 +25402,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				if(ntv.tag == JsRead->VFUNC){
 					# arrows and methods have no [[Construct]];
 					# class constructors and ordinary functions do
-					if(isgen(ntv.f) == 0 &&
-					   isasync(ntv.f) == 0 &&
-					   ((ntv.f.flags & 1) != 0 ||
-					    (ntv.f.flags & 512) == 0))
+					if(isctorfn(ntv.f))
 						okc = 1;
 				}
 				else if(ntv.tag == VNATIVE){
@@ -25569,7 +25576,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		else{
 			if(recv.tag == JsRead->VFUNC){
 				# arrows, methods and generators have no [[Construct]]
-				if((recv.f.flags & 1) == 0)
+				if(!isctorfn(recv.f))
 					typethrow("not a constructor");
 			}else if(recv.tag == VNATIVE){
 				if(!isnatctor(recv.b))
@@ -33114,12 +33121,26 @@ vprotoof(v: JsRead->V): ref JsRead->Obj
 	return funcproto;
 }
 
+# IsConstructor for a bytecode function: arrows, methods, generators
+# and async functions have no [[Construct]]. Ordinary functions carry
+# the has_prototype bit; class constructors do not (their prototype is
+# installed by the class definition), so they are recognised by their
+# own prototype field.
+isctorfn(f: ref JsRead->Func): int
+{
+	if(isgen(f) || isasync(f))
+		return 0;
+	if((f.flags & 1) != 0)
+		return 1;
+	return hasfprop(f, "prototype");
+}
+
 # IsConstructor for a value (an [[IsHTMLDDA]] object is callable but not
 # a constructor, and class heritage must reject it)
 isctorv(v: JsRead->V): int
 {
 	if(v.tag == JsRead->VFUNC)
-		return isgen(v.f) == 0 && isasync(v.f) == 0;
+		return isctorfn(v.f);
 	if(v.tag == VNATIVE)
 		return isnatctor(v.b);
 	if(v.tag == JsRead->VOBJ){
@@ -33141,6 +33162,7 @@ isnatctor(id: int): int
 	   id == N_PROMISE_CTOR || id == N_ABUF_CTOR || id == N_SAB_CTOR ||
 	   id == N_DVIEW_CTOR || id == N_TYPEDARRAY_CTOR ||
 	   id == N_BIGINT_CTOR || id == N_SYMBOL || id == N_PROXY_CTOR ||
+	   id == N_ITER_CTOR ||
 	   id == N_DS_CTOR || id == N_ADS_CTOR || id == N_SUPERR_CTOR ||
 	   id == N_AGF_CTOR || id == N_GENF_CTOR)
 		return 1;
@@ -35883,7 +35905,7 @@ arglist(av: JsRead->V): array of JsRead->V
 constructv(g: ref G, rr: ref JsRead->R, fv: JsRead->V, recv: JsRead->V,
            argv: array of JsRead->V): JsRead->V
 {
-	if(fv.tag == JsRead->VFUNC && isgen(fv.f))
+	if(fv.tag == JsRead->VFUNC && !isctorfn(fv.f))
 		typethrow("not a constructor");
 	if(fv.tag == VNATIVE && !isnatctor(fv.b) && fv.b != N_ITER_CTOR)
 		typethrow("not a constructor");
@@ -35957,6 +35979,8 @@ constructv(g: ref G, rr: ref JsRead->R, fv: JsRead->V, recv: JsRead->V,
 		}
 		newtargetv = nts;
 		constructing = 1;
+		if(kit.tag == VNATIVE)
+			natctor = 1;
 		rv := callv(g, rr, kit, recv, argv);
 		constructing = 0;
 		newtargetv = oldnt;
@@ -35978,6 +36002,8 @@ constructv(g: ref G, rr: ref JsRead->R, fv: JsRead->V, recv: JsRead->V,
 	}
 	newtargetv = nt0;
 	constructing = 1;
+	if(fv.tag == VNATIVE)
+		natctor = 1;
 	rv2 := callv(g, rr, fv, mkobj(th), argv);
 	constructing = 0;
 	newtargetv = oldnt;
@@ -37040,6 +37066,8 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				oldnt2 := newtargetv;
 				newtargetv = fr.newt;
 				constructing = 1;
+				if(sv.tag == VNATIVE)
+					natctor = 1;
 				rv2 := callv(g, rr, sv, thv, fr.args);
 				constructing = 0;
 				newtargetv = oldnt2;
@@ -37521,8 +37549,18 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				pushv(fr, refget(g, fr, base));
 			else if(base.tag == JsRead->VUNDEF)
 				typethrow("undefined variable reference");
-			else
-				pushv(fr, getprop(base, strval(fr.stk[fr.sp-1])));
+			else{
+				gk := fr.stk[fr.sp-1];
+				# a with reference carries a @@with: tag so that
+				# PutValue can tell an object environment record
+				# from a plain property reference; GetValue needs
+				# the bare property name
+				if(gk.tag == JsRead->VSTR && len gk.s > 7 &&
+				   gk.s[0:7] == "@@with:")
+					pushv(fr, getprop(base, gk.s[7:]));
+				else
+					pushv(fr, getprop(base, strval(gk)));
+			}
 		K_PUT_REF_VALUE =>
 			val := popv(fr);
 			nmv := popv(fr);
@@ -38266,7 +38304,7 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			if(fv.tag == VNATIVE && !isnatctor(fv.b) &&
 			   fv.b != N_ITER_CTOR)
 				typethrow("not a constructor");
-			if(fv.tag == JsRead->VFUNC && isgen(fv.f))
+			if(fv.tag == JsRead->VFUNC && !isctorfn(fv.f))
 				typethrow("not a constructor");
 			if(fv.tag == JsRead->VOBJ &&
 			   fv.o.nkind == OK_BOUND &&
@@ -38314,6 +38352,8 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				if(thv.tag != JsRead->VOBJ)
 					thv = newthis();
 				constructing = 1;
+				if(kit.tag == VNATIVE)
+					natctor = 1;
 				rv := callv(g, rr, kit, thv, argv);
 				constructing = 0;
 				newtargetv = oldnt2;
@@ -38342,6 +38382,8 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				oldnt := newtargetv;
 				newtargetv = target;
 				constructing = 1;
+				if(target.tag == VNATIVE)
+					natctor = 1;
 				rv := callv(g, rr, target, mkobj(th), args);
 				constructing = 0;
 				newtargetv = oldnt;
@@ -38361,6 +38403,8 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			oldnt3 := newtargetv;
 			newtargetv = ntv;
 			constructing = 1;
+			if(fv.tag == VNATIVE)
+				natctor = 1;
 			rv := callv(g, rr, fv, mkobj(this), argv);
 			constructing = 0;
 			newtargetv = oldnt3;

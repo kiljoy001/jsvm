@@ -4071,6 +4071,8 @@ genFunc(c: ref CC, n: ref Node): JsRead->V
 	if(fc.err != "" && c.err == "")
 		c.err = fc.err;
 	f := buildfunc(fc, n.s);
+	if(isarrow == 0)
+		f.flags = f.flags | 1;	# has_prototype: an ordinary function
 	fv: JsRead->V;
 	fv.tag = JsRead->VFUNC;
 	fv.f = f;
