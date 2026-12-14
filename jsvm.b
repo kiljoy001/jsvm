@@ -485,7 +485,7 @@ mkbool(b: int): JsRead->V
 
 arityof(name: string): int
 {
-	if(name == "[Symbol.iterator]")
+	if(name == "[Symbol.iterator]" || name == "next")
 		return 0;
 	if(name == "resolvedOptions" || name == "getCanonicalLocales" ||
 	   name == "supportedValuesOf" || name == "DateTimeFormat" ||
@@ -29844,6 +29844,44 @@ afs_call(g: ref G, rr: ref JsRead->R, w: ref JsRead->Obj,
 	return p;
 }
 
+rxstrnext(g: ref G, rr: ref JsRead->R, o: ref JsRead->Obj): JsRead->V
+{
+	if(o.off != 0)
+		return mkresult(mkundef(), 1);
+	R := o.pval;
+	S := o.boxed;
+	execv := getprop(R, "exec");
+	argx := array[1] of JsRead->V;
+	argx[0] = mkstr(S);
+	res: JsRead->V;
+	if(callable(execv) != 0)
+		res = callv(g, rr, execv, R, argx);
+	else if(R.tag == JsRead->VOBJ && R.o.nkind == OK_REGEX)
+		res = native(N_REGEX_EXEC, g, rr, R, argx);
+	else
+		typethrow("exec is not callable");
+	if(res.tag == JsRead->VNULL){
+		o.off = 1;
+		return mkresult(mkundef(), 1);
+	}
+	if(res.tag != JsRead->VOBJ && res.tag != JsRead->VFUNC &&
+	   res.tag != VNATIVE)
+		typethrow("exec result must be an object or null");
+	if(o.refkind == 0){
+		o.off = 1;
+		return mkresult(res, 0);
+	}
+	ms := symstr(getprop(res, "0"));
+	if(ms == ""){
+		li := regex_tolength(getprop(R, "lastIndex"));
+		ni := li + 1.0;
+		if(ni > 9007199254740991.0)
+			ni = 9007199254740991.0;
+		regexsetidxreal(R, ni);
+	}
+	return mkresult(res, 0);
+}
+
 native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsRead->V): JsRead->V
 {
 	# one-shot: true only when this very native invocation is a [[Construct]]
@@ -30352,6 +30390,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			o.off++;
 			return mkresult(ch, 0);
 		}
+		if(o.etype == 31)
+			return rxstrnext(g, rr, o);
 		if(o.etype == 20 || o.etype == 21){
 			nv3 := o.gfn;
 			if(callable(nv3) == 0)
@@ -43609,14 +43649,42 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 	}
 	if(id == N_REGEX_SYM_MATCHALL){
 		sxm := strval(toprim(g, rr, argat(argv, 0), "string"));
-		tm := rxmatchallg(g, rr, recv, sxm, 0);
+		ctor := getprop(recv, "constructor");
+		if(ctor.tag == JsRead->VUNDEF)
+			ctor = mknative(N_REGEX_CTOR);
+		else if(isobjv(ctor) == 0)
+			typethrow("constructor is not an object");
+		sp := getprop(ctor, "@@species");
+		if(sp.tag == JsRead->VUNDEF || sp.tag == JsRead->VNULL)
+			sp = mknative(N_REGEX_CTOR);
+		fv := getprop(recv, "flags");
+		fl := strval(toprim(g, rr, fv, "string"));
+		cargs := array[2] of JsRead->V;
+		cargs[0] = recv;
+		cargs[1] = mkstr(fl);
+		matcher := constructv(g, rr, sp, mkundef(), cargs);
+		if(matcher.tag != JsRead->VOBJ && matcher.tag != JsRead->VFUNC &&
+		   matcher.tag != VNATIVE)
+			typethrow("matcher is not an object");
+		li := regex_tolength(getprop(recv, "lastIndex"));
+		regexsetidxreal(matcher, li);
+		glb := 0;
+		uni := 0;
+		for(fi3 := 0; fi3 < len fl; fi3++){
+			fc3 := int fl[fi3];
+			if(fc3 == 'g')
+				glb = 1;
+			else if(fc3 == 'u' || fc3 == 'v')
+				uni = 1;
+		}
 		io := ref JsRead->Obj;
 		io.nkind = OK_ITER;
-		io.pval = mkobj(tm);
-		io.elems = tm.elems;
-		io.nelem = tm.nelem;
-		io.etype = 0;
+		io.pval = matcher;
+		io.boxed = sxm;
+		io.nelem = uni;
+		io.etype = 31;
 		io.off = 0;
+		io.refkind = glb;
 		if(rxsip != nil)
 			io.proto = rxsip;
 		return mkobj(io);
@@ -56172,6 +56240,7 @@ if(root.tag != JsRead->VFUNC){
 	rxsip = ref JsRead->Obj;
 	rxsip.nkind = OK_PLAIN;
 	setplain(rxsip, "next", mkn(N_ITER_NEXTF, "next"));
+	pfset(rxsip, "next", P_NONENUM, 1);
 	setplain(rxsip, "@@toStringTag", mkstr("RegExp String Iterator"));
 	pfset(rxsip, "@@toStringTag", P_NONENUM | P_NONWRITE, 1);
 	setplain(rxsip, "@@iterator", mknative(N_VALUEOF));
