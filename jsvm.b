@@ -2113,13 +2113,22 @@ dhas(desc: ref JsRead->Obj, name: string): int
 {
 	q := desc;
 	first := desc.nkind == OK_LIST;
+	triedObj := 0;
 	for(d := 0; d < 32 && q != nil; d++){
+		if(q.nkind == OK_GLOBAL){
+			if(getg(curg, name).tag != JsRead->VUNDEF)
+				return 1;
+		}
 		if(hasplain(q, name))
 			return 1;
 		q = q.proto;
 		if(q == nil && first){
 			q = arrproto;
 			first = 0;
+		}else if(q == nil && triedObj == 0 && objproto != nil &&
+		         desc != objproto){
+			q = objproto;
+			triedObj = 1;
 		}
 	}
 	return 0;
@@ -2129,7 +2138,13 @@ dget(desc: ref JsRead->Obj, name: string): JsRead->V
 {
 	q := desc;
 	first := desc.nkind == OK_LIST;
+	triedObj := 0;
 	for(d := 0; d < 32 && q != nil; d++){
+		if(q.nkind == OK_GLOBAL){
+			gv := getg(curg, name);
+			if(gv.tag != JsRead->VUNDEF)
+				return gv;
+		}
 		for(i := 0; i < q.nprop; i++)
 			if(q.props[i].name == name){
 				pv := q.props[i].val;
@@ -2138,7 +2153,8 @@ dget(desc: ref JsRead->Obj, name: string): JsRead->V
 					if(pv.o.gfn.tag == JsRead->VFUNC ||
 					   pv.o.gfn.tag == VNATIVE)
 						return callv(curg, currr,
-							pv.o.gfn, mkobj(q), nil);
+							pv.o.gfn,
+							mkobj(desc), nil);
 					return mkundef();
 				}
 				return pv;
@@ -2147,6 +2163,10 @@ dget(desc: ref JsRead->Obj, name: string): JsRead->V
 		if(q == nil && first){
 			q = arrproto;
 			first = 0;
+		}else if(q == nil && triedObj == 0 && objproto != nil &&
+		         desc != objproto){
+			q = objproto;
+			triedObj = 1;
 		}
 	}
 	return mkundef();
@@ -2791,8 +2811,11 @@ defpropfun(f: ref JsRead->Func, key: string, desc: ref JsRead->Obj): int
 
 descof(v: JsRead->V): ref JsRead->Obj
 {
-	if(v.tag == JsRead->VOBJ)
+	if(v.tag == JsRead->VOBJ){
+		if(v.o.nkind == OK_SYMBOL)
+			typethrow("Property description must be an object");
 		return v.o;
+	}
 	if(v.tag != JsRead->VFUNC && v.tag != VNATIVE)
 		typethrow("Property description must be an object");
 	o := ref JsRead->Obj;
@@ -4288,7 +4311,7 @@ getprop(v: JsRead->V, name: string): JsRead->V
 				return mkundef();
 		}
 		if(name == "source")
-			return mkstr(o.boxed);
+			return mkstr(rxescapepat(o.boxed));
 		if(name == "flags")
 			return mkstr(regflagsstr(v));
 		if(name == "toString")
@@ -4797,6 +4820,46 @@ ta_set_recv(t: ref JsRead->Obj, name: string, val: JsRead->V,
 	return define_receiver(recv, name, val);
 }
 
+plainsetproto(o: ref JsRead->Obj, v: JsRead->V, name: string,
+	val: JsRead->V): int
+{
+	q := o.proto;
+	if(q == nil && objproto != nil && o != objproto)
+		q = objproto;
+	tried := 0;
+	for(depth := 0; depth < 32 && q != nil; depth++){
+		pp := getplain(q, name);
+		if(pp.tag == JsRead->VOBJ && pp.o.nkind == OK_ACCESSOR){
+			sv := pp.o.sfn;
+			if(sv.tag == JsRead->VFUNC || sv.tag == VNATIVE)
+				callv(curg, currr, sv, v,
+					array[1] of {* => val});
+			else{
+				setok = 0;
+				if(curstrict != 0)
+					typethrow("property has no setter");
+			}
+			return 1;
+		}
+		if(pp.tag != JsRead->VUNDEF){
+			if((pfget(q, name) & P_NONWRITE) != 0){
+				setok = 0;
+				if(curstrict != 0)
+					typethrow("attempt to set a readonly property");
+				return 1;
+			}
+			return 0;
+		}
+		q = q.proto;
+		if(q == nil && tried == 0 && objproto != nil &&
+		   q != objproto){
+			q = objproto;
+			tried = 1;
+		}
+	}
+	return 0;
+}
+
 setprop(v: JsRead->V, name: string, val: JsRead->V)
 {
 	setok = 1;
@@ -5000,6 +5063,9 @@ setprop(v: JsRead->V, name: string, val: JsRead->V)
 			ta_set_recv(o, name, val, v);
 			return;
 		}
+		if(name != "length" && arrayname(name) < 0 &&
+		   !hasplain(o, name) && plainsetproto(o, v, name, val) != 0)
+			return;
 		if(o.takind == 0 && tacanon(name) != 0 &&
 		   o.proto != nil){
 			aiL := arrayname(name);
@@ -5184,31 +5250,9 @@ setprop(v: JsRead->V, name: string, val: JsRead->V)
 				typethrow("attempt to set a readonly property");
 			return;
 		}
-		if(!hasplain(o, name) && o.proto != nil){
-			q := o.proto;
-			for(depth := 0; depth < 32 && q != nil; depth++){
-				pp := getplain(q, name);
-				if(pp.tag == JsRead->VOBJ && pp.o.nkind == OK_ACCESSOR){
-					sv := pp.o.sfn;
-					if(sv.tag == JsRead->VFUNC ||
-					   sv.tag == VNATIVE)
-						callv(curg, currr, sv, v,
-							array[1] of {* => val});
-					if(curstrict != 0)
-						typethrow("property has no setter");
-					return;
-				}
-				if(pp.tag != JsRead->VUNDEF){
-					if((pfget(q, name) & P_NONWRITE) != 0){
-						if(curstrict != 0)
-							typethrow("attempt to set a readonly property");
-						return;
-					}
-					break;
-				}
-				q = q.proto;
-			}
-		}
+		if(!hasplain(o, name) &&
+		   plainsetproto(o, v, name, val) != 0)
+			return;
 		setplain(o, name, val);
 	OK_PLAIN =>
 		pv := getplain(o, name);
@@ -5253,29 +5297,9 @@ setprop(v: JsRead->V, name: string, val: JsRead->V)
 				typethrow("object is not extensible");
 			return;
 		}
-		if(pv.tag == JsRead->VUNDEF && o.proto != nil){
-			q := o.proto;
-			for(depth := 0; depth < 32 && q != nil; depth++){
-				pp := getplain(q, name);
-				if(pp.tag == JsRead->VOBJ && pp.o.nkind == OK_ACCESSOR){
-					sv := pp.o.sfn;
-					if(sv.tag == JsRead->VFUNC || sv.tag == VNATIVE)
-						callv(curg, currr, sv, v, array[1] of {* => val});
-					if(curstrict != 0)
-						typethrow("property has no setter");
-					return;
-				}
-				if(pp.tag != JsRead->VUNDEF){
-					if((pfget(q, name) & P_NONWRITE) != 0){
-						if(curstrict != 0)
-							typethrow("attempt to set a readonly property");
-						return;
-					}
-					break;
-				}
-				q = q.proto;
-			}
-		}
+		if(pv.tag == JsRead->VUNDEF &&
+		   plainsetproto(o, v, name, val) != 0)
+			return;
 		setplain(o, name, val);
 	* =>
 		setplain(o, name, val);
@@ -18318,6 +18342,33 @@ rxmatchat(text: string, pos: int, ai: int): int
 	return -1;
 }
 
+rxescapepat(s: string): string
+{
+	if(s == "")
+		return "(?:)";
+	out := "";
+	for(i := 0; i < len s; i++){
+		c := int s[i];
+		if(c == '/'){
+			out += "\\/";
+		}else if(c == '\n'){
+			out += "\\n";
+		}else if(c == '\r'){
+			out += "\\r";
+		}else if(c == 16rE2 && i + 2 < len s &&
+		   int s[i+1] == 16r80 &&
+		   (int s[i+2] == 16rA8 || int s[i+2] == 16rA9)){
+			if(int s[i+2] == 16rA8)
+				out += "\\u2028";
+			else
+				out += "\\u2029";
+			i += 2;
+		}else
+			out += s[i:i+1];
+	}
+	return out;
+}
+
 mkregex(src: string, flags: string): JsRead->V
 {
 	bits := 0;
@@ -18715,18 +18766,17 @@ rxreplaceg(g: ref G, rr: ref JsRead->R, rx: JsRead->V, sx: string,
 			ms := strval(toprim(g, rr, getprop(res, "0"),
 				"string"));
 			if(ms == ""){
-				ipos := tointarg(getprop(rx, "lastIndex"), 0);
-				if(ipos < 0)
-					ipos = 0;
-				if(ipos > len sx)
-					ipos = len sx;
-				npos := ipos + 1;
-				if(funi != 0 && ipos + 1 < len sx){
-					c0 := int sx[ipos];
-					if(c0 >= 55296 && c0 <= 56319)
-						npos = ipos + 2;
+				iposR := regex_tolength(getprop(rx, "lastIndex"));
+				nposR := iposR + 1.0;
+				if(funi != 0 && iposR < 2147483647.0){
+					ipos := truncr(iposR);
+					if(ipos + 1 < len sx){
+						c0 := int sx[ipos];
+						if(c0 >= 55296 && c0 <= 56319)
+							nposR = real (ipos + 2);
+					}
 				}
-				setprop(rx, "lastIndex", mkint(npos));
+				regexsetidxreal(rx, nposR);
 			}
 		}
 	}else{
@@ -23025,6 +23075,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(recv.tag != JsRead->VOBJ && recv.tag != JsRead->VFUNC &&
 		   recv.tag != VNATIVE)
 			typethrow("not an object");
+		if(recv.tag == JsRead->VOBJ &&
+		   recv.o.nkind == OK_SYMBOL)
+			typethrow("not an object");
 		return mkstr(regflagsstr(recv));
 	}
 	if(id >= N_REG_GETG && id < N_REG_GETFLAGS){
@@ -23032,6 +23085,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			typethrow("cannot convert to object");
 		if(recv.tag != JsRead->VOBJ && recv.tag != JsRead->VFUNC &&
 		   recv.tag != VNATIVE)
+			typethrow("not an object");
+		if(recv.tag == JsRead->VOBJ &&
+		   recv.o.nkind == OK_SYMBOL)
 			typethrow("not an object");
 		if(recv.tag == JsRead->VOBJ){
 			o := recv.o;
@@ -23046,9 +23102,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				N_REG_GETY => return mkbool((o.off & 32) != 0);
 				N_REG_GETD => return mkbool((o.off & 64) != 0);
 				N_REG_GETSOURCE =>
-					if(o.boxed == "")
-						return mkstr("(?:)");
-					return mkstr(o.boxed);
+					return mkstr(rxescapepat(o.boxed));
 				}
 			}
 			if(o == regexproto){
@@ -34662,6 +34716,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(recv.tag != JsRead->VOBJ && recv.tag != JsRead->VFUNC &&
 		   recv.tag != VNATIVE)
 			typethrow("not an object");
+		if(recv.tag == JsRead->VOBJ &&
+		   recv.o.nkind == OK_SYMBOL)
+			typethrow("not an object");
 	}
 	if(id == N_REGEX_SYM_MATCH){
 		sx := strval(toprim(g, rr, argat(argv, 0), "string"));
@@ -44788,6 +44845,7 @@ if(root.tag != JsRead->VFUNC){
 	natlen[N_MATH_F16ROUND] = 1;
 	natlen[N_DATE_TOTEMPORALINSTANT] = 0;
 	natlen[N_OBJ_GROUPBY] = 2;
+	natlen[N_OBJ_DEFPROP] = 3;
 	natlen[N_NF_RANGE] = 2;
 	natlen[N_NF_RANGEPARTS] = 2;
 	natlen[N_PLURAL_SELECTRANGE] = 2;
