@@ -2931,6 +2931,92 @@ sameval(a: JsRead->V, b: JsRead->V): int
 	return 0;
 }
 
+arg_mapped_o(o: ref JsRead->Obj, i: int): int
+{
+	if(o.nkind != OK_LIST || o.tstr != "@@args" || o.etype != 1 ||
+	   i < 0)
+		return 0;
+	if(i >= int numval(getplain(o, "@@nmap")))
+		return 0;
+	if(hasplain(o, "@@unmap:" + sys->sprint("%d", i)))
+		return 0;
+	return 1;
+}
+
+arg_unmapped_o(o: ref JsRead->Obj, i: int): int
+{
+	if(o.nkind != OK_LIST || o.tstr != "@@args" || o.etype != 1 ||
+	   i < 0)
+		return 0;
+	return hasplain(o, "@@unmap:" + sys->sprint("%d", i));
+}
+
+arg_drop_map(o: ref JsRead->Obj, i: int)
+{
+	if(o.nkind == OK_LIST && o.tstr == "@@args" && o.etype == 1)
+		setplain(o, "@@unmap:" + sys->sprint("%d", i),
+			mkbool(1));
+}
+
+arg_index_set(o: ref JsRead->Obj, v: JsRead->V, ni: int,
+	val: JsRead->V): int
+{
+	ek: string;
+	ev: JsRead->V;
+	if(o.nkind != OK_LIST || o.tstr != "@@args" || o.etype != 1 ||
+	   ni < 0)
+		return 0;
+	mapped := arg_mapped_o(o, ni) != 0;
+	if(!mapped && !arg_unmapped_o(o, ni))
+		return 0;
+	ek = elemkey(ni);
+	if(hasplain(o, ek)){
+		ev = getplain(o, ek);
+		if(ev.tag == JsRead->VOBJ &&
+		   ev.o.nkind == OK_ACCESSOR){
+			if(ev.o.sfn.tag == JsRead->VFUNC ||
+			   ev.o.sfn.tag == VNATIVE){
+				one := array[1] of JsRead->V;
+				one[0] = val;
+				callv(curg, currr, ev.o.sfn, v, one);
+			}else{
+				setok = 0;
+				if(curstrict != 0)
+					typethrow("property has no setter");
+			}
+			return 1;
+		}
+		if((pfget(o, ek) & P_NONWRITE) != 0){
+			setok = 0;
+			if(curstrict != 0)
+				typethrow("attempt to set a readonly property");
+			return 1;
+		}
+		setplain(o, ek, val);
+		if(mapped && ni < len o.elems)
+			o.elems[ni] = val;
+		return 1;
+	}
+	if(mapped){
+		if(ni < len o.elems)
+			o.elems[ni] = val;
+		else{
+			ensure_len(o, ni + 1);
+			o.elems[ni] = val;
+		}
+		return 1;
+	}
+	if(o.frozen != 0){
+		setok = 0;
+		if(curstrict != 0)
+			typethrow("object is not extensible");
+		return 1;
+	}
+	setplain(o, ek, val);
+	delprop(mkobj(o), mkstr(holekey(ni)));
+	return 1;
+}
+
 dhas(desc: ref JsRead->Obj, name: string): int
 {
 	q := desc;
@@ -3069,6 +3155,17 @@ canonnumkey(s: string): int
 
 # property key value for an exposed own key: user symbol keys become symbol
 # values, everything else stays a string
+is_wkpropname(nm: string): int
+{
+	return nm == "@@iterator" || nm == "@@asyncIterator" ||
+		nm == "@@toPrimitive" || nm == "@@toStringTag" ||
+		nm == "@@species" || nm == "@@match" || nm == "@@matchAll" ||
+		nm == "@@replace" || nm == "@@search" || nm == "@@split" ||
+		nm == "@@hasInstance" || nm == "@@isConcatSpreadable" ||
+		nm == "@@unscopables" || nm == "@@dispose" ||
+		nm == "@@asyncDispose";
+}
+
 symkeyval(nm: string): JsRead->V
 {
 	if(len nm >= 6 && nm[0:6] == "@@sym:"){
@@ -3328,8 +3425,11 @@ defpropobj(o: ref JsRead->Obj, key: string, desc: ref JsRead->Obj): int
 			return 0;
 		if(ai >= 0){
 			ek := elemkey(ai);
+			isargs := o.tstr == "@@args" && o.etype == 1;
+			argmap := isargs && arg_mapped_o(o, ai) != 0;
+			argun := isargs && arg_unmapped_o(o, ai) != 0;
 			hasd := hasplain(o, ek);
-			impl := ai < o.nelem;
+			impl := (ai < o.nelem && !argun) || argmap;
 			oldflags := P_NONENUM | P_NONWRITE | P_NONCONF;
 			oldval := mkundef();
 			oldacc := 0;
@@ -3337,13 +3437,20 @@ defpropobj(o: ref JsRead->Obj, key: string, desc: ref JsRead->Obj): int
 			v: JsRead->V;
 			ao: ref JsRead->Obj;
 			if(hasd){
-				oldval = getplain(o, ek);
+				raw0 := getplain(o, ek);
 				oldflags = pfget(o, ek);
-				oldacc = oldval.tag == JsRead->VOBJ &&
-					oldval.o.nkind == OK_ACCESSOR;
+				oldacc = raw0.tag == JsRead->VOBJ &&
+					raw0.o.nkind == OK_ACCESSOR;
+				if(!oldacc && argmap && ai < len o.elems)
+					oldval = o.elems[ai];
+				else
+					oldval = raw0;
 			}else if(impl){
 				oldflags = 0;
-				oldval = o.elems[ai];
+				if(ai < len o.elems)
+					oldval = o.elems[ai];
+				else
+					oldval = mkundef();
 			}else{
 				if(o.frozen != 0){
 					if(o.takind != 0)
@@ -3427,10 +3534,19 @@ defpropobj(o: ref JsRead->Obj, key: string, desc: ref JsRead->Obj): int
 			if(o.takind != 0 && !isacc)
 				v = tacoerce(o.takind, v);
 			ensure_len(o, ai + 1);
-			if(isacc)
-				o.elems[ai] = mkundef();
-			else
-				o.elems[ai] = v;
+			dropmap := argmap && (isacc ||
+				(hasw && !truthy(dget(desc, "writable"))));
+			if(dropmap)
+				arg_drop_map(o, ai);
+			if(!argun){
+				if(argmap){
+					if(!isacc)
+						o.elems[ai] = v;
+				}else if(isacc)
+					o.elems[ai] = mkundef();
+				else
+					o.elems[ai] = v;
+			}
 			delprop(mkobj(o), mkstr(holekey(ai)));
 			setplain(o, ek, v);
 			pfset(o, ek, 7, 0);
@@ -6117,23 +6233,14 @@ setprop(v: JsRead->V, name: string, val: JsRead->V)
 		}
 		if(name == "length" && o.takind == 0){
 			if(o.tstr == "@@args"){
-				# arguments.length is writable and lives in off
-				xn := numval(toprim(curg, currr, val,
-					"number"));
-				if(isnanx(xn) || xn < 0.0 ||
-				   xn > 4294967295.0)
-					errthrow(E_RANGE, "Invalid array length");
-				nln := trealint(xn);
-				if(nln < o.off){
-					o.off = nln;
-					if(o.nelem > nln)
-						o.nelem = nln;
-				}else{
-					if(nln > o.nelem)
-						ensure_len(o, nln);
-					o.off = nln;
+				if((pfget(o, "@@length") & P_NONWRITE) != 0 ||
+				   o.frozen == 1){
+					setok = 0;
+					if(curstrict != 0)
+						typethrow("attempt to set a readonly property");
+					return;
 				}
-				setplain(o, "@@length", mkint(o.off));
+				setplain(o, "@@lenredef", val);
 				return;
 			}
 			if((pfget(o, "@@length") & P_NONWRITE) != 0 ||
@@ -6176,6 +6283,8 @@ setprop(v: JsRead->V, name: string, val: JsRead->V)
 		}
 		ni := arrayname(name);
 		if(ni >= 0){
+			if(arg_index_set(o, v, ni, val) != 0)
+				return;
 			ek := elemkey(ni);
 			if(hasplain(o, ek)){
 				ev := getplain(o, ek);
@@ -7182,6 +7291,9 @@ getindex(v: JsRead->V, key: JsRead->V): JsRead->V
 				return mkundef();
 		}
 		if(i >= 0){
+			if(arg_mapped_o(v.o, i) != 0 &&
+			   i < len v.o.elems)
+				return v.o.elems[i];
 			if(hasplain(v.o, holekey(i))){
 				if(v.o.proto != nil)
 					return getprop(mkobj(v.o.proto),
@@ -7354,6 +7466,8 @@ setindex(v: JsRead->V, key: JsRead->V, val: JsRead->V)
 			return;
 		}
 		if(i >= 0 && i < 1000000){
+			if(arg_index_set(o, v, i, val) != 0)
+				return;
 			ek := elemkey(i);
 			if(hasplain(o, ek)){
 				ev := getplain(o, ek);
@@ -32048,7 +32162,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					JsRead->VUNDEF);
 			if(ov.o.nkind == OK_LIST){
 				if(kn == "length")
-					return mkbool(1);
+					return mkbool(!(ov.o.tstr == "@@args" &&
+						hasplain(ov.o, "@@gone_length")));
 				i := arrayname(kn);
 				if(i >= 0){
 					if(hasplain(ov.o, holekey(i)))
@@ -32058,7 +32173,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				}
 				if(hasplain(ov.o, kn) &&
 				   (!(len kn >= 2 && kn[0:2] == "@@") ||
-				    (len kn >= 6 && kn[0:6] == "@@sym:")))
+				    (len kn >= 6 && kn[0:6] == "@@sym:") ||
+				    is_wkpropname(kn)))
 					return mkbool(1);
 				return mkbool(0);
 			}
@@ -32352,7 +32468,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			o := recv.o;
 			if(o.nkind == OK_LIST){
 				if(nm == "length")
-					return mkbool(1);
+					return mkbool(!(o.tstr == "@@args" &&
+						hasplain(o, "@@gone_length")));
 				if(o.tstr == "@@args" && nm == "callee")
 					return mkbool(o.etype == 1 &&
 						o.pval.tag == JsRead->VFUNC);
@@ -32365,7 +32482,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				}
 				if(hasplain(o, nm) &&
 				   (!(len nm >= 2 && nm[0:2] == "@@") ||
-				    (len nm >= 6 && nm[0:6] == "@@sym:")))
+				    (len nm >= 6 && nm[0:6] == "@@sym:") ||
+				    is_wkpropname(nm)))
 					return mkbool(1);
 				return mkbool(0);
 			}
@@ -38411,9 +38529,17 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					if(ao.tstr == "@@args"){
 						if(hasplain(ao, "@@gone_length"))
 							return mkundef();
-						setplain(d, "value",
-							mkint(ao.off));
-						setplain(d, "writable", mkbool(1));
+						if(hasplain(ao, "@@lenredef"))
+							setplain(d, "value",
+								getplain(ao,
+								 "@@lenredef"));
+						else
+							setplain(d, "value",
+								mkint(ao.off));
+						setplain(d, "writable", mkbool(
+							(pfget(ao,
+							 "@@length") &
+							 P_NONWRITE) == 0));
 						setplain(d, "enumerable", mkbool(0));
 						setplain(d, "configurable", mkbool(1));
 						return mkobj(d);
@@ -38449,7 +38575,12 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 							setplain(d, "get", ev.o.gfn);
 							setplain(d, "set", ev.o.sfn);
 						}else{
-							setplain(d, "value", ev);
+							if(arg_mapped_o(ao, ai) != 0 &&
+							   ai < len ao.elems)
+								setplain(d, "value",
+									ao.elems[ai]);
+							else
+								setplain(d, "value", ev);
 							setplain(d, "writable", mkbool(
 								(fl & P_NONWRITE) == 0));
 						}
@@ -43278,8 +43409,20 @@ alenv(v: JsRead->V): int
 	}
 	if(v.tag == JsRead->VOBJ){
 		if(v.o.nkind == OK_LIST){
-			if(v.o.tstr == "@@args")
+			if(v.o.tstr == "@@args"){
+				if(hasplain(v.o, "@@lenredef")){
+					x := numval(toprim(curg, currr,
+						getplain(v.o, "@@lenredef"),
+						"number"));
+					if(isnanx(x) || x <= 0.0)
+						return 0;
+					if(isinfx(x) ||
+					   x > 2147483647.0)
+						return 2147483647;
+					return trealint(x);
+				}
 				return v.o.off;
+			}
 			return v.o.nelem;
 		}
 		x := numval(toprim(curg, currr, getprop(v, "length"), "number"));
@@ -44293,6 +44436,7 @@ delprop(ov: JsRead->V, key: JsRead->V): int
 		}
 		if(i >= 0){
 			ek := elemkey(i);
+			isargs := o.tstr == "@@args" && o.etype == 1;
 			if(hasplain(o, ek) && (pfget(o, ek) & P_NONCONF) != 0)
 				return 0;
 			if(!hasplain(o, ek) && o.frozen == 1)
@@ -44304,6 +44448,13 @@ delprop(ov: JsRead->V, key: JsRead->V): int
 					n++;
 				}
 			o.nprop = n;
+			if(isargs){
+				if(arg_mapped_o(o, i) != 0)
+					arg_drop_map(o, i);
+				if(i < o.nelem)
+					setplain(o, holekey(i), mkbool(1));
+				return 1;
+			}
 			if(i < o.nelem){
 				o.elems[i] = mkundef();
 				setplain(o, holekey(i), mkbool(1));
@@ -46047,6 +46198,8 @@ objkeysall(o: ref JsRead->Obj): ref JsRead->Obj
 			nm := o.props[i].name;
 			if(len nm >= 6 && nm[0:6] == "@@sym:")
 				listpush(k, symkeyval(nm));
+			else if(is_wkpropname(nm))
+				listpush(k, wksym(nm));
 		}
 	}else{
 		ilist := newlist();
@@ -46077,6 +46230,8 @@ objkeysall(o: ref JsRead->Obj): ref JsRead->Obj
 			nm := o.props[i].name;
 			if(len nm >= 6 && nm[0:6] == "@@sym:")
 				listpush(k, symkeyval(nm));
+			else if(is_wkpropname(nm))
+				listpush(k, wksym(nm));
 		}
 	}
 	return k;
@@ -48044,6 +48199,15 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				o.nelem = nh;
 				o.off = nh;
 				o.tstr = "@@args";
+				setplain(o, "@@nmap", mkint(nh));
+				if(arrproto != nil){
+					iv0 := getplain(arrproto, "@@iterator");
+					if(iv0.tag != JsRead->VUNDEF){
+						setplain(o, "@@iterator", iv0);
+						pfset(o, "@@iterator",
+							P_NONENUM, 1);
+					}
+				}
 				if(objproto != nil)
 					o.proto = objproto;
 				if((fr.f.jsmode & 1) == 0){
