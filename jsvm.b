@@ -41974,16 +41974,16 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(recv.tag != JsRead->VOBJ || recv.o.nkind != OK_LIST ||
 		   recv.o.takind == 0)
 			typethrow("not a typed array");
-		if(id == N_TA_SET || id == N_TA_SLICE)
+		if(id == N_TA_SLICE)
 			tavalidate_force(recv);
 		o := recv.o;
 		if(id == N_TA_SET){
 			src := argat(argv, 0);
 			at := tointarg(argat(argv, 1), 0);
-			# ToInteger(offset) may have detached the target
-			tavalidate_force(recv);
 			if(at < 0)
 				errthrow(E_RANGE, "invalid typed array offset");
+			# ToInteger(offset) may have detached the target
+			tavalidate_force(recv);
 			# targetLength is the live length at the start
 			tlen0 := talen(o);
 			if(src.tag == JsRead->VOBJ &&
@@ -50592,6 +50592,9 @@ agetv(v: JsRead->V, i: int): JsRead->V
 			lim := v.o.nelem;
 			if(v.o.takind != 0)
 				lim = talen(v.o);
+			if(v.o.takind == 0 && i >= 0 &&
+			   hasplain(v.o, elemkey(i)))
+				return getindex(v, mkint(i));
 			if(i >= 0 && i < lim)
 				return v.o.elems[i];
 			return mkundef();
@@ -53656,7 +53659,7 @@ isamethodid(id: int): int
 		return 1;
 	if(id >= N_ARR_FINDLAST && id <= N_ARR_TOSTRING)
 		return 1;
-	if(id == N_ARR_ITER || id == N_TA_SET || id == N_TA_SUBARRAY ||
+	if(id == N_ARR_ITER || id == N_TA_SUBARRAY ||
 	   id == N_TA_SLICE)
 		return 1;
 	return 0;
