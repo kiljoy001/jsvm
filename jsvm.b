@@ -10230,6 +10230,7 @@ tdmonthcode_isL(v: JsRead->V): int
 }
 
 tdreject: int;
+tddis: string;		# disambiguation option currently in effect
 tdtimereject: int;
 tdleapdefer: int;	# PlainTime.from applies leap-second overflow itself
 tamethod: int;		# calling a %TypedArray%.prototype method
@@ -13638,6 +13639,59 @@ tzutc(z: string, l: big): (big, int)
 	return (c2, o2);
 }
 
+# epoch for a local time in zone z under a disambiguation option (21.4.3)
+tzutcdis(z: string, l: big, dis: string): (big, int)
+{
+	(fx, foff) := tzfixed(z);
+	if(fx)
+		return (l - big foff, foff);
+	i := tzfind(z);
+	if(i < 0)
+		return (l, 0);
+	# offsets two days either side bracket any nearby transition
+	o1 := tzoffat(i, l - big 172800);
+	c1 := l - big o1;
+	o2 := tzoffat(i, l + big 172800);
+	if(o2 == o1)
+		return (c1, o1);
+	c2 := l - big o2;
+	ok1 := tzoffat(i, c1) == o1;
+	ok2 := tzoffat(i, c2) == o2;
+	if(ok1 && ok2){
+		# ambiguous local time: two instants
+		e1 := c1;
+		e2 := c2;
+		f1 := o1;
+		f2 := o2;
+		if(e1 > e2){
+			e1 = c2; e2 = c1;
+			f1 = o2; f2 = o1;
+		}
+		if(dis == "reject")
+			errthrow(E_RANGE, "ambiguous local time");
+		if(dis == "later")
+			return (e2, f2);
+		return (e1, f1);
+	}
+	if(ok1)
+		return (c1, o1);
+	if(ok2)
+		return (c2, o2);
+	# skipped local time (gap)
+	if(dis == "reject")
+		errthrow(E_RANGE, "skipped local time");
+	lo := o1;
+	hi := o2;
+	if(lo > hi){
+		lo = o2;
+		hi = o1;
+	}
+	if(dis == "earlier")
+		return (l - big hi, hi);
+	# compatible and later shift forward by the gap
+	return (l - big lo, lo);
+}
+
 # UTC epoch seconds -> local wall-clock seconds in zone z
 tzlocal(z: string, u: big): big
 {
@@ -13897,7 +13951,7 @@ tdzdtbag(x: JsRead->V, opts: JsRead->V):
 		# non-ISO calendars keep the calendar-aware field reader; the
 		# overflow option has to be in effect while fields are clamped
 		tdobjopts(opts);
-		tdoptstr(opts, "disambiguation", "compatible");
+		tddis = tdoptstr(opts, "disambiguation", "compatible");
 		tdbagofs = tdoptstr(opts, "offset", "reject");
 		ovf0x := tdoptstr(opts, "overflow", "constrain");
 		tdreject = 0;
@@ -13978,7 +14032,7 @@ tdzdtbag(x: JsRead->V, opts: JsRead->V):
 	year := tdintv(yv);
 	# options are read and cast before any algorithmic validation
 	tdobjopts(opts);
-	tdoptstr(opts, "disambiguation", "compatible");
+	tddis = tdoptstr(opts, "disambiguation", "compatible");
 	tdbagofs = tdoptstr(opts, "offset", "reject");
 	ovf99 := tdoptstr(opts, "overflow", "constrain");
 	tdreject = 0;
@@ -14485,6 +14539,9 @@ tzinstmatch(zone: string, wall: big, offsec: int, hass: int): (big, int)
 tdzstrresolve(sx: string, zone: string, ofsopt: string, had: int,
               fsec0: big): big
 {
+	tddz := tddis;
+	if(tddz == "")
+		tddz = "compatible";
 	wall := fsec0;
 	offsec := 0;
 	hass := 0;
@@ -14524,24 +14581,24 @@ tdzstrresolve(sx: string, zone: string, ofsopt: string, had: int,
 	(fz, foff) := tzfixed(zone);
 	if(fz != 0){
 		if(had == 0){
-			(w0, o0) := tzutc(zone, wall);
+			(w0, o0) := tzutcdis(zone, wall, tddz);
 			return w0;
 		}
 		if(ofsopt == "ignore"){
-			(w4, o4) := tzutc(zone, wall);
+			(w4, o4) := tzutcdis(zone, wall, tddz);
 			return w4;
 		}
 		if(tdzoffsalign(zone, offsec, hass, fsec0) == 0){
 			if(ofsopt == "prefer"){
-				(w5, o5) := tzutc(zone, wall);
+				(w5, o5) := tzutcdis(zone, wall, tddz);
 				return w5;
 			}
 			errthrow(E_RANGE, "offset does not match time zone");
 		}
-		(w2, o2) := tzutc(zone, wall);
+		(w2, o2) := tzutcdis(zone, wall, tddz);
 		if(w2 != fsec0){
 			if(ofsopt == "prefer"){
-				(w6, o6) := tzutc(zone, wall);
+				(w6, o6) := tzutcdis(zone, wall, tddz);
 				return w6;
 			}
 			errthrow(E_RANGE,
@@ -14549,7 +14606,7 @@ tdzstrresolve(sx: string, zone: string, ofsopt: string, had: int,
 		}
 		return fsec0;
 	}
-	(usec, uoff) := tzutc(zone, wall);
+	(usec, uoff) := tzutcdis(zone, wall, tddz);
 	if(had == 0 || ofsopt == "ignore")
 		return usec;
 	if(ofsopt == "reject"){
@@ -20775,7 +20832,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				if(istr){
 					# options are read only after the string parsed
 					tdobjopts(opts);
-					tdoptstr(opts, "disambiguation",
+					tddis = tdoptstr(opts, "disambiguation",
 						"compatible");
 					ofsopt = tdoptstr(opts, "offset",
 						"reject");
@@ -20809,7 +20866,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				(lsec, lnsec) := tdmkep(daysfrom(o.ty, o.tm,
 					o.td), o.th, o.tmi, o.ts, o.tms,
 					o.tus, o.tns, 0);
-				(vsec, voff) := tzutc(zone, lsec);
+				dz9 := tddis;
+				if(dz9 == "")
+					dz9 = "compatible";
+				(vsec, voff) := tzutcdis(zone, lsec, dz9);
 				if(hasoff9 != 0){
 					offs := offstr9;
 					(offsec, offok) := tdparse_offset(offs);
@@ -22524,7 +22584,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				recv.o.tm, recv.o.td), recv.o.th,
 				recv.o.tmi, recv.o.ts, recv.o.tms,
 				recv.o.tus, recv.o.tns, 0);
-			(qsec, qoff) := tzutc(qtz, lsecq);
+			(qsec, qoff) := tzutcdis(qtz, lsecq, dis);
 			qnsec := lnsecq;
 			tdvalidsec(qsec);
 			return tdzdt_new(qsec, qnsec, qtz);
