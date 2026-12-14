@@ -23126,6 +23126,29 @@ rxwordc(c: int): int
 	return 0;
 }
 
+rxrawset(ai: int, cp: int): int
+{
+	bs := rxset[ai];
+	if(cp >= 0 && cp < 128 && cp < len bs && bs[cp] == '1')
+		return 1;
+	return rxinrange(ai, cp);
+}
+
+rxwordat(text: string, p: int, ci: int, uni: int): int
+{
+	if(p < 0 || p >= len text)
+		return 0;
+	cp := int text[p];
+	if(rxwordc(cp) != 0)
+		return 1;
+	if(ci != 0 && uni != 0){
+		cc := rxcanon(cp, uni);
+		if(rxwordc(cc) != 0)
+			return 1;
+	}
+	return 0;
+}
+
 rxatom(text: string, pos: int, ai: int): int
 {	rxadv = 1;
 	k := rxkind[ai];
@@ -23144,12 +23167,10 @@ rxatom(text: string, pos: int, ai: int): int
 	}
 	if(k == 14){
 		rxadv = 0;
-		bw := 0;
-		aw := 0;
-		if(pos > 0 && rxwordc(int text[pos-1]))
-			bw = 1;
-		if(pos < len text && rxwordc(int text[pos]))
-			aw = 1;
+		ciw := (rxaflags[ai] & 2) != 0;
+		uniw := (rxaflags[ai] & (16 | 128)) != 0;
+		bw := rxwordat(text, pos - 1, ciw, uniw);
+		aw := rxwordat(text, pos, ciw, uniw);
 		hit := 0;
 		if(bw != aw)
 			hit = 1;
@@ -23184,26 +23205,25 @@ rxatom(text: string, pos: int, ai: int): int
 	if(k == 7){
 		(cp, adv) := rxcp(text, pos);
 		rxadv = adv;
-		hit7 := 0;
-		bs7 := rxset[ai];
 		uni7 := (rxaflags[ai] & (16 | 128)) != 0;
-		if(cp < 128 && cp < len bs7 && bs7[cp] == '1')
-			hit7 = 1;
-		if(hit7 == 0)
-			hit7 = rxinrange(ai, cp);
-		# under ignoreCase the property set is canonicalised as well
-		if(hit7 == 0 && (rxaflags[ai] & 2) != 0){
-			ccan := rxcanon(cp, uni7);
-			if(ccan != cp){
-				if(ccan < 128 && ccan < len bs7 &&
-				   bs7[ccan] == '1')
+		ci7 := (rxaflags[ai] & 2) != 0;
+		hit7 := 0;
+		if(ci7 != 0 && rxneg[ai] != 0){
+			cand := cp;
+			if(uni7 != 0)
+				cand = rxcanon(cp, 1);
+			hit7 = rxrawset(ai, cand);
+		}else{
+			hit7 = rxrawset(ai, cp);
+			if(hit7 == 0 && ci7 != 0){
+				ccan := rxcanon(cp, uni7);
+				if(rxrawset(ai, ccan) != 0 ||
+				   rxrawset(ai, rxupper(cp)) != 0)
 					hit7 = 1;
-				if(hit7 == 0 && ccan < 128)
-					hit7 = rxinrange(ai, ccan);
 			}
-			if(hit7 == 0 && rxcnt[ai] <= 32)
-				hit7 = rxinrangeci(ai, cp, uni7);
 		}
+		if(hit7 == 0 && ci7 != 0 && rxcnt[ai] <= 64)
+			hit7 = rxinrangeci(ai, cp, uni7);
 		if(rxneg[ai])
 			hit7 = !hit7;
 		return hit7;
