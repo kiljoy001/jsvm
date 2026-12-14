@@ -10062,8 +10062,9 @@ tdobjint(v: JsRead->V, name: string, def: int): int
 	return tdtrunc(z);
 }
 
-# parse an already-read monthCode value: (month number, is leap month)
-tdmcodeval(x: JsRead->V): (int, int)
+# convert an already-read monthCode value to a string (type conversion only,
+# no range validation: PrepareTemporalFields converts before ResolveFields)
+tdmcodestr(x: JsRead->V): string
 {
 	if(x.tag == JsRead->VOBJ && x.o.nkind == OK_SYMBOL)
 		typethrow("monthCode must be a string");
@@ -10073,7 +10074,12 @@ tdmcodeval(x: JsRead->V): (int, int)
 		if(xs.tag != JsRead->VSTR)
 			typethrow("monthCode must be a string");
 	}
-	s := xs.s;
+	return xs.s;
+}
+
+# parse a monthCode string: (month number, is leap month), RangeError if bad
+tdmcodeparse(s: string): (int, int)
+{
 	ok := 0;
 	mo := 0;
 	isleap := 0;
@@ -10090,6 +10096,12 @@ tdmcodeval(x: JsRead->V): (int, int)
 	if(ok == 0)
 		errthrow(E_RANGE, "invalid monthCode");
 	return (mo, isleap);
+}
+
+# parse an already-read monthCode value: (month number, is leap month)
+tdmcodeval(x: JsRead->V): (int, int)
+{
+	return tdmcodeparse(tdmcodestr(x));
 }
 
 tdmonthcode(v: JsRead->V): int
@@ -14104,11 +14116,10 @@ tdpymv(x: JsRead->V): ref JsRead->Obj
 		mhave = 1;
 	}
 	mcv := getprop(x, "monthCode");
-	mcode := 0;
-	mcleap := 0;
+	mcstr := "";
 	mchave := 0;
 	if(mcv.tag != JsRead->VUNDEF){
-		(mcode, mcleap) = tdmcodeval(mcv);
+		mcstr = tdmcodestr(mcv);
 		mchave = 1;
 	}
 	yv := getprop(x, "year");
@@ -14124,6 +14135,10 @@ tdpymv(x: JsRead->V): ref JsRead->Obj
 		y = tdyear2iso(tdint(yv), caly);
 	if(mhave == 0 && mchave == 0)
 		typethrow("year and month are required");
+	mcode := 0;
+	mcleap := 0;
+	if(mchave != 0)
+		(mcode, mcleap) = tdmcodeparse(mcstr);
 	mo := 0;
 	if(mhave != 0){
 		if(mchave != 0 && mcode != mo0)
@@ -21023,68 +21038,89 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				return mkobj(o);
 			}
 			if(x.tag == JsRead->VOBJ){
-				tdoptstype(argat(argv, 1));
-				tdsetoverflow(argat(argv, 1));
-				caly := tdcalinput(x);
-				if(caly == "")
-					caly = "iso8601";
-				yv := getprop(x, "year");
+				# the fields are read before the overflow option, each
+				# once in alphabetical order with immediate coercion
+				calv2 := getprop(x, "calendar");
+				tdcheckcal(calv2);
+				caly := "iso8601";
+				if(calv2.tag == JsRead->VSTR){
+					if(calv2.s == "")
+						errthrow(E_RANGE, "empty calendar");
+					caly = tdcalcanon(calv2.s);
+				}else if(calv2.tag == JsRead->VOBJ)
+					caly = tdcalv(calv2.o);
 				mv := getprop(x, "month");
+				mo0 := 0;
+				mhave := 0;
+				if(mv.tag != JsRead->VUNDEF){
+					mo0 = tdint(mv);
+					mhave = 1;
+				}
+				mcv2 := getprop(x, "monthCode");
+				mcstr2 := "";
+				mchave := 0;
+				if(mcv2.tag != JsRead->VUNDEF){
+					mcstr2 = tdmcodestr(mcv2);
+					mchave = 1;
+				}
+				yv := getprop(x, "year");
+				y: int;
 				if(yv.tag == JsRead->VUNDEF){
 					ev := getprop(x, "era");
 					eyv := getprop(x, "eraYear");
 					if(ev.tag == JsRead->VSTR && eyv.tag != JsRead->VUNDEF)
-						yv = mkint(yv2iso(ev.s, tdint(eyv), caly));
+						y = yv2iso(ev.s, tdint(eyv), caly);
 					else
 						typethrow("year and month are required");
-				}
-				if(mv.tag == JsRead->VUNDEF && tdmonthcode(x) <= 0)
-					typethrow("year and month are required");
-				y := tdyear2iso(tdint(yv), caly);
-				mo := 0;
-				if(mv.tag != JsRead->VUNDEF){
-					if(tdmonthcode(x) > 0 && tdmonthcode(x) != tdint(mv))
-						errthrow(E_RANGE, "month and monthCode conflict");
-					mo = tdint(mv);
 				}else
-					mo = tdmonthcode(x);
+					y = tdyear2iso(tdint(yv), caly);
+				if(mhave == 0 && mchave == 0)
+					typethrow("year and month are required");
+				tdoptstype(argat(argv, 1));
+				tdsetoverflow(argat(argv, 1));
+				mcode := 0;
+				mcleap := 0;
+				if(mchave != 0)
+					(mcode, mcleap) = tdmcodeparse(mcstr2);
+				mo := 0;
+				if(mhave != 0){
+					if(mchave != 0 && mcode != mo0)
+						errthrow(E_RANGE, "month and monthCode conflict");
+					mo = mo0;
+				}else
+					mo = mcode;
 				maxm := tdmaxmonth(caly);
 				maxn := 12;
 				if(tdcalreal(caly) == 1)
 					maxn = tdcalmonthsy(caly, y);
-				if(tdmonthcode(x) > 0 &&
-				   (tdmonthcode(x) > maxm ||
-				    (tdmonthcode_isL(x) != 0 &&
-				     tdleapcal(caly) == 0)))
+				if(mchave != 0 &&
+				   (mcode > maxm ||
+				    (mcleap != 0 && tdleapcal(caly) == 0)))
 					errthrow(E_RANGE, "invalid monthCode");
 				if(mo < 1)
 					errthrow(E_RANGE, "invalid month");
-				if(mv.tag != JsRead->VUNDEF && mo > maxn){
+				if(mhave != 0 && mo > maxn){
 					if(tdreject != 0)
 						errthrow(E_RANGE, "invalid month");
 					mo = maxn;
 				}
 				refd := 1;
 				if(tdcalreal(caly) == 1){
-					if(mv.tag == JsRead->VUNDEF &&
-					   tdmonthcode(x) > 0 &&
+					if(mhave == 0 && mchave != 0 &&
 					   (caly == "hebrew" ||
 					    caly == "chinese" ||
 					    caly == "dangi")){
-						regm := tdmonthcode(x);
-						islm := tdmonthcode_isL(x);
 						nmm := tchnumof(caly, y,
-							regm, islm);
+							mcode, mcleap);
 						if(nmm == 0)
 							errthrow(E_RANGE,
 							  "leap month does not exist");
 						mo = nmm;
 					}
 					(iy, im, id) := tdc2i(caly, y, mo, 1);
-					if(caly == "hebrew" &&
-					   tdmonthcode(x) > 0){
-						want := "M" + tdpad(tdmonthcode(x), 2);
-						if(tdmonthcode_isL(x) != 0)
+					if(caly == "hebrew" && mchave != 0){
+						want := "M" + tdpad(mcode, 2);
+						if(mcleap != 0)
 							want += "L";
 						(cy2, cm2, cd2) := tdi2c(caly, iy, im, id);
 						if(tdcmcode(caly, cy2, cm2) != want)
