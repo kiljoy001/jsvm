@@ -436,19 +436,37 @@ lex(src: string): string
 		if(isdigit(c) || (c == '.' && i + 1 < n && isdigit(src[i+1]))){
 			st := i;
 			ishex := 0;
+			nhex := 0;
+			nbin := 0;
+			noct := 0;
 			if(c == '0' && i + 1 < n && (src[i+1] == 'x' || src[i+1] == 'X')){
 				ishex = 1;
 				i += 2;
-				while(i < n && hexval(src[i]) >= 0)
+				while(i < n && hexval(src[i]) >= 0){
 					i++;
+					nhex++;
+				}
+				if(nhex == 0 || (i < n &&
+				   (isalnum(src[i]) || src[i] == '_')))
+					return "SyntaxError: invalid number";
 			}else if(c == '0' && i + 1 < n && (src[i+1] == 'b' || src[i+1] == 'B')){
 				i += 2;
-				while(i < n && (src[i] == '0' || src[i] == '1'))
+				while(i < n && (src[i] == '0' || src[i] == '1')){
 					i++;
+					nbin++;
+				}
+				if(nbin == 0 || (i < n &&
+				   (isalnum(src[i]) || src[i] == '_')))
+					return "SyntaxError: invalid number";
 			}else if(c == '0' && i + 1 < n && (src[i+1] == 'o' || src[i+1] == 'O')){
 				i += 2;
-				while(i < n && src[i] >= '0' && src[i] <= '7')
+				while(i < n && src[i] >= '0' && src[i] <= '7'){
 					i++;
+					noct++;
+				}
+				if(noct == 0 || (i < n &&
+				   (isalnum(src[i]) || src[i] == '_')))
+					return "SyntaxError: invalid number";
 			}else{
 				while(i < n && isdigit(src[i]))
 					i++;
@@ -494,13 +512,18 @@ lex(src: string): string
 					else if(e == 'v') out += "\v";
 					else if(e == '0') out += "\0";
 					else if(e == '\n') { }
+					else if(e == '\r'){
+						if(i + 1 < n && src[i+1] == '\n')
+							i++;
+					}else if(e == 16r2028 || e == 16r2029)
+						;
 					else if(e == 'x'){
-						h1 := 0; h2 := 0;
+						h1 := -1; h2 := -1;
 						if(i + 2 < n){ h1 = hexval(src[i+1]); h2 = hexval(src[i+2]); }
-						if(h1 >= 0 && h2 >= 0){
-							out += sys->sprint("%c", h1 * 16 + h2);
-							i += 2;
-						}
+						if(h1 < 0 || h2 < 0)
+							return "SyntaxError: invalid hexadecimal escape sequence";
+						out += sys->sprint("%c", h1 * 16 + h2);
+						i += 2;
 					}else if(e == 'u'){
 						h := 0; k := 1; ok := 0;
 						if(i + 1 < n && src[i+1] == '{'){
@@ -512,22 +535,23 @@ lex(src: string): string
 								k++;
 								ok = 1;
 							}
-							if(ok && i + k < n && src[i+k] == '}'){
-								out += sys->sprint("%c", h);
-								i += k;
-							}
+							if(!ok || i + k >= n ||
+							   src[i+k] != '}')
+								return "SyntaxError: invalid Unicode escape sequence";
+							out += sys->sprint("%c", h);
+							i += k;
 						}else{
 							ok = 1;
 							for(j := 0; j < 4; j++){
-								hv := 0;
+								hv := -1;
 								if(i + 1 + j < n) hv = hexval(src[i+1+j]);
 								if(hv < 0){ ok = 0; break; }
 								h = h * 16 + hv;
 							}
-							if(ok){
-								out += sys->sprint("%c", h);
-								i += 4;
-							}
+							if(!ok)
+								return "SyntaxError: invalid Unicode escape sequence";
+							out += sys->sprint("%c", h);
+							i += 4;
 						}
 					}else
 						out += src[i:i+1];
@@ -2212,6 +2236,11 @@ parsePrimary(): ref Node
 				}
 				expectp("(");
 				(nilp2, params) := parseParams();
+				if((kind == OF_GET && len params != 0) ||
+				   (kind == OF_SET && len params != 1)){
+					perr = "SyntaxError: invalid accessor";
+					break;
+				}
 				mbody := parseBlock();
 				mfn := mknode(NK_FUNC);
 				mfn.s = "";
