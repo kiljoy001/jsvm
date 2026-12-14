@@ -5658,8 +5658,12 @@ getprop(v: JsRead->V, name: string): JsRead->V
 			return sv0;
 		return mkobj(vprotoof(v));
 	}
-	if(name == "__proto__" && v.tag == VNATIVE)
+	if(name == "__proto__" && v.tag == VNATIVE){
+		if(v.b == N_GENF_CTOR || v.b == N_AF_CTOR ||
+		   v.b == N_AGF_CTOR)
+			return mknative(N_FUNCTION);
 		return mkobj(funcproto);
+	}
 	if(v.tag == JsRead->VUNDEF)
 		typethrow("undefined has no properties");
 	if(v.tag == JsRead->VNULL)
@@ -5741,7 +5745,8 @@ getprop(v: JsRead->V, name: string): JsRead->V
 		if(pv.tag != JsRead->VUNDEF)
 			return pv;
 		if(name == "caller" || name == "arguments"){
-			if((v.f.jsmode & 1) != 0 || (v.f.flags & 1) == 0)
+			if((v.f.jsmode & 1) != 0 || (v.f.flags & 1) == 0 ||
+			   isgen(v.f) || isasync(v.f))
 				typethrow("caller and arguments are not accessible");
 			return mknull();
 		}
@@ -7524,7 +7529,8 @@ setprop(v: JsRead->V, name: string, val: JsRead->V)
 			return;
 		}
 		if((name == "caller" || name == "arguments") &&
-		   ((v.f.jsmode & 1) != 0 || (v.f.flags & 1) == 0))
+		   ((v.f.jsmode & 1) != 0 || (v.f.flags & 1) == 0 ||
+		    isgen(v.f) || isasync(v.f)))
 			typethrow("caller and arguments are not accessible");
 		if(vfrozenstate(v) != 0 && !hasfprop(v.f, name) &&
 		   name != "name" && name != "length" &&
@@ -32480,7 +32486,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			throwval = mkerr(E_SYNTAX, perr);
 			raise "js: throw";
 		}
-		src := "(function(" + ptxt + "\n){\n" + btxt + "\n})";
+		src := "(function* (" + ptxt + "\n){\n" + btxt + "\n})";
 		rv := doeval(g, rr, src, 0, mkundef());
 		if(rv.tag != JsRead->VFUNC)
 			typethrow("GeneratorFunction did not return a function");
@@ -32507,7 +32513,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			throwval = mkerr(E_SYNTAX, perr);
 			raise "js: throw";
 		}
-		src := "(function(" + ptxt + "\n){\n" + btxt + "\n})";
+		src := "(async function (" + ptxt + "\n){\n" + btxt + "\n})";
 		rv := doeval(g, rr, src, 0, mkundef());
 		if(rv.tag != JsRead->VFUNC)
 			typethrow("AsyncFunction did not return a function");
@@ -32534,13 +32540,11 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			throwval = mkerr(E_SYNTAX, perr);
 			raise "js: throw";
 		}
-		src := "(function(" + ptxt + "\n){\n" + btxt + "\n})";
+		src := "(async function* (" + ptxt + "\n){\n" + btxt + "\n})";
 		rv := doeval(g, rr, src, 0, mkundef());
 		if(rv.tag != JsRead->VFUNC)
 			typethrow("AsyncGeneratorFunction did not return a function");
 		rv.f.name = "anonymous";
-		# the in-VM compiler has no generator syntax: compile an
-		# ordinary body and mark the function as an async generator
 		rv.f.flags = rv.f.flags | (1 << 4) | (1 << 5);
 		fnsubproto(rv);
 		return rv;
@@ -37620,8 +37624,12 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				return mkobj(agfproto);
 			return mkobj(funcproto);
 		}
-		if(recv.tag == VNATIVE)
+		if(recv.tag == VNATIVE){
+			if(recv.b == N_GENF_CTOR || recv.b == N_AF_CTOR ||
+			   recv.b == N_AGF_CTOR)
+				return mknative(N_FUNCTION);
 			return mkobj(funcproto);
+		}
 		if(recv.tag == JsRead->VOBJ){
 			o := recv.o;
 			if(o == objproto || o.nullproto != 0)
@@ -43523,6 +43531,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 						return mknative(N_ERROR);
 					if(ov.b == N_SUPERR_CTOR)
 						return mknative(N_ERROR);
+					if(ov.b == N_GENF_CTOR ||
+					   ov.b == N_AF_CTOR ||
+					   ov.b == N_AGF_CTOR)
+						return mknative(N_FUNCTION);
 					return mkobj(funcproto);
 				}
 				if(ov.tag == JsRead->VUNDEF || ov.tag == JsRead->VNULL)
@@ -43639,6 +43651,11 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 						if(ov.tag == VNATIVE &&
 						   ov.b == N_SUPERR_CTOR)
 							return mknative(N_ERROR);
+						if(ov.tag == VNATIVE &&
+						   (ov.b == N_GENF_CTOR ||
+						    ov.b == N_AF_CTOR ||
+						    ov.b == N_AGF_CTOR))
+							return mknative(N_FUNCTION);
 						return mkobj(funcproto);
 					}
 					if(id == N_OBJ_ISEXT)
@@ -53040,6 +53057,9 @@ getprotoofv(cur: JsRead->V): JsRead->V
 	if(cur.tag == VNATIVE){
 		if(cur.b == N_SUPERR_CTOR)
 			return mknative(N_ERROR);
+		if(cur.b == N_GENF_CTOR || cur.b == N_AF_CTOR ||
+		   cur.b == N_AGF_CTOR)
+			return mknative(N_FUNCTION);
 		return mkobj(funcproto);
 	}
 	if(cur.tag == JsRead->VOBJ){
@@ -59275,6 +59295,10 @@ if(root.tag != JsRead->VFUNC){
 		mkn(N_FUNC_HASINSTANCE, "[Symbol.hasInstance]"));
 	pfset(funcproto, "@@hasInstance",
 		P_NONENUM | P_NONWRITE | P_NONCONF, 1);
+	if(genfnproto != nil)
+		genfnproto.proto = funcproto;
+	if(asyncfnproto != nil)
+		asyncfnproto.proto = funcproto;
 	# async generator intrinsics
 	agfctor = nat("AsyncGeneratorFunction", N_AGF_CTOR);
 	asynitproto = ref JsRead->Obj;

@@ -36,7 +36,7 @@ NK_CONTINUE, NK_THROW, NK_TRY, NK_EMPTY, NK_PROGRAM, NK_SWITCH,
 NK_CASE, NK_LABEL, NK_DIMPORT, NK_ARROW, NK_CLASS, NK_CELT,
 NK_CLASSDECL, NK_SUPERCALL, NK_FIELDINIT, NK_GETTHIS,
 NK_SUPER, NK_NEWTARGET, NK_PRIVMEMBER, NK_WITH, NK_REST, NK_REGEX,
-NK_SPREAD: con iota;
+NK_SPREAD, NK_AWAIT, NK_YIELD: con iota;
 
 Node: adt {
 	k:	int;
@@ -137,6 +137,8 @@ blkStart: array of int;
 blkN: array of int;
 classdepth: int;
 asyncparse: int;
+genparse: int;
+inparams: int;
 noin: int;
 evalhomev: JsRead->V;
 evalsuperv: JsRead->V;
@@ -993,16 +995,26 @@ parseFunctionExpr(asyncf: int): ref Node
 	}
 	oldevp := evallow;
 	evallow = 16r240;
-	expectp("(");
-	(nil2, params) := parseParams();
 	oldasp := asyncparse;
+	oldgen := genparse;
+	oldinp := inparams;
 	if(asyncf != 0)
 		asyncparse = 1;
 	else
 		asyncparse = 0;
+	if(gen != 0)
+		genparse = 1;
+	else
+		genparse = 0;
+	inparams = 1;
+	expectp("(");
+	(nil2, params) := parseParams();
+	inparams = 0;
 	body := parseBlock();
 	evallow = oldevp;
 	asyncparse = oldasp;
+	genparse = oldgen;
+	inparams = oldinp;
 	n := mknode(NK_FUNC);
 	n.s = name;
 	n.kids = params;
@@ -1030,10 +1042,20 @@ parseFunctionDecl(): ref Node
 		perr = "SyntaxError: reserved word as identifier";
 	oldevd := evallow;
 	evallow = 16r240;
+	oldgen2 := genparse;
+	oldinp2 := inparams;
+	if(gen != 0)
+		genparse = 1;
+	else
+		genparse = 0;
+	inparams = 1;
 	expectp("(");
 	(nil2, params) := parseParams();
+	inparams = 0;
 	body := parseBlock();
 	evallow = oldevd;
+	genparse = oldgen2;
+	inparams = oldinp2;
 	fnode := mknode(NK_FUNC);
 	fnode.s = name;
 	fnode.kids = params;
@@ -1350,15 +1372,25 @@ parseClassElement(): ref Node
 	if(punc("(")){
 		oldce := evallow;
 		evallow = evallow | 16r240;
-		expectp("(");
-		(nil3, params) := parseParams();
 		oldaspc := asyncparse;
+		oldgenc := genparse;
+		oldinpc := inparams;
 		if(asyncf != 0)
 			asyncparse = 1;
 		else
 			asyncparse = 0;
+		if(gen != 0)
+			genparse = 1;
+		else
+			genparse = 0;
+		inparams = 1;
+		expectp("(");
+		(nil3, params) := parseParams();
+		inparams = 0;
 		body := parseBlock();
 		asyncparse = oldaspc;
+		genparse = oldgenc;
+		inparams = oldinpc;
 		evallow = oldce;
 		mfn := mknode(NK_FUNC);
 		mfn.s = e.s;
@@ -1900,6 +1932,31 @@ parseBinary(minp: int): ref Node
 parseUnary(): ref Node
 {
 	t := cur();
+	if(t.k == TK_ID && t.s == "yield" && genparse > 0){
+		if(inparams != 0)
+			perr = "SyntaxError: YieldExpression not permitted";
+		tp++;
+		n := mknode(NK_YIELD);
+		if(punc("*")){
+			tp++;
+			n.iv = 1;
+			n.a = parseAssign();
+		}else if(punc(";") || punc("}") || punc(")") ||
+			punc(",") || punc("]") || cur().k == TK_EOF ||
+			cur().nl != 0)
+			n.a = nil;
+		else
+			n.a = parseAssign();
+		return n;
+	}
+	if(t.k == TK_ID && t.s == "await" && asyncparse > 0){
+		if(inparams != 0)
+			perr = "SyntaxError: AwaitExpression not permitted";
+		tp++;
+		n := mknode(NK_AWAIT);
+		n.a = parseUnary();
+		return n;
+	}
 	if(t.k == TK_PUNC && (t.s == "+" || t.s == "-" || t.s == "!" ||
 	   t.s == "~" || t.s == "++" || t.s == "--")){
 		op := t.s;
@@ -3976,6 +4033,22 @@ genExpr(c: ref CC, n: ref Node)
 			emitop(c, "push_this");
 	NK_IDENT =>
 		loadName(c, n.s);
+	NK_AWAIT =>
+		genExpr(c, n.a);
+		emitop(c, "await");
+	NK_YIELD =>
+		if(n.iv == 1){
+			c.err = "SyntaxError: yield* is not supported";
+		}else{
+			if(n.a != nil)
+				genExpr(c, n.a);
+			else
+				emitop(c, "undefined");
+			emitop(c, "yield");
+			jy := emitjump(c, "if_false");
+			emitop(c, "return_async");
+			patch(c, jy);
+		}
 	NK_NEWTARGET =>
 		loadName(c, " <newtarget>");
 	NK_SUPER =>
@@ -5678,6 +5751,8 @@ genFunc(c: ref CC, n: ref Node): JsRead->V
 	}
 	if(isarrow == 0 && nonsimplep != 0 && hasvararg != 0)
 		popAlias(fc);
+	if((n.iv & F_GEN) != 0)
+		emitop(fc, "initial_yield");
 	if(isexpr){
 		genExpr(fc, body);
 		emitop(fc, "return");
