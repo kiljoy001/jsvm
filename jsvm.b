@@ -31569,10 +31569,10 @@ dynbase(): ref Frame
 	return evalparent;
 }
 
-dynwith(fr: ref Frame, name: string): (int, JsRead->V)
+dynwithobj1(fr: ref Frame, name: string): JsRead->V
 {
 	for(f := fr; f != nil; f = f.evalup){
-		if(f.f == nil || fisqjs(f.f) == 0)
+		if(f.f == nil)
 			continue;
 		ns := floccount(f.f);
 		for(i := ns - 1; i >= 0; i--){
@@ -31581,9 +31581,27 @@ dynwith(fr: ref Frame, name: string): (int, JsRead->V)
 			wv := locget(f, i);
 			if(hasprop(wv, name, 0) != 0 &&
 			   scopable(wv, name) != 0)
-				return (1, getprop(wv, name));
+				return wv;
 		}
 	}
+	return mkundef();
+}
+
+dynwithobj(fr: ref Frame, name: string): JsRead->V
+{
+	wv := dynwithobj1(fr, name);
+	if(wv.tag != JsRead->VUNDEF)
+		return wv;
+	if(evalparent != nil)
+		return dynwithobj1(evalparent, name);
+	return mkundef();
+}
+
+dynwith(fr: ref Frame, name: string): (int, JsRead->V)
+{
+	wv := dynwithobj(fr, name);
+	if(wv.tag != JsRead->VUNDEF)
+		return (1, getprop(wv, name));
 	return (0, mkundef());
 }
 
@@ -31611,14 +31629,17 @@ dynfind(fr: ref Frame, name: string): int
 			if(vis == 0)
 				continue;
 		}
-		if(flocname(f, i) == name)
-			best = f.nargs + i;
+		if(flocname(f, i) == name){
+			if(fisqjs(f) != 0)
+				best = f.nargs + i;
+			else
+				best = i;
+		}
 	}
 	return best;
 }
 
-# locate a dynamic eval binding along the eval caller chain
-dynlocate(fr: ref Frame, name: string):
+dynlocate1(fr: ref Frame, name: string):
 	(int, ref Frame, int)
 {
 	for(; fr != nil; fr = fr.evalup){
@@ -31634,6 +31655,18 @@ dynlocate(fr: ref Frame, name: string):
 					return (3, fr, ci);
 		}
 	}
+	return (0, nil, 0);
+}
+
+# locate a dynamic eval binding along the eval caller chain
+dynlocate(fr: ref Frame, name: string):
+	(int, ref Frame, int)
+{
+	(k, f, i) := dynlocate1(fr, name);
+	if(k != 0)
+		return (k, f, i);
+	if(evalparent != nil)
+		return dynlocate1(evalparent, name);
 	return (0, nil, 0);
 }
 
@@ -45324,11 +45357,11 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		   (curfr.f.jsmode & 1) != 0)
 			dstric = 1;
 		base2 := dynbase();
-		(wk2, wv2) := dynwith(base2, nm);
-		if(wk2 != 0){
+		wo2 := dynwithobj(base2, nm);
+		if(wo2.tag != JsRead->VUNDEF){
 			setok = 1;
-			setprop(wv2, nm, v);
-			if(setok == 0 && dynstrict != 0)
+			setprop(wo2, nm, v);
+			if(setok == 0 && dstric != 0)
 				typethrow("attempt to set a readonly property");
 			return v;
 		}
@@ -54503,6 +54536,8 @@ frameinit(fr: ref Frame, f: ref JsRead->Func,
 	fr.dynenv = nil;
 	fr.evalup = pendingevalup;
 	pendingevalup = nil;
+	if((f.flags & (1 << 7)) != 0 && fr.evalup != nil)
+		evalparent = fr;
 	fr.argc = 0;
 	if(args != nil)
 		fr.argc = len args;

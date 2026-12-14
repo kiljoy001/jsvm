@@ -1433,6 +1433,17 @@ newtemp(c: ref CC): int
 	return idx;
 }
 
+addwithlocal(c: ref CC): int
+{
+	na := array[c.nvar + 1] of string;
+	for(i := 0; i < c.nvar; i++)
+		na[i] = c.vars[i];
+	na[c.nvar] = "<with>";
+	c.vars = na;
+	c.nvar++;
+	return c.nvar - 1;
+}
+
 # class body element kinds (NK_CELT.iv)
 CE_STATIC: con 1;
 CE_KINDMASK: con 6;	# 0 method, 2 getter, 4 setter
@@ -4339,7 +4350,7 @@ gen(c: ref CC, n: ref Node)
 		ctrlpop(c);
 	NK_WITH =>
 		cptreset(c);
-		wsl := newtemp(c);
+		wsl := addwithlocal(c);
 		genExpr(c, n.a);
 		emitop(c, "to_object");
 		putloc(c, wsl);
