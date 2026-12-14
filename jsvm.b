@@ -26314,16 +26314,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			# dvget already returns the two's complement reading of the
 			# eight bytes, which is the signed BigInt64 value; the
 			# unsigned getter reinterprets it as 0 .. 2^64-1
-			if(id == N_DV_GETBU64 && u < big 0){
-				# 2^64 + u in two base-1e18 limbs
-				lo := big 446744073709551616 + u;
-				hi := big 18;
-				while(lo < big 0){
-					lo = lo + WBASE;
-					hi = hi - big 1;
-				}
-				return wbv(wbmk(0, lo, hi));
-			}
+			if(id == N_DV_GETBU64)
+				return mkbig64u(u);
 			return mkbig(u);
 		}
 		if(id == N_DV_SETB64 || id == N_DV_SETBI64 ||
@@ -33275,6 +33267,9 @@ tobigstrict(v: JsRead->V): big
 		return biglow64(v);
 	if(v.tag == JsRead->VSTR)
 		return strbig(v.s);
+	# ToBigInt maps booleans to 0n/1n
+	if(v.tag == JsRead->VBOOL)
+		return big v.b;
 	typethrow("Cannot convert to a BigInt");
 	return big 0;
 }
@@ -34283,14 +34278,31 @@ tabytesof(b: ref JsRead->Obj)
 	}
 }
 
+# unsigned 64-bit BigInt value from a signed 64-bit reading
+mkbig64u(u: big): JsRead->V
+{
+	if(u < big 0){
+		lo := big 446744073709551616 + u;
+		hi := big 18;
+		while(lo < big 0){
+			lo = lo + WBASE;
+			hi = hi - big 1;
+		}
+		return wbv(wbmk(0, lo, hi));
+	}
+	return mkbig(u);
+}
+
 tadec1(b: ref JsRead->Obj, off: int, k: int): JsRead->V
 {
 	if(k == TA_FLOAT64)
 		return mkreal(bits64(dvget(b, off, 8, 1)));
 	if(k == TA_FLOAT32)
 		return mkreal(bits32(dvget(b, off, 4, 1)));
-	if(k == TA_BIGINT64 || k == TA_BIGUINT64)
+	if(k == TA_BIGINT64)
 		return mkbig(dvget(b, off, 8, 1));
+	if(k == TA_BIGUINT64)
+		return mkbig64u(dvget(b, off, 8, 1));
 	u := dvget(b, off, tabytes(k), 1);
 	if(k == TA_INT8 && u >= big 128)
 		u = u - big 256;
@@ -34314,7 +34326,7 @@ taenc1(b: ref JsRead->Obj, off: int, k: int, val: JsRead->V)
 		return;
 	}
 	if(k == TA_BIGINT64 || k == TA_BIGUINT64){
-		dvset(b, off, 8, 1, tobig(val));
+		dvset(b, off, 8, 1, biglow64(val));
 		return;
 	}
 	v := tacoerce(k, val);
@@ -35626,10 +35638,8 @@ taname(k: int): string
 tacoerce(k: int, v: JsRead->V): JsRead->V
 {
 	if(k == TA_BIGINT64 || k == TA_BIGUINT64){
-		pv := toprim(curg, currr, v, "number");
-		if(pv.tag == JsRead->VINT || pv.tag == JsRead->VREAL)
-			typethrow("Cannot convert a number to a BigInt");
-		return mkbig(tobig(pv));
+		# ToBigInt then the low 64 bits (wide BigInts are reduced)
+		return mkbig(tobigstrict(v));
 	}
 	x := numval(toprim(curg, currr, v, "number"));
 	if(k == TA_FLOAT64)
