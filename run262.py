@@ -252,22 +252,27 @@ def run_one(path, opts):
         wanted += ["doneprintHandle.js", "asyncHelpers.js"]
     wanted += [x for x in includes if x not in wanted]
 
-    # harness/ first, then the test's own directory (for _FIXTURE.js)
+    # raw tests are compiled exactly as written, with no harness prefix
     pieces = []
-    seen = set()
-    for inc in wanted:
-        if inc in seen:
-            continue
-        seen.add(inc)
-        hp = os.path.join(ROOT, "harness", inc)
-        if not os.path.exists(hp):
-            hp = os.path.join(os.path.dirname(path), inc)
-        if not os.path.exists(hp):
-            return ("error", "missing include: " + inc, time.time() - t0, rel)
-        try:
-            pieces.append(open(hp, encoding="utf-8", errors="replace").read())
-        except Exception as e:
-            return ("error", "include %s: %s" % (inc, e), time.time() - t0, rel)
+    if "raw" not in flags:
+        # harness/ first, then the test's own directory (for _FIXTURE.js)
+        seen = set()
+        for inc in wanted:
+            if inc in seen:
+                continue
+            seen.add(inc)
+            hp = os.path.join(ROOT, "harness", inc)
+            if not os.path.exists(hp):
+                hp = os.path.join(os.path.dirname(path), inc)
+            if not os.path.exists(hp):
+                return ("error", "missing include: " + inc,
+                        time.time() - t0, rel)
+            try:
+                pieces.append(open(hp, encoding="utf-8",
+                                   errors="replace").read())
+            except Exception as e:
+                return ("error", "include %s: %s" % (inc, e),
+                        time.time() - t0, rel)
     pieces.append(src)
     text = "\n".join(pieces)
     if "onlyStrict" in flags:
