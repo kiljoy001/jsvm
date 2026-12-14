@@ -1040,6 +1040,8 @@ parseBlock(): ref Node
 parseLabelStmt(): ref Node
 {
 	lab := cur().s;
+	if(kwd(lab) != 0)
+		perr = "SyntaxError: reserved word as label";
 	tp += 2;
 	body := parseStatement();
 	if(perr != "")
@@ -1193,6 +1195,8 @@ parseFunctionExpr(asyncf: int): ref Node
 	name := "";
 	if(cur().k == TK_ID){
 		name = cur().s;
+		if(kwd(name) != 0)
+			perr = "SyntaxError: reserved word as identifier";
 		tp++;
 	}
 	oldevp := evallow;
@@ -2660,6 +2664,8 @@ parsePrimary(): ref Node
 		}
 		if(t.s == "arguments" && evalinit != 0)
 			perr = "SyntaxError: arguments not allowed here";
+		if(kwd(t.s) != 0)
+			perr = "SyntaxError: reserved word as identifier";
 		tp++;
 		return mkid(t.s);
 	}
