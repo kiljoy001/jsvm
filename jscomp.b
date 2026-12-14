@@ -146,6 +146,16 @@ evalhomev: JsRead->V;
 evalsuperv: JsRead->V;
 has_evalhome: int;
 has_evalsuper: int;
+evalprivs: array of string;
+nevalpriv: int;
+
+evalprivhas(name: string): int
+{
+	for(i := 0; i < nevalpriv; i++)
+		if(evalprivs[i] == name)
+			return 1;
+	return 0;
+}
 
 isalpha(c: int): int
 {
@@ -2049,9 +2059,12 @@ parseUnary(): ref Node
 				break;
 			if(punc(".")){
 				tp++;
-				if(punc("#") && classdepth > 0){
+				if(punc("#")){
 					tp++;
 					nm := expectid();
+					if(classdepth == 0 &&
+					   evalprivhas("#" + nm) == 0)
+						perr = "SyntaxError: private name outside class";
 					pm := mknode(NK_PRIVMEMBER);
 					pm.a = ctor;
 					pm.s = "#" + nm;
@@ -2157,10 +2170,11 @@ parsePostfix(e: ref Node): ref Node
 		if(punc(".") || punc("?.")){
 			tp++;
 			if(punc("#")){
-				if(classdepth == 0)
-					perr = "SyntaxError: private name outside class";
 				tp++;
 				nm := expectid();
+				if(classdepth == 0 &&
+				   evalprivhas("#" + nm) == 0)
+					perr = "SyntaxError: private name outside class";
 				n := mknode(NK_PRIVMEMBER);
 				n.a = e;
 				n.s = "#" + nm;
@@ -2396,10 +2410,10 @@ parsePrimary(): ref Node
 		return mkid(t.s);
 	}
 	if(punc("#")){
-		if(classdepth == 0)
-			perr = "SyntaxError: private name outside class";
 		tp++;
 		nm := expectid();
+		if(classdepth == 0 && evalprivhas("#" + nm) == 0)
+			perr = "SyntaxError: private name outside class";
 		id := mknode(NK_IDENT);
 		id.s = "#" + nm;
 		if(!ideq("in"))
@@ -2862,6 +2876,27 @@ resolve(c: ref CC, name: string): (int, int)
 	if(c.direct != 0)
 		return (4, 0);
 	return (0, 0);
+}
+
+emitPrivBind(c: ref CC, name: string)
+{
+	emitopatom(c, "get_var", atomid(rc, "__dynget"));
+	pushstr(c, name);
+	emitop(c, "call1");
+}
+
+forcePrivCaptures(fc: ref CC, c: ref CC)
+{
+	for(q := c; q != nil; q = q.parent)
+		for(i := 0; i < q.np; i++){
+			nm := q.pnames[i];
+			space := 0;
+			for(j := 0; j < len nm; j++)
+				if(nm[j] == ' ')
+					space = 1;
+			if(space == 0)
+				resolve(fc, nm);
+		}
 }
 
 addclose(c: ref CC, name: string, idx: int, isarg: int): int
@@ -3729,12 +3764,14 @@ checkPrivs(n: ref Node, env: array of string, en: int): string
 		return "";
 	case n.k {
 	NK_PRIVMEMBER =>
-		if(privcontains(env, en, n.s) == 0)
+		if(privcontains(env, en, n.s) == 0 &&
+		   evalprivhas(n.s) == 0)
 			return "SyntaxError: private name not declared";
 		return checkPrivs(n.a, env, en);
 	NK_IDENT =>
 		if(len n.s > 1 && n.s[0] == '#' &&
-		   privcontains(env, en, n.s) == 0)
+		   privcontains(env, en, n.s) == 0 &&
+		   evalprivhas(n.s) == 0)
 			return "SyntaxError: private name not declared";
 		return "";
 	NK_CLASSDECL =>
@@ -4181,6 +4218,13 @@ genExpr(c: ref CC, n: ref Node)
 		genCall(c, n);
 	NK_PRIVMEMBER =>
 		pk := pkind(c, n.s);
+		if(pk == 0 && evalprivhas(n.s) != 0){
+			emitopatom(c, "get_var", atomid(rc, "__privget"));
+			genExpr(c, n.a);
+			emitPrivBind(c, n.s);
+			emitop(c, "call2");
+			return;
+		}
 		genExpr(c, n.a);
 		if((pk & 1) != 0){
 			loadName(c, n.s);
@@ -4321,6 +4365,15 @@ genExpr(c: ref CC, n: ref Node)
 		}
 		if(n.s == "in" && n.a != nil && n.a.k == NK_IDENT &&
 		   len n.a.s > 0 && n.a.s[0] == '#'){
+			if(pkind(c, n.a.s) == 0 &&
+			   evalprivhas(n.a.s) != 0){
+				emitopatom(c, "get_var",
+					atomid(rc, "__privin"));
+				genExpr(c, n.b);
+				emitPrivBind(c, n.a.s);
+				emitop(c, "call2");
+				return;
+			}
 			genExpr(c, n.b);
 			genExpr(c, n.a);
 			emitop(c, "private_in");
@@ -4709,6 +4762,21 @@ genCall(c: ref CC, n: ref Node)
 	}
 	if(n.a != nil && n.a.k == NK_PRIVMEMBER){
 		pk := pkind(c, n.a.s);
+		if(pk == 0 && evalprivhas(n.a.s) != 0){
+			genExpr(c, n.a.a);
+			putloc(c, c.t0);
+			getloc(c, c.t0);
+			emitopatom(c, "get_var",
+				atomid(rc, "__privtarget"));
+			getloc(c, c.t0);
+			emitPrivBind(c, n.a.s);
+			emitop(c, "call2");
+			for(i := 0; i < n.n; i++)
+				genExpr(c, n.kids[i]);
+			emitop(c, "call_method");
+			emit16(c, n.n);
+			return;
+		}
 		genExpr(c, n.a.a);
 		if((pk & 1) != 0){
 			emitop(c, "dup");
@@ -4762,10 +4830,11 @@ genCall(c: ref CC, n: ref Node)
 	if(n.a != nil && n.a.k == NK_IDENT && n.a.s == "eval"){
 		(k, idx) := resolve(c, "eval");
 		if(k == 0 || k == 4){
+			loadName(c, "this");
 			emitopatom(c, "get_var", atomid(rc, "__directeval"));
 			for(i := 0; i < n.n; i++)
 				genExpr(c, n.kids[i]);
-			emitop(c, "call");
+			emitop(c, "call_method");
 			emit16(c, n.n);
 			return;
 		}
@@ -5611,6 +5680,33 @@ genAssign(c: ref CC, n: ref Node)
 	}
 	if(t != nil && t.k == NK_PRIVMEMBER){
 		pk := pkind(c, t.s);
+		if(pk == 0 && evalprivhas(t.s) != 0){
+			genExpr(c, t.a);
+			putloc(c, c.t0);
+			if(n.s != "="){
+				emitopatom(c, "get_var",
+					atomid(rc, "__privget"));
+				getloc(c, c.t0);
+				emitPrivBind(c, t.s);
+				emitop(c, "call2");
+				genExpr(c, n.b);
+				emitop(c, binop(n.s[0:len n.s - 1]));
+				putloc(c, c.t1);
+			}else{
+				genExpr(c, n.b);
+				putloc(c, c.t1);
+			}
+			setnm := t.s;
+			if(evalprivhas(t.s + "<set>") != 0)
+				setnm = t.s + "<set>";
+			emitopatom(c, "get_var",
+				atomid(rc, "__privset"));
+			getloc(c, c.t0);
+			emitPrivBind(c, setnm);
+			getloc(c, c.t1);
+			emitop(c, "call3");
+			return;
+		}
 		genExpr(c, t.a);
 		putloc(c, c.t0);
 		if(n.s != "=" && (pk & 1) != 0){
@@ -6113,6 +6209,7 @@ genClassFunc(c: ref CC, mfn: ref Node, kind: int, fivar: int): JsRead->V
 	fc := ccnew(c);
 	fc.strict = 1;
 	fc.direct = c.direct;
+	forcePrivCaptures(fc, c);
 	fi: int;
 	if(mfn != nil){
 		for(fi = 0; fi < mfn.n; fi++)
@@ -6209,6 +6306,7 @@ genFieldsFunc(c: ref CC, els: array of ref Node, isstatic: int,
 	fc := ccnew(c);
 	fc.strict = 1;
 	fc.direct = c.direct;
+	forcePrivCaptures(fc, c);
 	h := addvar(fc, " <home>");
 	emitop(fc, "special_object");
 	emitb(fc, 4);
@@ -6383,7 +6481,13 @@ genClass(c: ref CC, n: ref Node)
 			mv := genClassFunc(c, e.b, 0, -1);
 			pushfunc(c, mv);
 			emitop(c, "set_home_object");
-			emitopatom(c, "set_name", atomid(rc, e.s));
+			nmfun := e.s;
+			kf := (e.iv & CE_KINDMASK) >> 1;
+			if(kf == 1)
+				nmfun = "get " + e.s;
+			else if(kf == 2)
+				nmfun = "set " + e.s;
+			emitopatom(c, "set_name", atomid(rc, nmfun));
 			emitop(c, "dup");
 			putloc(c, addvar(c, e.s + privsuffix(e.iv)));
 			putloc(c, addvar(c, e.s));
@@ -6426,7 +6530,14 @@ genClass(c: ref CC, n: ref Node)
 				mv := genClassFunc(c, e.b, 0, -1);
 				pushfunc(c, mv);
 				emitop(c, "set_home_object");
-				emitopatom(c, "set_name", atomid(rc, e.s));
+				nmfun := e.s;
+				kf := (e.iv & CE_KINDMASK) >> 1;
+				if(kf == 1)
+					nmfun = "get " + e.s;
+				else if(kf == 2)
+					nmfun = "set " + e.s;
+				emitopatom(c, "set_name",
+					atomid(rc, nmfun));
 				emitop(c, "dup");
 				putloc(c, addvar(c, e.s +
 					privsuffix(e.iv)));
@@ -6487,6 +6598,27 @@ compile(r: ref JsRead->R, src: string, mode: int,
 	evalinit = 0;
 	has_evalhome = 0;
 	has_evalsuper = 0;
+	evalprivs = nil;
+	nevalpriv = 0;
+	if(mode == 1 && parent != nil){
+		for(ci := 0; ci < len parent.closures; ci++){
+			cn := parent.closures[ci].name;
+			if(len cn <= 1 || cn[0] != '#')
+				continue;
+			okp := 1;
+			for(cj := 0; cj < len cn; cj++)
+				if(cn[cj] == ' ')
+					okp = 0;
+			if(okp != 0 && evalprivhas(cn) == 0){
+				na := array[nevalpriv + 1] of string;
+				for(pi := 0; pi < nevalpriv; pi++)
+					na[pi] = evalprivs[pi];
+				na[nevalpriv] = cn;
+				evalprivs = na;
+				nevalpriv++;
+			}
+		}
+	}
 	if(mode == 1 && parent != nil){
 		evallow = parent.flags;
 		if((parent.flags & 16r200) == 0)

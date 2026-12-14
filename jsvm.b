@@ -227,7 +227,8 @@ N_THENJOB, N_PROMISE_TRY, N_PROMISE_WITH_RESOLVERS, N_PROMISE_ALLKEYED,
 N_PROMISE_ALLSETTLEDKEYED,
 N_DATE_LOCALEDATE, N_DATE_LOCALETIME,
 N_DATE_TOSTRING,
-N_SAB_BYTELEN, N_AGEN_NEXT, N_AGEN_RETURN, N_AGEN_THROW, N_REG_INPUT_SET, N_TMPLOBJ: con iota;
+N_SAB_BYTELEN, N_AGEN_NEXT, N_AGEN_RETURN, N_AGEN_THROW, N_REG_INPUT_SET, N_TMPLOBJ,
+N_PRIVGET, N_PRIVSET, N_PRIVIN, N_PRIVTARGET: con iota;
 
 # Temporal instance classes (Obj.cls for OK_PLAIN instances)
 TD_NONE, TD_PDATE, TD_PTIME, TD_DATETIME, TD_DURATION, TD_INSTANT,
@@ -37229,6 +37230,62 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			}
 		}
 	}
+	if(id == N_PRIVGET || id == N_PRIVTARGET){
+		obj := argat(argv, 0);
+		bind := argat(argv, 1);
+		k := privkind(bind);
+		if(k == 1)
+			return getpriv(obj, bind);
+		if(!hasbrand(obj, bind))
+			typethrow("invalid brand on object");
+		if(k == 3)
+			return callv(g, rr, bind, obj, nil);
+		if(k == 4)
+			return mkundef();
+		return bind;
+	}
+	if(id == N_PRIVSET){
+		obj := argat(argv, 0);
+		bind := argat(argv, 1);
+		val := argat(argv, 2);
+		k := privkind(bind);
+		if(k == 1){
+			key := pvkey(bind);
+			if(obj.tag == JsRead->VOBJ && key != "" &&
+			   hasplain(obj.o, key)){
+				setplain(obj.o, key, val);
+				return val;
+			}
+			if(obj.tag == JsRead->VFUNC && key != "" &&
+			   hasfprop(obj.f, key)){
+				setfprop(obj.f, key, val);
+				return val;
+			}
+			typethrow("cannot write private member to an object whose class did not declare it");
+		}
+		if(!hasbrand(obj, bind))
+			typethrow("invalid brand on object");
+		if(k == 4){
+			callv(g, rr, bind, obj,
+				array[1] of {* => val});
+			return val;
+		}
+		typethrow("private setter is undefined");
+		return mkundef();
+	}
+	if(id == N_PRIVIN){
+		obj := argat(argv, 0);
+		bind := argat(argv, 1);
+		if(obj.tag != JsRead->VOBJ && obj.tag != JsRead->VFUNC)
+			typethrow("invalid 'in' operand");
+		if(bind.tag == JsRead->VOBJ && bind.o.nkind == OK_SYMBOL){
+			key := pvkey(bind);
+			if(obj.tag == JsRead->VOBJ)
+				return mkbool(hasplain(obj.o, key));
+			return mkbool(hasfprop(obj.f, key));
+		}
+		return mkbool(hasbrand(obj, bind));
+	}
 	if(id == N_TMPLOBJ){
 		srct := argat(argv, 0);
 		n10 := 0;
@@ -54325,6 +54382,28 @@ addbrand(obj: JsRead->V, home: JsRead->V)
 		typethrow("invalid brand operand");
 }
 
+privkind(bind: JsRead->V): int
+{
+	if(bind.tag == JsRead->VOBJ && bind.o.nkind == OK_SYMBOL)
+		return 1;
+	nm := "";
+	if(bind.tag == JsRead->VFUNC)
+		nm = bind.f.name;
+	else if(bind.tag == JsRead->VOBJ || bind.tag == VNATIVE)
+		nm = strval(getprop(bind, "name"));
+	if(len nm >= 4 && nm[0:4] == "get ")
+		return 3;
+	if(len nm >= 4 && nm[0:4] == "set ")
+		return 4;
+	if(nm == "" && bind.tag == JsRead->VFUNC){
+		if(bind.f.nargs <= 0)
+			return 3;
+		if(bind.f.nargs == 1)
+			return 4;
+	}
+	return 2;
+}
+
 hasbrand(obj: JsRead->V, func: JsRead->V): int
 {
 	home: JsRead->V;
@@ -60196,6 +60275,10 @@ if(root.tag != JsRead->VFUNC){
 	setg(g, "__dyntypeof", mknative(N_DYNTYPEOF));
 	setg(g, "__gfnchk", mknative(N_GFNCHK));
 	setg(g, " <tmpl>", mknative(N_TMPLOBJ));
+	setg(g, "__privget", mknative(N_PRIVGET));
+	setg(g, "__privset", mknative(N_PRIVSET));
+	setg(g, "__privin", mknative(N_PRIVIN));
+	setg(g, "__privtarget", mknative(N_PRIVTARGET));
 	no := getnatprop(N_NUMBER);
 	nconst := array[] of {"MAX_VALUE", "MIN_VALUE", "EPSILON",
 		"MAX_SAFE_INTEGER", "MIN_SAFE_INTEGER", "POSITIVE_INFINITY",
