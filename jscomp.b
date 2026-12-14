@@ -4040,6 +4040,7 @@ genFunc(c: ref CC, n: ref Node): JsRead->V
 		evallow = evallow | 16r40 | 16r200;
 	fc := ccnew(c);
 	fc.direct = c.direct;
+	fc.strict = c.strict;
 	isarrow := 0;
 	if(n.k == NK_ARROW){
 		fc.isarrow = 1;
@@ -4052,6 +4053,17 @@ genFunc(c: ref CC, n: ref Node): JsRead->V
 			collectPat(fc, n.kids[i].a);
 	body := n.a;
 	isexpr := isarrow != 0 && n.s == "expr";
+	if(!isexpr && body != nil && body.k == NK_BLOCK){
+		for(di := 0; di < body.n; di++){
+			st := body.kids[di];
+			if(st == nil || st.k != NK_STR)
+				break;
+			if(st.s == "use strict"){
+				fc.strict = 1;
+				break;
+			}
+		}
+	}
 	if(!isexpr)
 		collectDecls(fc, body);
 	for(i = 0; i < fc.nlex; i++){

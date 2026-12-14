@@ -3442,7 +3442,7 @@ getprop(v: JsRead->V, name: string): JsRead->V
 		if(pv.tag != JsRead->VUNDEF)
 			return pv;
 		if(name == "caller" || name == "arguments"){
-			if((v.f.jsmode & 1) != 0)
+			if((v.f.jsmode & 1) != 0 || (v.f.flags & 1) == 0)
 				typethrow("caller and arguments are not accessible");
 			return mknull();
 		}
@@ -8531,6 +8531,12 @@ tzcanon(z: string): string
 	l := tdlower(z);
 	if(l == "utc" || l == "z")
 		return "UTC";
+	if(l == "asia/calcutta")
+		return "Asia/Kolkata";
+	if(l == "asia/saigon")
+		return "Asia/Ho_Chi_Minh";
+	if(l == "europe/kiev")
+		return "Europe/Kyiv";
 	# use the tzdb spelling for known identifiers (case-normalisation)
 	i0 := tzfind(z);
 	if(i0 >= 0)
@@ -21556,10 +21562,13 @@ intlformatdate(o: ref JsRead->Obj, dv: JsRead->V): string
 	mis := intlstr(o, "minute", "");
 	ses := intlstr(o, "second", "");
 	hasTime := hs != "" || mis != "" || ses != "";
+	defzdt := 0;
 	if(!hasDate && !hasTime && ds == "" && ts == ""){
 		tc := -1;
 		if(dv.tag == JsRead->VOBJ && dv.o.nkind == OK_PLAIN)
 			tc = dv.o.cls;
+		if(tc == TD_ZDT)
+			defzdt = 1;
 		if(tc == TD_PTIME){
 			hs = "numeric";
 			mis = "numeric";
@@ -21629,6 +21638,8 @@ intlformatdate(o: ref JsRead->Obj, dv: JsRead->V): string
 		out += t;
 	}
 	tzns := intlstr(o, "timeZoneName", "");
+	if(tzns == "" && defzdt != 0)
+		tzns = "short";
 	if(tzns != "" && intldvhaszone(dv) != 0){
 		zone := intlstr(o, "timeZone", "");
 		if(zone == "" && dv.tag == JsRead->VOBJ &&
@@ -26728,22 +26739,6 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 							setplain(no2, onames[oi], ov);
 					}
 				}
-				ds2 := getplain(no2, "dateStyle");
-				ts2 := getplain(no2, "timeStyle");
-				if(ds2.tag == JsRead->VUNDEF &&
-				   ts2.tag == JsRead->VUNDEF){
-					dnames := array[] of {"year", "month",
-						"day", "hour", "minute", "second"};
-					for(di := 0; di < len dnames; di++)
-						if(getplain(no2, dnames[di]).tag ==
-						   JsRead->VUNDEF)
-							setplain(no2, dnames[di],
-								mkstr("numeric"));
-					if(getplain(no2, "timeZoneName").tag ==
-					   JsRead->VUNDEF)
-						setplain(no2, "timeZoneName",
-							mkstr("short"));
-				}
 				useOpts = on2;
 			}
 			da := array[2] of JsRead->V;
@@ -28835,6 +28830,49 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			# validation happens after every coercion: a resize
 			# triggered above can leave the view out of bounds
 			tavalidate(recv);
+			if(o.takind == 0 && o.frozen == 0 &&
+			   o.proto == nil && hi > lo){
+				fsafe := 1;
+				for(fpi1 := 0; fpi1 < o.nprop; fpi1++)
+					if(elemprop(o.props[fpi1].name) >= 0){
+						fsafe = 0;
+						break;
+					}
+				if(fsafe != 0 && arrproto != nil)
+					for(fpi2 := 0; fpi2 < arrproto.nprop;
+					    fpi2++)
+						if(arrayname(
+						   arrproto.props[fpi2].name)
+						   >= 0){
+							fsafe = 0;
+							break;
+						}
+				if(fsafe != 0){
+					for(fi2 := lo; fi2 < hi; fi2++)
+						o.elems[fi2] = v;
+					fnp := 0;
+					for(fpi := 0; fpi < o.nprop; fpi++){
+						fnm := o.props[fpi].name;
+						delit := 0;
+						if(len fnm > len HOLEKEY &&
+						   fnm[0:len HOLEKEY] ==
+						   HOLEKEY){
+							hi2 := arrayname(
+							  fnm[len HOLEKEY:]);
+							if(hi2 >= lo &&
+							   hi2 < hi)
+								delit = 1;
+						}
+						if(delit == 0){
+							o.props[fnp] =
+								o.props[fpi];
+							fnp++;
+						}
+					}
+					o.nprop = fnp;
+					return orig2;
+				}
+			}
 			for(i = lo; i < hi; i++){
 				if(o.takind != 0)
 					taset1(o, i, v);
@@ -30994,6 +31032,44 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		}else if(x.tag == JsRead->VOBJ || x.tag == JsRead->VFUNC){
 			if(x.tag == JsRead->VOBJ && x.o.nkind == OK_SYMBOL)
 				typethrow("Cannot convert a Symbol to a number");
+			# dense plain array with the default iterator: avoid
+			# a JS-level iterator step per element
+			if(x.tag == JsRead->VOBJ &&
+			   x.o.nkind == OK_LIST && x.o.takind == 0 &&
+			   arrproto != nil &&
+			   !hasplain(x.o, "@@iterator")){
+				aiv := getplain(arrproto, "@@iterator");
+				if(aiv.tag == VNATIVE &&
+				   aiv.b == N_ARR_VALUES){
+					safe := 1;
+					for(pi := 0; pi < x.o.nprop; pi++){
+						nm := x.o.props[pi].name;
+						if(!(len nm >= 2 &&
+						   nm[0:2] == "@@")){
+							safe = 0;
+							break;
+						}
+					}
+					tgtsrc: ref JsRead->Obj;
+					tgtsrc = x.o;
+					if(safe == 0){
+						tmpa := newlist();
+						ii := 0;
+						while(ii < x.o.nelem){
+							listpush(tmpa,
+							  getindex(x,
+							    mkint(ii)));
+							ii++;
+						}
+						tgtsrc = tmpa;
+					}
+					o := filltyped(k, tgtsrc);
+					sp3 := subproto();
+					if(sp3 != nil)
+						o.proto = sp3;
+					return mkobj(o);
+				}
+			}
 			iv := getprop(x, "@@iterator");
 			if(iv.tag != JsRead->VUNDEF &&
 			   iv.tag != JsRead->VNULL){
@@ -32449,11 +32525,16 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				   el.tag == JsRead->VNULL)
 					continue;
 				ef := getprop(el, "toLocaleString");
-				if(!callable(ef))
+				elr: JsRead->V;
+				if(callable(ef)){
+					elr = callv(g, rr, ef, el, argv);
+				}else{
 					ef = getprop(el, "toString");
-				if(!callable(ef))
-					typethrow("toLocaleString is not callable");
-				elr := callv(g, rr, ef, el, nil);
+					if(!callable(ef))
+						typethrow(
+						  "toLocaleString is not callable");
+					elr = callv(g, rr, ef, el, nil);
+				}
 				out += strval(toprim(g, rr, elr, "string"));
 			}
 			return mkstr(out);
