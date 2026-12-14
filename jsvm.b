@@ -977,11 +977,27 @@ arrhasidx(o: ref JsRead->Obj, i: int): int
 {
 	if(i < 0)
 		return 0;
-	if(hasplain(o, holekey(i)))
-		return 0;
-	if(hasplain(o, elemkey(i)))
-		return 1;
-	return i < o.nelem;
+	if(!hasplain(o, holekey(i))){
+		if(hasplain(o, elemkey(i)))
+			return 1;
+		if(i < o.nelem)
+			return 1;
+	}
+	nm9 := sys->sprint("%d", i);
+	q9 := o.proto;
+	if(q9 == nil && o != arrproto)
+		q9 = arrproto;
+	for(d9 := 0; d9 < 32 && q9 != nil; d9++){
+		if(hasplain(q9, nm9))
+			return 1;
+		if(q9.nkind == OK_LIST && i < q9.nelem &&
+		   !hasplain(q9, holekey(i)))
+			return 1;
+		if(q9 == arrproto)
+			break;
+		q9 = q9.proto;
+	}
+	return 0;
 }
 
 arrsetthrow(o: ref JsRead->Obj, i: int, v: JsRead->V)
@@ -26267,6 +26283,86 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			}
 			return mkobj(no);
 		}
+		if((id == N_ARR_REDUCE || id == N_ARR_REDUCER) &&
+		   !(recv.tag == JsRead->VOBJ &&
+		     recv.o.nkind == OK_LIST)){
+			cb8 := argat(argv, 0);
+			ln8 := alenv(recv);
+			have8 := 0;
+			acc8: JsRead->V;
+			acc8 = mkundef();
+			if(argv != nil && len argv >= 2){
+				have8 = 1;
+				acc8 = argv[1];
+			}
+			obj8 := recv;
+			if(obj8.tag != JsRead->VOBJ &&
+			   obj8.tag != JsRead->VFUNC &&
+			   obj8.tag != VNATIVE)
+				obj8 = mkboxprim(obj8);
+			for(kk8 := 0; kk8 < ln8; kk8++){
+				idx8 := kk8;
+				if(id == N_ARR_REDUCER)
+					idx8 = ln8 - 1 - kk8;
+				ik8 := sys->sprint("%d", idx8);
+				if(!hasprop(recv, ik8, 0))
+					continue;
+				vv8 := getprop(recv, ik8);
+				if(have8 == 0){
+					acc8 = vv8;
+					have8 = 1;
+					continue;
+				}
+				fa8 := array[4] of JsRead->V;
+				fa8[0] = acc8;
+				fa8[1] = vv8;
+				fa8[2] = mkint(idx8);
+				fa8[3] = obj8;
+				acc8 = callv(g, rr, cb8, mkundef(),
+					fa8);
+			}
+			if(have8 == 0)
+				typethrow("Reduce of empty array with no initial value");
+			return acc8;
+		}
+		if(id == N_ARR_LASTINDEX &&
+		   !(recv.tag == JsRead->VOBJ &&
+		     recv.o.nkind == OK_LIST)){
+			if(recv.tag == JsRead->VUNDEF ||
+			   recv.tag == JsRead->VNULL)
+				typethrow("Array.prototype method called on null or undefined");
+			ln9 := alenv(recv);
+			if(ln9 == 0)
+				return mkint(-1);
+			tg9 := argat(argv, 0);
+			st9 := ln9 - 1;
+			if(argv != nil && len argv >= 2 &&
+			   argv[1].tag != JsRead->VUNDEF){
+				fi9 := tointarg(argv[1], 0);
+				if(fi9 >= 0){
+					if(fi9 < ln9)
+						st9 = fi9;
+				}else{
+					st9 = ln9 + fi9;
+					if(st9 < 0)
+						return mkint(-1);
+				}
+			}
+			for(kk9 := st9; kk9 >= 0; kk9--){
+				if(recv.tag == JsRead->VSTR){
+					if(seqzero(mkstr(
+					   recv.s[kk9:kk9+1]), tg9))
+						return mkint(kk9);
+					continue;
+				}
+				ik9 := sys->sprint("%d", kk9);
+				if(!hasprop(recv, ik9, 0))
+					continue;
+				if(seqzero(getprop(recv, ik9), tg9))
+					return mkint(kk9);
+			}
+			return mkint(-1);
+		}
 		if(recv.tag == JsRead->VUNDEF || recv.tag == JsRead->VNULL)
 			typethrow("Array.prototype method called on null or undefined");
 		orig2 := recv;
@@ -26451,7 +26547,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				if(o.takind != 0)
 					taset1(o, i, v);
 				else
-					o.elems[i] = v;
+					arrsetthrow(o, i, v);
 			}
 			return orig2;
 		}
@@ -26512,11 +26608,25 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				return orig2;
 			}
 			if(src < tgt && tgt < src + n){
-				for(i = n - 1; i >= 0; i--)
-					o.elems[tgt+i] = o.elems[src+i];
+				for(i = n - 1; i >= 0; i--){
+					si := src + i;
+					if(tapresent(recv, sys->sprint("%d", si)))
+						arrsetthrow(o, tgt + i,
+							getindex(recv,
+							 mkint(si)));
+					else
+						arrdelthrow(o, tgt + i);
+				}
 			}else{
-				for(i = 0; i < n; i++)
-					o.elems[tgt+i] = o.elems[src+i];
+				for(i = 0; i < n; i++){
+					si := src + i;
+					if(tapresent(recv, sys->sprint("%d", si)))
+						arrsetthrow(o, tgt + i,
+							getindex(recv,
+							 mkint(si)));
+					else
+						arrdelthrow(o, tgt + i);
+				}
 			}
 			return orig2;
 		}
@@ -29617,7 +29727,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			}
 			no := newlist();
 			for(i = 0; i < o.nelem; i++)
-				listpush(no, o.elems[i]);
+				listpush(no, getindex(recv, mkint(i)));
 			if(id == N_ARR_TOREVERSED){
 				np := newlist();
 				for(i = no.nelem - 1; i >= 0; i--)
@@ -29649,28 +29759,36 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		}
 		if(id == N_ARR_TOSPLICED){
 			no := newlist();
-			st := tointarg(argat(argv, 0), 0);
-			if(st < 0)
-				st += o.nelem;
-			if(st < 0)
-				st = 0;
-			if(st > o.nelem)
-				st = o.nelem;
+			argc4b := 0;
+			if(argv != nil)
+				argc4b = len argv;
+			st := 0;
 			dc := 0;
-			if(argv != nil && len argv >= 2){
-				dc = tointarg(argv[1], 0);
-				if(dc < 0)
-					dc = 0;
-				if(dc > o.nelem - st)
+			if(argc4b >= 1){
+				st = tointarg(argv[0], 0);
+				if(st < 0)
+					st += o.nelem;
+				if(st < 0)
+					st = 0;
+				if(st > o.nelem)
+					st = o.nelem;
+				if(argc4b == 1)
 					dc = o.nelem - st;
+				else{
+					dc = tointarg(argv[1], 0);
+					if(dc < 0)
+						dc = 0;
+					if(dc > o.nelem - st)
+						dc = o.nelem - st;
+				}
 			}
 			for(i = 0; i < st; i++)
-				listpush(no, o.elems[i]);
+				listpush(no, getindex(recv, mkint(i)));
 			if(argv != nil)
 				for(i = 2; i < len argv; i++)
 					listpush(no, argv[i]);
 			for(i = st+dc; i < o.nelem; i++)
-				listpush(no, o.elems[i]);
+				listpush(no, getindex(recv, mkint(i)));
 			return mkobj(no);
 		}
 		if(id == N_ARR_WITH){
@@ -29707,7 +29825,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				if(i == idx)
 					listpush(no, argat(argv, 1));
 				else
-					listpush(no, o.elems[i]);
+					listpush(no, getindex(recv,
+						mkint(i)));
 			}
 			return mkobj(no);
 		}
@@ -33506,11 +33625,14 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			drop_elemprops(o, o.nelem);
 			return v;
 		N_ARR_JOIN =>
+			lnj := o.nelem;
+			if(o.takind != 0)
+				lnj = talen(o);
 			sep := ",";
 			if(argv != nil && len argv >= 1 &&
 			   argv[0].tag != JsRead->VUNDEF)
 				sep = symstr(argv[0]);
-			return mkstr(joinarray(o, sep));
+			return mkstr(joinarraylen(o, sep, lnj));
 		N_ARR_INDEXOF =>
 			target := argat(argv, 0);
 			n = o.nelem;
@@ -33818,9 +33940,6 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(st < 0)
 				st = 0;
 			for(i = st; i < n; i++){
-				if((o.takind == 0 || tamethod == 0) &&
-				   !tapresent(recv, sys->sprint("%d", i)))
-					continue;
 				if(samezero(getindex(recv, mkint(i)), target))
 					return mkbool(1);
 			}
@@ -38622,15 +38741,17 @@ tasetok(o: ref JsRead->Obj, i: int): int
 
 joinarray(o: ref JsRead->Obj, sep: string): string
 {
+	return joinarraylen(o, sep, o.nelem);
+}
+
+joinarraylen(o: ref JsRead->Obj, sep: string, lnj: int): string
+{
 	out := "";
-	for(i := 0; i < o.nelem; i++){
+	for(i := 0; i < lnj; i++){
 		if(i > 0)
 			out += sep;
-		ev := o.elems[i];
-		if(o.takind != 0)
-			ev = taelem(o, i);
-		if(hasplain(o, holekey(i)) || ev.tag == JsRead->VUNDEF ||
-		   ev.tag == JsRead->VNULL)
+		ev := getindex(mkobj(o), mkint(i));
+		if(ev.tag == JsRead->VUNDEF || ev.tag == JsRead->VNULL)
 			continue;
 		if(ev.tag == JsRead->VOBJ && ev.o.nkind == OK_SYMBOL)
 			typethrow("cannot convert a Symbol to a string");
@@ -43548,7 +43669,7 @@ if(root.tag != JsRead->VFUNC){
 	arrproto = ref JsRead->Obj;
 	arrproto.nkind = OK_PLAIN;
 	setplain(arrproto, "length", mkint(0));
-	pfset(arrproto, "length", P_NONENUM, 1);
+	pfset(arrproto, "length", P_NONENUM | P_NONCONF, 1);
 	setplain(arrproto, "join", mkn(N_ARR_JOIN, "join"));
 	setplain(arrproto, "push", mkn(N_ARR_PUSH, "push"));
 	setplain(arrproto, "pop", mkn(N_ARR_POP, "pop"));
