@@ -21215,6 +21215,55 @@ rxchecksyntax(pat: string, flags: int)
 						if(i < len pat)
 							i++;
 					}
+				}else{
+					addm := 0;
+					delm := 0;
+					on := 1;
+					total := 0;
+					closed := 0;
+					while(i < len pat){
+						ch := int pat[i];
+						if(ch == ':'){
+							if(total == 0 ||
+							   (addm & delm) != 0)
+								errthrow(E_SYNTAX,
+								  "invalid regexp modifier");
+							closed = 1;
+							i++;
+							break;
+						}
+						if(ch == '-'){
+							if(on == 0)
+								errthrow(E_SYNTAX,
+								  "invalid regexp modifier");
+							on = 0;
+							i++;
+							continue;
+						}
+						bit := 0;
+						if(ch == 'i') bit = 2;
+						else if(ch == 'm') bit = 4;
+						else if(ch == 's') bit = 8;
+						else
+							errthrow(E_SYNTAX,
+							  "invalid regexp group");
+						if(on != 0){
+							if((addm & bit) != 0)
+								errthrow(E_SYNTAX,
+								  "duplicate regexp modifier");
+							addm = addm | bit;
+						}else{
+							if((delm & bit) != 0)
+								errthrow(E_SYNTAX,
+								  "duplicate regexp modifier");
+							delm = delm | bit;
+						}
+						total++;
+						i++;
+					}
+					if(closed == 0)
+						errthrow(E_SYNTAX,
+						  "invalid regexp modifier");
 				}
 			}
 			prev = 0;
