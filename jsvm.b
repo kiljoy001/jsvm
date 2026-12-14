@@ -9679,13 +9679,19 @@ tdadddur2(a: ref Dur, b: ref Dur, sg: int): ref Dur
 		if(a.ovf != 0 && a.wn != nil)
 			aw = a.wn;
 		else
-			aw = wbfrombig(a.h * big 3600 + a.mi * big 60 +
-				a.s + a.ms / big 1000);
+			aw = wbfrombig(a.h * big 3600000000000 +
+				a.mi * big 60000000000 +
+				a.s * big 1000000000 +
+				a.ms * big 1000000 +
+				a.us * big 1000 + a.ns);
 		if(b.ovf != 0 && b.wn != nil)
 			bw = b.wn;
 		else
-			bw = wbfrombig(b.h * big 3600 + b.mi * big 60 +
-				b.s + b.ms / big 1000);
+			bw = wbfrombig(b.h * big 3600000000000 +
+				b.mi * big 60000000000 +
+				b.s * big 1000000000 +
+				b.ms * big 1000000 +
+				b.us * big 1000 + b.ns);
 		r := ref Dur;
 		r.wn = wbadd(aw, bw, 1 - (sg + 1) / 2);
 		if(sg < 0)
