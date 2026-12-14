@@ -355,6 +355,7 @@ curop: int;
 curpc: int;
 curgobj: ref JsRead->Obj;
 lastfield: string;
+forinseen: array of string;
 curg: ref G;
 currr: ref JsRead->R;
 atomwaiters: list of ref JsRead->Obj;
@@ -9625,6 +9626,19 @@ faststore(ov: JsRead->V, key: JsRead->V, val: JsRead->V): int
 		i = arrayname(key.s);
 	if(i < 0 || i >= 1000000)
 		return -1;
+	if(arrproto != nil || objproto != nil){
+		kstr := "";
+		if(key.tag == JsRead->VINT)
+			kstr = sys->sprint("%d", key.b);
+		else if(key.tag == JsRead->VREAL)
+			kstr = strval(key);
+		else if(key.tag == JsRead->VSTR)
+			kstr = key.s;
+		if(kstr != "" &&
+		   ((arrproto != nil && hasplain(arrproto, kstr)) ||
+		    (objproto != nil && hasplain(objproto, kstr))))
+			return -1;
+	}
 	if(o.frozen == 1)
 		return -1;
 	if(o.frozen != 0 && i >= o.nelem)
@@ -49364,9 +49378,21 @@ refset(g: ref G, fr: ref Frame, rv: JsRead->V, val: JsRead->V)
 {
 	if(rv.tag != JsRead->VOBJ || rv.o.nkind != OK_REF)
 		return;
-	if(rv.o.refkind == 0)
-		gsetchk(g, rv.o.boxed, val);
-	else if(rv.o.refkind == 3)
+	if(rv.o.refkind == 0){
+		nmr := rv.o.boxed;
+		if(find(g, nmr) < 0){
+			if(curstrict != 0 ||
+			   (fr.f.jsmode & 1) != 0)
+				errthrow(E_REF, nmr + " is not defined");
+			if(curgobj != nil && curgobj.frozen != 0)
+				typethrow("Cannot add a global variable");
+			setg(g, nmr, val);
+			if(curgobj != nil)
+				setplain(curgobj, "@@imp:" + nmr,
+					mkbool(1));
+		}else
+			gsetchk(g, nmr, val);
+	}else if(rv.o.refkind == 3)
 		vrefset(fr, rv.o.off, val);
 	else if(rv.o.off >= 0 && rv.o.off < len fr.loc)
 		locset(fr, rv.o.off, val);
@@ -50429,6 +50455,25 @@ isbuiltinproto(o: ref JsRead->Obj): int
 	       o == abufproto;
 }
 
+forinseenhas(name: string): int
+{
+	for(i := 0; i < len forinseen; i++)
+		if(forinseen[i] == name)
+			return 1;
+	return 0;
+}
+
+forinseenadd(name: string)
+{
+	if(forinseenhas(name) != 0)
+		return;
+	na := array[len forinseen + 1] of string;
+	for(i := 0; i < len forinseen; i++)
+		na[i] = forinseen[i];
+	na[len forinseen] = name;
+	forinseen = na;
+}
+
 collect_forin(v: JsRead->V, out: ref JsRead->Obj, depth: int)
 {
 	i: int;
@@ -50530,19 +50575,39 @@ collect_forin(v: JsRead->V, out: ref JsRead->Obj, depth: int)
 	}
 	if(v.tag == JsRead->VOBJ){
 		builtinP := isbuiltinproto(v.o);
+		ilist := newlist();
+		slist := newlist();
+		ix: int;
 		for(i := 0; i < v.o.nprop; i++){
-			skip := 0;
 			nm := v.o.props[i].name;
-			if((v.o.props[i].flags & 1) != 0 || (len nm >= 2 && nm[0:2] == "@@"))
-				skip = 1;
-			if(builtinP != 0 && (v.o.props[i].flags & P_USER) == 0)
-				skip = 1;
-			for(j := 0; j < out.nelem; j++)
-				if(strval(out.elems[j]) == nm)
-					skip = 1;
-			if(!skip)
-				listpush(out, mkstr(nm));
+			if(len nm >= 2 && nm[0:2] == "@@")
+				continue;
+			if(forinseenhas(nm) != 0)
+				continue;
+			forinseenadd(nm);
+			if((v.o.props[i].flags & 1) != 0)
+				continue;
+			if(builtinP != 0 &&
+			   (v.o.props[i].flags & P_USER) == 0)
+				continue;
+			if(ownkeyidx(nm) != 0)
+				listpush(ilist, mkstr(nm));
+			else
+				listpush(slist, mkstr(nm));
 		}
+		for(ix = 1; ix < ilist.nelem; ix++){
+			curk := strval(ilist.elems[ix]);
+			jy := ix - 1;
+			for(; jy >= 0 &&
+			   ownkeyless(strval(ilist.elems[jy]), curk) == 0;
+			   jy--)
+				ilist.elems[jy+1] = ilist.elems[jy];
+			ilist.elems[jy+1] = mkstr(curk);
+		}
+		for(ix = 0; ix < ilist.nelem; ix++)
+			listpush(out, ilist.elems[ix]);
+		for(ix = 0; ix < slist.nelem; ix++)
+			listpush(out, slist.elems[ix]);
 		pp4 := implicitproto(v.o);
 		if(pp4 != nil)
 			collect_forin(mkobj(pp4), out, depth + 1);
@@ -53813,6 +53878,9 @@ vrefset(fr: ref Frame, i: int, v: JsRead->V)
 {
 	if(fr.env == nil || i < 0 || i >= len fr.env || fr.env[i] == nil)
 		return;
+	if(isuninit(fr.env[i].pval))
+		errthrow(E_REF,
+		  "cannot access lexical declaration before initialization");
 	fr.env[i].pval = v;
 }
 
@@ -55281,6 +55349,9 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			if(a >= 0 && a < GCMAX && gcagen[a] == gggen)
 				gi = gcaslot[a];
 			if(gi >= 0 && gi < g.n){
+				if(chk && isuninit(g.vals[gi]))
+					errthrow(E_REF,
+					  "cannot access lexical declaration before initialization");
 				if(chk && g.lexw != nil && gi < len g.lexw &&
 				   g.lexw[gi] == 2)
 					typethrow("assignment to constant variable");
@@ -55321,6 +55392,13 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 					   find(g, nm) < 0)
 						typethrow("Cannot add a global variable");
 					existed := find(g, nm) >= 0;
+					if(chk && existed){
+						gichk := find(g, nm);
+						if(gichk >= 0 &&
+						   isuninit(g.vals[gichk]))
+							errthrow(E_REF,
+							  "cannot access lexical declaration before initialization");
+					}
 					if(chk)
 						gsetchk(g, nm, nv);
 					else
@@ -56147,6 +56225,7 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 		K_FOR_IN_START =>
 			ov := popv(fr);
 			ks := newlist();
+			forinseen = nil;
 			collect_forin(ov, ks, 0);
 			io := ref JsRead->Obj;
 			io.nkind = OK_FORIN;
@@ -56437,10 +56516,13 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				o := itv.o;
 				if(o.etype == -2 &&
 				   o.pval.tag == JsRead->VOBJ &&
-				   o.pval.o.nkind == OK_LIST){
+				   o.pval.o.nkind == OK_LIST &&
+				   o.pval.o.takind == 0){
 					gen = 0;
-					if(o.off < o.nelem){
-						val = o.elems[o.off];
+					arrf := o.pval.o;
+					if(o.off < arrf.nelem){
+						val = getindex(o.pval,
+							mkint(o.off));
 						o.off++;
 						done = 0;
 					}
@@ -56463,10 +56545,13 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				# not call return
 				{
 					res := callv(g, rr, nxt, itv, nil);
-					if(res.tag == JsRead->VOBJ){
-						val = getprop(res, "value");
-						done = truthy(getprop(res, "done"));
-					}
+					if(!((res.tag == JsRead->VOBJ &&
+					      res.o.nkind != OK_SYMBOL) ||
+					     res.tag == JsRead->VFUNC ||
+					     res.tag == VNATIVE))
+						typethrow("iterator result is not an object");
+					val = getprop(res, "value");
+					done = truthy(getprop(res, "done"));
 				} exception fonx {
 				"*" =>
 					fr.stk[ioff] = mkundef();
@@ -56509,10 +56594,13 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			val: JsRead->V;
 			val = mkundef();
 			done := 1;
-			if(res.tag == JsRead->VOBJ){
-				val = getprop(res, "value");
-				done = truthy(getprop(res, "done"));
-			}
+			if(!((res.tag == JsRead->VOBJ &&
+			      res.o.nkind != OK_SYMBOL) ||
+			     res.tag == JsRead->VFUNC ||
+			     res.tag == VNATIVE))
+				typethrow("iterator result is not an object");
+			val = getprop(res, "value");
+			done = truthy(getprop(res, "done"));
 			pushv(fr, val);
 			pushv(fr, mkbool(done));
 		K_ITER_CLOSE =>
@@ -57109,9 +57197,7 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			if(fr.f != nil){
 				hvsv := getfprop(fr.f, "@@home");
 				if(hvsv.tag == JsRead->VOBJ &&
-				   (hvsv.o.nullproto != 0 ||
-				    (hvsv.o.proto == nil &&
-				     hvsv.o != objproto)))
+				   hvsv.o.nullproto != 0)
 					typethrow("cannot read property of super");
 			}
 			svv: JsRead->V;

@@ -605,7 +605,7 @@ lex(src: string): string
 			if(terr != "")
 				return terr;
 			i = tni;
-			puttok(TK_TMPL, tout, tknd, 0.0, nl);
+			puttok(TK_TMPL, tout, 2 + tknd, 0.0, nl);
 			nl = 0;
 			if(tknd != 0)
 				pushtmpl();
@@ -2113,7 +2113,7 @@ parsePostfix(e: ref Node): ref Node
 {
 	for(;;){
 		if(e == nil) return e;
-		if(cur().k == TK_TMPL){
+		if(cur().k == TK_TMPL && (cur().iv & 2) == 0){
 			tn := mknode(NK_CALL);
 			tn.a = e;
 			tn.kids = nil;
@@ -2133,7 +2133,7 @@ parsePostfix(e: ref Node): ref Node
 				arr.kids = listadd(arr.kids, arr.n,
 					mkstrn(tt.s));
 				arr.n++;
-				if(tt.iv == 0)
+				if((tt.iv & 1) == 0)
 					break;
 				ex := parseExpr();
 				if(perr != "")
@@ -2256,7 +2256,7 @@ parsePrimary(): ref Node
 	if(t.k == TK_TMPL){
 		tp++;
 		res := mkstrn(t.s);
-		if(t.iv == 0)
+		if((t.iv & 1) == 0)
 			return res;
 		for(;;){
 			ex := parseExpr();
@@ -2278,7 +2278,7 @@ parsePrimary(): ref Node
 			cn.a = res;
 			cn.b = mkstrn(ct.s);
 			res = cn;
-			if(ct.iv == 0)
+			if((ct.iv & 1) == 0)
 				return res;
 		}
 	}
@@ -4508,8 +4508,6 @@ storeNameCore(c: ref CC, name: string, keep: int)
 		getloc(c, c.t0);
 		emitop(c, "call2");
 		emitop(c, "drop");
-		if(keep != 0)
-			getloc(c, c.t0);
 	}
 }
 
