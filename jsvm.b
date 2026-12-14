@@ -25107,7 +25107,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					return mkbool(1);
 				if((id == N_ARR_FIND || id == N_ARR_FINDINDEX) && truthy(rv)){
 					if(id == N_ARR_FIND)
-						return getindex(recv, mkint(i));
+						return three[0];
 					return mkint(i);
 				}
 			}
@@ -25115,6 +25115,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				return mkbool(1);
 			if(id == N_ARR_SOME)
 				return mkbool(0);
+			if(id == N_ARR_FIND)
+				return mkundef();
 			if(id == N_ARR_FINDINDEX)
 				return mkint(-1);
 			return res;
@@ -25181,10 +25183,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return mkint(-1);
 		}
 		if(id == N_ARR_AT){
-			i := tointarg(argat(argv, 0), 0);
 			ln := o.nelem;
 			if(o.takind != 0)
 				ln = talen(o);
+			i := tointarg(argat(argv, 0), 0);
 			if(i < 0)
 				i += ln;
 			if(i < 0 || i >= ln)
@@ -28288,14 +28290,22 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(id == N_ARR_FINDLAST || id == N_ARR_FINDLASTIDX){
 			cb := argat(argv, 0);
 			targ := argat(argv, 1);
-			for(i = o.nelem - 1; i >= 0; i--){
+			lnf := o.nelem;
+			if(o.takind != 0)
+				lnf = talen(o);
+			for(i = lnf - 1; i >= 0; i--){
+				vvf := mkundef();
+				if(o.takind != 0)
+					vvf = taelem(o, i);
+				else
+					vvf = o.elems[i];
 				three := array[3] of JsRead->V;
-				three[0] = o.elems[i];
+				three[0] = vvf;
 				three[1] = mkint(i);
 				three[2] = recv;
 				if(truthy(callv(g, rr, cb, targ, three))){
 					if(id == N_ARR_FINDLAST)
-						return o.elems[i];
+						return vvf;
 					return mkint(i);
 				}
 			}
@@ -35682,10 +35692,8 @@ tacoerce(k: int, v: JsRead->V): JsRead->V
 		return mkreal(x);
 	if(k == TA_FLOAT32)
 		return mkreal(bits32(enc32(x) & big 16rFFFFFFFF));
-	if(isnanx(x) || isinfx(x))
-		return mkint(0);
 	if(k == TA_UINT8C){
-		if(x <= 0.0)
+		if(isnanx(x) || x <= 0.0)
 			return mkint(0);
 		if(x >= 255.0)
 			return mkint(255);
@@ -35698,6 +35706,8 @@ tacoerce(k: int, v: JsRead->V): JsRead->V
 			n0++;
 		return mkint(n0);
 	}
+	if(isnanx(x) || isinfx(x))
+		return mkint(0);
 	if(x > 2147483647.0 || x < -2147483647.0){
 		bx := real2big(x) & big 16rFFFFFFFF;
 		x = real (int bx);
