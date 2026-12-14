@@ -21016,6 +21016,8 @@ rxclass(s: string, i: int): (string, int)
 				i = i + 1;
 				continue;
 			}
+			if(int s[i] == 'c')
+				set['\\'] = '1';
 			(e, ei) := rxesc(s, i);
 			if(e == 'd' || e == 'D'){
 				for(k = '0'; k <= '9'; k++)
@@ -22393,6 +22395,12 @@ rxparse_seq(pat: string): int
 			if(e == 'b' || e == 'B'){
 				rxadd(14, 0, (e == 'B'), "", 1, 1);
 				i++;
+				continue;
+			}
+			if(e == 'c' && !(i + 1 < len pat &&
+			   ((int pat[i+1] >= 'a' && int pat[i+1] <= 'z') ||
+			    (int pat[i+1] >= 'A' && int pat[i+1] <= 'Z')))){
+				rxadd(0, '\\', 0, "", 1, 1);
 				continue;
 			}
 			(ch, ci) := rxesc(pat, i);
