@@ -4380,8 +4380,14 @@ getprop(v: JsRead->V, name: string): JsRead->V
 				return mkundef();
 			typethrow("callee is not accessible");
 		}
-		if(o.tstr == "@@args" && name == "toString")
-			return nat(name, N_OBJ_TOSTRING);
+		if(o.tstr == "@@args"){
+			if(o.proto != nil){
+				pvarg := getproprecv(o.proto, v, name);
+				if(pvarg.tag != JsRead->VUNDEF)
+					return pvarg;
+			}
+			return mkundef();
+		}
 		# consult Array.prototype so own overrides take effect
 		if(o.takind == 0 && arrproto != nil &&
 		   hasplain(arrproto, name)){
@@ -4572,10 +4578,10 @@ getprop(v: JsRead->V, name: string): JsRead->V
 		if(name == "name")
 			return mkstr(o.boxed);
 		if(name == "length"){
-			if(o.off == -1)
-				return boundlength(o);
 			if(o.tstr == "revoke" || o.tstr == "finthunk")
 				return mkint(0);
+			if(o.off == -1)
+				return boundlength(o);
 			if(o.tstr == "taguard")
 				return mkint(o.nelem);
 			if(o.tstr != "")
@@ -5443,6 +5449,12 @@ setprop(v: JsRead->V, name: string, val: JsRead->V)
 		else
 			setplain(o, name, val);
 	OK_LIST =>
+		if(o.tstr == "@@args" && name == "callee" &&
+		   o.etype == 1){
+			setplain(o, "callee", val);
+			pfset(o, "callee", P_NONENUM, 1);
+			return;
+		}
 		if(o.takind != 0 && tacanon(name) != 0){
 			ta_set_recv(o, name, val, v);
 			return;
@@ -5505,7 +5517,7 @@ setprop(v: JsRead->V, name: string, val: JsRead->V)
 				return;
 			}
 			if((pfget(o, "@@length") & P_NONWRITE) != 0 ||
-			   o.frozen != 0){
+			   o.frozen == 1){
 				setok = 0;
 				if(curstrict != 0)
 					typethrow("attempt to set a readonly property");
@@ -5564,7 +5576,14 @@ setprop(v: JsRead->V, name: string, val: JsRead->V)
 				}
 				setplain(o, ek, val);
 			}
+			if(o.frozen == 1){
+				setok = 0;
+				if(curstrict != 0)
+					typethrow("attempt to set a readonly property");
+				return;
+			}
 			if(ni >= o.nelem && o.frozen != 0){
+				setok = 0;
 				if(curstrict != 0)
 					typethrow("object is not extensible");
 				return;
@@ -6694,13 +6713,29 @@ setindex(v: JsRead->V, key: JsRead->V, val: JsRead->V)
 					   ev.o.sfn.tag == VNATIVE)
 						callv(curg, currr, ev.o.sfn, v,
 							array[1] of {* => val});
+					else{
+						setok = 0;
+						if(curstrict != 0)
+							typethrow("property has no setter");
+					}
 					return;
 				}
-				if((pfget(o, ek) & P_NONWRITE) != 0)
+				if((pfget(o, ek) & P_NONWRITE) != 0){
+					setok = 0;
+					if(curstrict != 0)
+						typethrow("attempt to set a readonly property");
 					return;
+				}
 				setplain(o, ek, val);
 			}
+			if(o.frozen == 1){
+				setok = 0;
+				if(curstrict != 0)
+					typethrow("attempt to set a readonly property");
+				return;
+			}
 			if(i >= o.nelem && o.frozen != 0){
+				setok = 0;
 				if(curstrict != 0)
 					typethrow("object is not extensible");
 				return;
@@ -6789,6 +6824,8 @@ faststore(ov: JsRead->V, key: JsRead->V, val: JsRead->V): int
 	else if(key.tag == JsRead->VSTR)
 		i = arrayname(key.s);
 	if(i < 0 || i >= 1000000)
+		return -1;
+	if(o.frozen == 1)
 		return -1;
 	if(o.frozen != 0 && i >= o.nelem)
 		return -1;
@@ -8626,12 +8663,6 @@ tzcanon(z: string): string
 	l := tdlower(z);
 	if(l == "utc" || l == "z")
 		return "UTC";
-	if(l == "asia/calcutta")
-		return "Asia/Kolkata";
-	if(l == "asia/saigon")
-		return "Asia/Ho_Chi_Minh";
-	if(l == "europe/kiev")
-		return "Europe/Kyiv";
 	# use the tzdb spelling for known identifiers (case-normalisation)
 	i0 := tzfind(z);
 	if(i0 >= 0)
@@ -22792,6 +22823,19 @@ intlcalmonthstr(cal: string, cy: int, cm: int, sty: string): string
 			return leapnames[idx - 1];
 		return names[idx - 1];
 	}
+	if(cal == "islamic" || cal == "islamic-civil" ||
+	   cal == "islamic-tbla" || cal == "islamic-umalqura"){
+		imnames := array[12] of {"Muharram", "Safar",
+			"Rabi I", "Rabi II", "Jumada I", "Jumada II",
+			"Rajab", "Shaban", "Ramadan", "Shawwal",
+			"Dhu al-Qidah", "Dhu al-Hijjah"};
+		idx := cm;
+		if(idx < 1) idx = 1;
+		if(idx > 12) idx = 12;
+		if(sty == "numeric" || sty == "2-digit")
+			return sys->sprint("%d", cm);
+		return imnames[idx - 1];
+	}
 	if(cal == "chinese" || cal == "dangi"){
 		if(sty == "numeric" || sty == "2-digit"){
 			code := tdcmcode(cal, cy, cm);
@@ -22854,7 +22898,7 @@ intlformatdate(o: ref JsRead->Obj, dv: JsRead->V): string
 			ms = real (daysfrom(1972, dd.tm, dd.td)) * 86400000.0 +
 				43200000.0;
 		else if(dd.cls == TD_PYM)
-			ms = real (daysfrom(dd.ty, dd.tm, 1)) * 86400000.0 +
+			ms = real (daysfrom(dd.ty, dd.tm, dd.td)) * 86400000.0 +
 				43200000.0;
 		else if(dd.cls == TD_PDATE)
 			ms = real (daysfrom(dd.ty, dd.tm, dd.td)) * 86400000.0 +
@@ -22900,7 +22944,7 @@ intlformatdate(o: ref JsRead->Obj, dv: JsRead->V): string
 		zonef := intlstr(o, "timeZone", "");
 		if(dv.tag == JsRead->VOBJ && dv.o.nkind == OK_PLAIN &&
 		   dv.o.cls == TD_ZDT && (zonef == "" || tzexf == 0))
-			zonef = dv.o.tstr;
+			zonef = tzprimary(dv.o.tstr);
 		if(zonef == "")
 			zonef = "UTC";
 		off := tzoffsetat(zonef, big tdrfloor(ms / 1000.0));
@@ -22967,26 +23011,28 @@ intlformatdate(o: ref JsRead->Obj, dv: JsRead->V): string
 		if(ds != ""){
 			if(tclass == TD_PYM){
 				if(ds == "full" || ds == "long")
-					dpart = intlmonthname(mo, "long") +
-						" " + sys->sprint("%d", y);
+					dpart = intlcalmonthstr(cal, cy, mo,
+						"long") + " " +
+						sys->sprint("%d", y);
 				else if(ds == "medium")
-					dpart = intlmonthname(mo, "short") +
-						" " + sys->sprint("%d", y);
+					dpart = intlcalmonthstr(cal, cy, mo,
+						"short") + " " +
+						sys->sprint("%d", y);
 				else
 					dpart = sys->sprint("%d/%s", mo,
 						tdpad(y % 100, 2));
 			}else if(ds == "full")
 				dpart = intlweekday(wd, "long") + ", " +
-					intlmonthname(mo, "long") + " " +
-					sys->sprint("%d", d) + ", " +
+					intlcalmonthstr(cal, cy, mo, "long") +
+					" " + sys->sprint("%d", d) + ", " +
 					sys->sprint("%d", y);
 			else if(ds == "long")
-				dpart = intlmonthname(mo, "long") + " " +
-					sys->sprint("%d", d) + ", " +
+				dpart = intlcalmonthstr(cal, cy, mo, "long") +
+					" " + sys->sprint("%d", d) + ", " +
 					sys->sprint("%d", y);
 			else if(ds == "medium")
-				dpart = intlmonthname(mo, "short") + " " +
-					sys->sprint("%d", d) + ", " +
+				dpart = intlcalmonthstr(cal, cy, mo, "short") +
+					" " + sys->sprint("%d", d) + ", " +
 					sys->sprint("%d", y);
 			else
 				dpart = sys->sprint("%d/%d/%s", mo, d,
@@ -23245,7 +23291,7 @@ intlformatdate(o: ref JsRead->Obj, dv: JsRead->V): string
 		if(dv.tag == JsRead->VOBJ &&
 		   dv.o.nkind == OK_PLAIN && dv.o.cls == TD_ZDT &&
 		   (zone == "" || tzexf == 0))
-			zone = dv.o.tstr;
+			zone = tzprimary(dv.o.tstr);
 		if(out != "")
 			out += ", ";
 		out += intltzdisplay(tzns, zone);
@@ -23274,7 +23320,7 @@ intlpartsdate(o: ref JsRead->Obj, dv: JsRead->V): JsRead->V
 			ms = real (daysfrom(1972, dd.tm, dd.td)) * 86400000.0 +
 				43200000.0;
 		else if(dd.cls == TD_PYM)
-			ms = real (daysfrom(dd.ty, dd.tm, 1)) * 86400000.0 +
+			ms = real (daysfrom(dd.ty, dd.tm, dd.td)) * 86400000.0 +
 				43200000.0;
 		else if(dd.cls == TD_PDATE)
 			ms = real (daysfrom(dd.ty, dd.tm, dd.td)) * 86400000.0 +
@@ -23320,7 +23366,7 @@ intlpartsdate(o: ref JsRead->Obj, dv: JsRead->V): JsRead->V
 		zonep := intlstr(o, "timeZone", "");
 		if(dv.tag == JsRead->VOBJ && dv.o.nkind == OK_PLAIN &&
 		   dv.o.cls == TD_ZDT && (zonep == "" || tzexfp == 0))
-			zonep = dv.o.tstr;
+			zonep = tzprimary(dv.o.tstr);
 		if(zonep == "")
 			zonep = "UTC";
 		ms = ms + real tzoffsetat(zonep,
@@ -23387,10 +23433,12 @@ intlpartsdate(o: ref JsRead->Obj, dv: JsRead->V): JsRead->V
 			if(ptclass == TD_PYM){
 				if(ds == "full" || ds == "long")
 					intlpushpart(no, "month",
-						intlmonthname(mo, "long"));
+						intlcalmonthstr(cal, cy, mo,
+							"long"));
 				else if(ds == "medium")
 					intlpushpart(no, "month",
-						intlmonthname(mo, "short"));
+						intlcalmonthstr(cal, cy, mo,
+							"short"));
 				else
 					intlpushpart(no, "month",
 						sys->sprint("%d", mo));
@@ -23409,10 +23457,10 @@ intlpartsdate(o: ref JsRead->Obj, dv: JsRead->V): JsRead->V
 					intlweekday(wd, "long"));
 			if(ds == "full" || ds == "long")
 				intlpushpart(no, "month",
-					intlmonthname(mo, "long"));
+					intlcalmonthstr(cal, cy, mo, "long"));
 			else if(ds == "medium")
 				intlpushpart(no, "month",
-					intlmonthname(mo, "short"));
+					intlcalmonthstr(cal, cy, mo, "short"));
 			else
 				intlpushpart(no, "month",
 					sys->sprint("%d", mo));
@@ -23706,7 +23754,7 @@ intlpartsdate(o: ref JsRead->Obj, dv: JsRead->V): JsRead->V
 		if(dv.tag == JsRead->VOBJ &&
 		   dv.o.nkind == OK_PLAIN && dv.o.cls == TD_ZDT &&
 		   (zone2 == "" || tzexfp == 0))
-			zone2 = dv.o.tstr;
+			zone2 = tzprimary(dv.o.tstr);
 		if(no.nelem > 0)
 			intlpushpart(no, "literal", ", ");
 		intlpushpart(no, "timeZoneName",
@@ -28955,8 +29003,18 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 							typethrow("conflicting options");
 				}
 			}
-			if(o.cls == TD_DURATION)
-				return mkstr(tddurstr(o));
+			if(o.cls == TD_DURATION){
+				da0 := array[2] of JsRead->V;
+				da0[0] = argat(argv, 0);
+				da0[1] = argat(argv, 1);
+				dfv0 := constructv(g, rr,
+					mknative(N_DUR_CTOR), mkundef(), da0);
+				if(dfv0.tag != JsRead->VOBJ ||
+				   dfv0.o.nkind != OK_PLAIN)
+					typethrow("DurationFormat constructor failed");
+				return mkstr(intlpartstr(tddurparts(g, rr,
+					dfv0.o, recv)));
+			}
 			la := argat(argv, 0);
 			lb := argat(argv, 1);
 			useOpts := lb;
@@ -33362,29 +33420,46 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			   arrproto != nil &&
 			   !hasplain(x.o, "@@iterator")){
 				aiv := getplain(arrproto, "@@iterator");
+				itfast := 0;
+				if(arriterproto != nil &&
+				   hasplain(arriterproto, "next")){
+					nxt0 := getplain(arriterproto, "next");
+					if(nxt0.tag == VNATIVE &&
+					   nxt0.b == N_ITER_NEXTF)
+						itfast = 1;
+				}
 				if(aiv.tag == VNATIVE &&
-				   aiv.b == N_ARR_VALUES){
+				   aiv.b == N_ARR_VALUES && itfast != 0 &&
+				   (x.o.proto == nil ||
+				    x.o.proto == arrproto)){
 					safe := 1;
 					for(pi := 0; pi < x.o.nprop; pi++){
 						nm := x.o.props[pi].name;
 						if(!(len nm >= 2 &&
-						   nm[0:2] == "@@")){
+						   nm[0:2] == "@@") ||
+						   (len nm >= len ELEMKEY &&
+						    nm[0:len ELEMKEY] == ELEMKEY)){
 							safe = 0;
 							break;
 						}
 					}
 					tgtsrc: ref JsRead->Obj;
-					tgtsrc = x.o;
+					tgtsrc = newlist();
 					if(safe == 0){
-						tmpa := newlist();
 						ii := 0;
 						while(ii < x.o.nelem){
-							listpush(tmpa,
+							listpush(tgtsrc,
 							  getindex(x,
 							    mkint(ii)));
 							ii++;
 						}
-						tgtsrc = tmpa;
+					}else{
+						ii := 0;
+						while(ii < x.o.nelem){
+							listpush(tgtsrc,
+							  x.o.elems[ii]);
+							ii++;
+						}
 					}
 					o := filltyped(k, tgtsrc);
 					sp3 := subproto();
@@ -36435,7 +36510,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(ov.tag == JsRead->VOBJ && ov.o.nkind == OK_LIST){
 				ao := ov.o;
 				if(ao.tstr == "@@args" && kn == "callee" &&
-				   ao.etype == 1 &&
+				   ao.etype == 1 && !hasplain(ao, "callee") &&
 				   ao.pval.tag == JsRead->VFUNC){
 					setplain(d, "value", ao.pval);
 					setplain(d, "writable", mkbool(1));
@@ -38714,6 +38789,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					mkint(n + len argv));
 				return mkint(n + len argv);
 			}
+			if(o.frozen != 0 ||
+			   (pfget(o, "@@length") & P_NONWRITE) != 0)
+				return array_mutator(id, recv, argv);
 			for(k = 0; k < len argv; k++){
 				if(arrprotoprop(recv, o.nelem, argv[k]) == 0){
 					ensure_len(o, o.nelem + 1);
@@ -38971,9 +39049,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				}
 				return recv;
 			}
-			mid := o.nelem / 2;
+			lenrev := o.nelem;
+			mid := lenrev / 2;
 			for(i = 0; i < mid; i++){
-				j = o.nelem - 1 - i;
+				j = lenrev - 1 - i;
 				loHas := arrhasidx(o, i);
 				loV: JsRead->V;
 				upV: JsRead->V;
@@ -44909,6 +44988,25 @@ asynccall(g: ref G, rr: ref JsRead->R, f: ref JsRead->Func,
 	return p;
 }
 
+async_attach_await(idx: int, p: JsRead->V, av: JsRead->V)
+{
+	direct := 0;
+	if(av.tag == JsRead->VOBJ && av.o.nkind == OK_PROMISE){
+		cv := getprop(av, "constructor");
+		if(cv.tag == VNATIVE && cv.b == N_PROMISE_CTOR)
+			direct = 1;
+	}
+	cr := mkasyncp(idx, p, 0);
+	er := mkasyncp(idx, p, 1);
+	if(direct != 0){
+		attach(av, cr, er, mkundef());
+		return;
+	}
+	ap := newpromise();
+	resolvep(ap, av);
+	attach(ap, cr, er, mkundef());
+}
+
 async_resume(g: ref G, rr: ref JsRead->R, idx: int, sent: JsRead->V,
              mode: int, p: JsRead->V)
 {
@@ -44937,12 +45035,7 @@ async_resume(g: ref G, rr: ref JsRead->R, idx: int, sent: JsRead->V,
 		resolvep(p, rv);
 	} exception e {
 	"a:await" =>
-		av := yieldval;
-		ap := newpromise();
-		resolvep(ap, av);
-		cr := mkasyncp(idx, p, 0);
-		er := mkasyncp(idx, p, 1);
-		attach(ap, cr, er, mkundef());
+		async_attach_await(idx, p, yieldval);
 	"js: throw" =>
 		gens[idx] = nil;
 		rejectp(p, throwval);
@@ -45022,11 +45115,7 @@ agstep(g: ref G, rr: ref JsRead->R, gen: JsRead->V, rk: int): int
 		} exception e {
 		"a:await" =>
 			o.refkind = 1;
-			ap := newpromise();
-			resolvep(ap, yieldval);
-			cr := mkasyncp(idx, p, 0);
-			er := mkasyncp(idx, p, 1);
-			attach(ap, cr, er, mkundef());
+			async_attach_await(idx, p, yieldval);
 			return 0;
 		"g:yield" =>
 			o.refkind = 2;
@@ -45571,6 +45660,8 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				o.nelem = nh;
 				o.off = nh;
 				o.tstr = "@@args";
+				if(objproto != nil)
+					o.proto = objproto;
 				if((fr.f.jsmode & 1) == 0){
 					cv: JsRead->V;
 					cv.tag = JsRead->VFUNC;
