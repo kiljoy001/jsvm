@@ -19542,21 +19542,31 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(po.tstr == "@@args")
 				lim9 = po.off;
 			# once reported done, later growth does not resume
-			if(o.etype == 99)
+			if(o.etype < 0)
 				lim9 = 0;
-			if(po.takind != 0 && po.pval.tag == JsRead->VOBJ &&
+			else if(po.takind != 0 && po.pval.tag == JsRead->VOBJ &&
 			   po.pval.o.nkind == OK_ABUF){
 				if(po.pval.o.tstr == "detached")
 					typethrow("ArrayBuffer is detached");
-				# a view that no longer fits is invalid
-				if(po.off + po.nelem * tabytes(po.takind) >
-				   po.pval.o.off)
+				# IsTypedArrayOutOfBounds: a fixed-length view
+				# whose range no longer fits, or a tracking view
+				# whose offset is past the end, throws
+				oob9 := 0;
+				if(po.etype == 1)
+					oob9 = po.off > po.pval.o.off;
+				else
+					oob9 = po.off + po.nelem *
+						tabytes(po.takind) >
+						po.pval.o.off;
+				if(oob9 != 0)
 					typethrow("typed array is out of bounds");
-				av9 := po.pval.o.off - po.off;
+				av9 := (po.pval.o.off - po.off) /
+					tabytes(po.takind);
 				if(av9 < 0)
 					av9 = 0;
-				av9 = av9 / tabytes(po.takind);
-				if(av9 < lim9)
+				if(po.etype == 1)
+					lim9 = av9;
+				else if(av9 < lim9)
 					lim9 = av9;
 			}
 			if(o.off < lim9){
@@ -19564,6 +19574,11 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				if(po.tstr == "@@args")
 					e = getprop(o.pval,
 						sys->sprint("%d", o.off));
+				else if(po.takind != 0)
+					# IntegerIndexedElementGet: undefined
+					# when the view is out of bounds or the
+					# buffer has been detached
+					e = taelem(po, o.off);
 				else
 					e = po.elems[o.off];
 				if(o.etype == 1)
@@ -19577,8 +19592,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					val = e;
 				o.off++;
 				done = 0;
-			}else
-				o.etype = 99;
+			}else{
+				o.etype = -1;
+			}
 		}else if(o.pval.tag == JsRead->VSTR){
 			if(o.off < len o.pval.s){
 				val = mkstr(o.pval.s[o.off:o.off+1]);
@@ -37738,6 +37754,7 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				io.nelem = xv.o.nelem;
 				io.off = 0;
 				io.pval = xv;
+				io.etype = 90;	# internal fast enumerator
 				pushv(fr, mkobj(io));
 				pushv(fr, mknative(N_ITER_NEXTF));
 				pushv(fr, mkundef());
@@ -37747,6 +37764,7 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				io.boxed = xv.s;
 				io.off = 0;
 				io.pval = xv;
+				io.etype = 90;	# internal fast enumerator
 				pushv(fr, mkobj(io));
 				pushv(fr, mknative(N_ITER_NEXTF));
 				pushv(fr, mkundef());
@@ -37847,14 +37865,17 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			gen := 1;
 			if(itv.tag == JsRead->VOBJ && itv.o.nkind == OK_ITER){
 				o := itv.o;
-				if(o.pval.tag == JsRead->VOBJ && o.pval.o.nkind == OK_LIST){
+				if(o.etype == 90 &&
+				   o.pval.tag == JsRead->VOBJ &&
+				   o.pval.o.nkind == OK_LIST){
 					gen = 0;
 					if(o.off < o.nelem){
 						val = o.elems[o.off];
 						o.off++;
 						done = 0;
 					}
-				}else if(o.pval.tag == JsRead->VSTR){
+				}else if(o.etype == 90 &&
+				   o.pval.tag == JsRead->VSTR){
 					gen = 0;
 					if(o.off < len o.boxed){
 						val = mkstr(o.boxed[o.off:o.off+1]);
