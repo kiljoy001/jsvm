@@ -9608,6 +9608,22 @@ tdreaddur(v: JsRead->V): ref Dur
 	r.s = real2big(rs);
 	r.w = real2big(rw);
 	r.y = real2big(ry);
+	# the smallest unit present, used to pick the largest unit when two
+	# durations are combined
+	if(r.ns != big 0)
+		r.rank = 6;
+	else if(r.us != big 0)
+		r.rank = 5;
+	else if(r.ms != big 0)
+		r.rank = 4;
+	else if(r.s != big 0)
+		r.rank = 3;
+	else if(r.mi != big 0)
+		r.rank = 2;
+	else if(r.h != big 0)
+		r.rank = 1;
+	else
+		r.rank = 0;
 	sgn := 0;
 	vals := array[10] of big;
 	vals[0]=r.y; vals[1]=r.mo; vals[2]=r.w;
@@ -9727,15 +9743,25 @@ tdadddur2(a: ref Dur, b: ref Dur, sg: int): ref Dur
 		if(r.wn.neg != 0)
 			rtot = -rtot;
 		limns := 9007199254740992.0 * 1.0e9;
-		if(r.rank >= 4){
-			fac := 1000000.0;
-			if(r.rank == 5)
-				fac = 1000.0;
-			else if(r.rank == 6)
-				fac = 1.0;
-			fld := mt->floor(rtot / fac);
-			rn := fld * fac;
-			if(rn >= limns || rn <= -limns)
+		lrank := a.rank;
+		if(b.rank < lrank)
+			lrank = b.rank;
+		if(lrank >= 4){
+			# the bound applies to the exact field value in the largest
+			# unit of the result (the largest unit is the smaller rank),
+			# rounded once to a Number for the comparison
+			fac := big 1000000;
+			if(lrank == 5)
+				fac = big 1000;
+			else if(lrank == 6)
+				fac = big 1;
+			fg := wbdivsmall(r.wn, fac);
+			flo := real(fg.limbs[0]) +
+				real(fg.limbs[1]) * 1.0e18;
+			if(fg.neg != 0)
+				flo = -flo;
+			limv := limns / real fac;
+			if(flo >= limv || flo <= -limv)
 				errthrow(E_RANGE, "duration out of range");
 		}else if(rtot >= limns || rtot <= -limns)
 			errthrow(E_RANGE, "duration out of range");
@@ -12406,6 +12432,17 @@ wbmul(a: ref JsRead->Big, b: ref JsRead->Big): ref JsRead->Big
 }
 
 # a wide value as a BigInt value, narrowed when it fits in int64
+# a wide value divided by a small factor that divides 1e18 exactly
+wbdivsmall(g: ref JsRead->Big, m: big): ref JsRead->Big
+{
+	hi := g.limbs[1];
+	lo := g.limbs[0];
+	qhi := hi / m;
+	rem := hi % m;
+	lowv := lo / m + rem * (big 1000000000000000000 / m);
+	return wbmk(g.neg, lowv, qhi);
+}
+
 wbv(g: ref JsRead->Big): JsRead->V
 {
 	v: JsRead->V;
@@ -20427,6 +20464,29 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				v = getprop(x, "millisecond"); if(v.tag != JsRead->VUNDEF){ anyz = 1; lo.tms = tdint(v); }
 				v = getprop(x, "microsecond"); if(v.tag != JsRead->VUNDEF){ anyz = 1; lo.tus = tdint(v); }
 				v = getprop(x, "nanosecond"); if(v.tag != JsRead->VUNDEF){ anyz = 1; lo.tns = tdint(v); }
+				# time fields are validated or clamped by overflow
+				if(tdreject != 0){
+					if(lo.th < 0 || lo.th > 23 ||
+					   lo.tmi < 0 || lo.tmi > 59 ||
+					   lo.ts < 0 || lo.ts > 59 ||
+					   lo.tms < 0 || lo.tms > 999 ||
+					   lo.tus < 0 || lo.tus > 999 ||
+					   lo.tns < 0 || lo.tns > 999)
+						errthrow(E_RANGE, "invalid time");
+				}else{
+					if(lo.th < 0) lo.th = 0;
+					if(lo.th > 23) lo.th = 23;
+					if(lo.tmi < 0) lo.tmi = 0;
+					if(lo.tmi > 59) lo.tmi = 59;
+					if(lo.ts < 0) lo.ts = 0;
+					if(lo.ts > 59) lo.ts = 59;
+					if(lo.tms < 0) lo.tms = 0;
+					if(lo.tms > 999) lo.tms = 999;
+					if(lo.tus < 0) lo.tus = 0;
+					if(lo.tus > 999) lo.tus = 999;
+					if(lo.tns < 0) lo.tns = 0;
+					if(lo.tns > 999) lo.tns = 999;
+				}
 				if(anyz == 0)
 					typethrow("object must contain at least one supported property");
 			}
