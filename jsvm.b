@@ -24828,7 +24828,7 @@ strlower(s: string): string
 		c := int s[i];
 		if(c >= 'A' && c <= 'Z')
 			c = c + 32;
-		out += sys->sprint("%c", c);
+		out = utf8app(out, c);
 	}
 	return out;
 }
@@ -24840,7 +24840,7 @@ strupper(s: string): string
 		c := int s[i];
 		if(c >= 'a' && c <= 'z')
 			c = c - 32;
-		out += sys->sprint("%c", c);
+		out = utf8app(out, c);
 	}
 	return out;
 }
@@ -31505,6 +31505,17 @@ dynslotget(fr: ref Frame, idx: int): JsRead->V
 	if(fisqjs(fr.f) != 0)
 		return locget(fr, idx - fr.f.nargs);
 	return locget(fr, idx);
+}
+
+dynslotconst(fr: ref Frame, idx: int): int
+{
+	if(fr == nil || fr.f == nil || fisqjs(fr.f) == 0)
+		return 0;
+	if(idx < fr.f.nargs)
+		return 0;
+	if(idx >= 0 && idx < len fr.f.locals)
+		return (fr.f.locals[idx].flags & 16) != 0;
+	return 0;
 }
 
 dynslotset(fr: ref Frame, idx: int, v: JsRead->V)
@@ -45308,6 +45319,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			nm = propekey(argv[0]);
 		if(argv != nil && len argv >= 2)
 			v = argv[1];
+		dstric := dynstrict;
+		if(curfr != nil && curfr.f != nil &&
+		   (curfr.f.jsmode & 1) != 0)
+			dstric = 1;
 		base2 := dynbase();
 		(wk2, wv2) := dynwith(base2, nm);
 		if(wk2 != 0){
@@ -45326,8 +45341,11 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(rootish == 0 || find(g, nm) < 0 ||
 		   (evalrootscope != 0 && nevalvis > 0))
 			(lk, lf, li) = dynlocate(base2, nm);
-		if(lk == 1)
+		if(lk == 1){
+			if(dynslotconst(lf, li))
+				typethrow("assignment to constant variable");
 			dynslotset(lf, li, v);
+		}
 		else if(lk == 2)
 			setplain(lf.dynenv, nm, v);
 		else if(lk == 3)
@@ -45337,9 +45355,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			   hasprop(mkobj(curgobj), nm, 0)){
 				setok = 1;
 				setprop(mkobj(curgobj), nm, v);
-				if(setok == 0 && dynstrict != 0)
+				if(setok == 0 && dstric != 0)
 					typethrow("attempt to set a readonly property");
-			}else if(id == N_DYNSET && dynstrict != 0 &&
+			}else if(id == N_DYNSET && dstric != 0 &&
 			   find(g, nm) < 0){
 				throwval = mkerr(E_REF, nm + " is not defined");
 				raise "js: throw";

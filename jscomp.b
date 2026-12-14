@@ -1293,9 +1293,11 @@ parseBindingPattern(): ref Node
 				break;
 			}
 			key := "";
+			keyk := 0;
 			if(cur().k == TK_ID || cur().k == TK_STR ||
 			   cur().k == TK_NUM){
 				key = cur().s;
+				keyk = cur().k;
 				tp++;
 			}else{
 				perr = "expected property name";
@@ -1306,7 +1308,9 @@ parseBindingPattern(): ref Node
 			if(eatp(":"))
 				p.a = parseBindingTarget();
 			else{
-				if(kwd(key))
+				if(keyk != TK_ID)
+					perr = "SyntaxError: invalid shorthand property";
+				else if(kwd(key))
 					perr = "SyntaxError: reserved word as identifier";
 				id := mkid(key);
 				if(eatp("=")){
@@ -2653,15 +2657,18 @@ parsePrimary(): ref Node
 				gen = 1;
 			}
 			key := "";
+			keyk := 0;
 			kexpr: ref Node = nil;
 			if(punc("[")){
 				tp++;
 				computed = 1;
+				keyk = TK_PUNC;
 				kexpr = parseAssign();
 				expectp("]");
 			}else if(cur().k == TK_ID || cur().k == TK_STR ||
 			   cur().k == TK_NUM){
 				key = cur().s;
+				keyk = cur().k;
 				tp++;
 			}else{
 				perr = "expected property name";
@@ -2716,7 +2723,9 @@ parsePrimary(): ref Node
 				}else if(eatp(":"))
 					p.a = parseAssign();
 				else{
-					if(kwd(key))
+					if(keyk != TK_ID)
+						perr = "SyntaxError: invalid shorthand property";
+					else if(kwd(key))
 						perr = "SyntaxError: reserved word as identifier";
 					p.a = mkid(key);
 				}
@@ -2789,6 +2798,8 @@ CC: adt {
 	blockdepth:	int;
 	lexnames:	array of string;
 	nlex:	int;
+	constnames:	array of string;
+	nconst:	int;
 	err:	string;
 	lits:	array of ref Node;
 	nlit:	int;
@@ -2832,6 +2843,8 @@ ccnew(parent: ref CC): ref CC
 	c.blockdepth = 0;
 	c.lexnames = nil;
 	c.nlex = 0;
+	c.constnames = nil;
+	c.nconst = 0;
 	c.pnames = nil;
 	c.pkinds = nil;
 	c.np = 0;
@@ -3131,11 +3144,15 @@ collectDecls(c: ref CC, n: ref Node)
 				   (n.kids[i].a.k == NK_ARRAY ||
 				    n.kids[i].a.k == NK_OBJECT)){
 					collectPat(c, n.kids[i].a);
+					if(n.s == "const")
+						markPatConst(c, n.kids[i].a);
 					continue;
 				}
 				addvar(c, n.kids[i].s);
 				if(n.s != "var")
 					marklex(c, n.kids[i].s);
+				if(n.s == "const")
+					markconst(c, n.kids[i].s);
 			}
 	NK_FUNCDECL =>
 		addvar(c, n.s);
@@ -3234,6 +3251,50 @@ islex(c: ref CC, name: string): int
 		if(c.lexnames[i] == name)
 			return 1;
 	return 0;
+}
+
+markconst(c: ref CC, name: string)
+{
+	for(i := 0; i < c.nconst; i++)
+		if(c.constnames[i] == name)
+			return;
+	na := array[c.nconst + 1] of string;
+	for(i = 0; i < c.nconst; i++)
+		na[i] = c.constnames[i];
+	na[c.nconst] = name;
+	c.constnames = na;
+	c.nconst++;
+}
+
+isconst(c: ref CC, name: string): int
+{
+	for(i := 0; i < c.nconst; i++)
+		if(c.constnames[i] == name)
+			return 1;
+	return 0;
+}
+
+markPatConst(c: ref CC, pat: ref Node)
+{
+	if(pat == nil)
+		return;
+	case pat.k {
+	NK_IDENT =>
+		if(pat.s != "")
+			markconst(c, pat.s);
+	NK_ARRAY =>
+		for(i := 0; i < pat.n; i++)
+			if(pat.kids[i] != nil)
+				markPatConst(c, pat.kids[i]);
+	NK_OBJECT =>
+		for(i := 0; i < pat.n; i++)
+			if(pat.kids[i] != nil)
+				markPatConst(c, pat.kids[i].a);
+	NK_PROP =>
+		markPatConst(c, pat.a);
+	NK_ASSIGN or NK_REST =>
+		markPatConst(c, pat.a);
+	}
 }
 
 # emit the TDZ check for the value currently on the stack
@@ -5251,11 +5312,21 @@ genUpdate(c: ref CC, n: ref Node, prefix: int)
 		if(prefix != 0){
 			if(n.s == "++") emitop(c, "inc");
 			else emitop(c, "dec");
+			if(lookupconst(c, t.s) != 0){
+				emitopatom(c, "throw_error", atomid(rc, t.s));
+				emitb(c, 0);
+				return;
+			}
 			storeName(c, t.s, 1);
 		}else{
 			if(n.s == "++") emitop(c, "post_inc");
 			else emitop(c, "post_dec");
 			# stack: old new
+			if(lookupconst(c, t.s) != 0){
+				emitopatom(c, "throw_error", atomid(rc, t.s));
+				emitb(c, 0);
+				return;
+			}
 			storeName(c, t.s, 0);	# stores new, pops it
 		}
 		return;
@@ -5392,6 +5463,25 @@ dispname(c: ref CC, name: string): string
 		if(c.aliasTo[j] == name)
 			return c.aliasFrom[j];
 	return name;
+}
+
+lookupconst(c: ref CC, name: string): int
+{
+	for(q := c; q != nil; q = q.parent){
+		nm := name;
+		for(j := q.nalias - 1; j >= 0; j--)
+			if(q.aliasFrom[j] == nm){
+				nm = q.aliasTo[j];
+				break;
+			}
+		for(i := 0; i < q.nparam; i++)
+			if(q.params[i] == nm)
+				return 0;
+		for(i = 0; i < q.nvar; i++)
+			if(q.vars[i] == nm)
+				return isconst(q, nm);
+	}
+	return 0;
 }
 
 immutableName(c: ref CC, name: string): int
@@ -6028,6 +6118,12 @@ genAssign(c: ref CC, n: ref Node)
 				}
 				return;
 			}
+			if(lookupconst(c, t.s) != 0){
+				emitopatom(c, "throw_error",
+					atomid(rc, t.s));
+				emitb(c, 0);
+				return;
+			}
 			storeName(c, t.s, 1);
 			return;
 		}
@@ -6039,6 +6135,11 @@ genAssign(c: ref CC, n: ref Node)
 			return;
 		}
 		emitop(c, op);
+		if(lookupconst(c, t.s) != 0){
+			emitopatom(c, "throw_error", atomid(rc, t.s));
+			emitb(c, 0);
+			return;
+		}
 		storeName(c, t.s, 1);
 		return;
 	}
@@ -6474,8 +6575,11 @@ buildfunc(c: ref CC, name: string): ref JsRead->Func
 	}
 	for(i = 0; i < c.nvar; i++){
 		fl[c.nparam + i].name = c.vars[i];
-		if(islex(c, c.vars[i]) != 0)
+		if(islex(c, c.vars[i]) != 0){
 			fl[c.nparam + i].flags = 16r20;
+			if(isconst(c, c.vars[i]) != 0)
+				fl[c.nparam + i].flags = 16r30;
+		}
 		else if(c.iseval != 0 && c.strict == 0)
 			fl[c.nparam + i].flags = 4;
 	}
