@@ -216,7 +216,8 @@ N_TA_SETFROMB64, N_TA_FROMB64, N_REGEX_COMPILE,
 N_REGEX_ESCAPE, N_AGF_CTOR, N_AF_CTOR, N_ITER_ADISPOSE,
 N_WEAKREF_CTOR, N_WEAKREF_DEREF, N_FINREG_CTOR, N_FINREG_REGISTER,
 N_FINREG_UNREGISTER, N_FINREG_CLEANUP, N_AGGERR_CTOR,
-N_NUM_TOLOCALE, N_BIG_TOLOCALE, N_FUNC_TOSTRING, N_THROWTT: con iota;
+N_NUM_TOLOCALE, N_BIG_TOLOCALE, N_FUNC_TOSTRING, N_THROWTT,
+N_WMAP_GETORINSERT, N_WMAP_GETORINSERTCOMPUTED: con iota;
 
 # Temporal instance classes (Obj.cls for OK_PLAIN instances)
 TD_NONE, TD_PDATE, TD_PTIME, TD_DATETIME, TD_DURATION, TD_INSTANT,
@@ -487,7 +488,8 @@ arityof(name: string): int
 	   name == "revocable" || name == "slice" || name == "splice" ||
 	   name == "copyWithin" || name == "toSpliced" ||
 	   name == "with" || name == "substring" || name == "substr" ||
-	   name == "split" || name == "replace" || name == "replaceAll")
+	   name == "split" || name == "replace" || name == "replaceAll" ||
+	   name == "getOrInsert" || name == "getOrInsertComputed")
 		return 2;
 	if(name == "pop" || name == "reverse" || name == "shift" ||
 	   name == "toReversed" || name == "flat" || name == "keys" ||
@@ -6826,6 +6828,8 @@ jsonquote(s: string): string
 		'\n' => out += "\\n";
 		'\r' => out += "\\r";
 		'\t' => out += "\\t";
+		8 => out += "\\b";
+		12 => out += "\\f";
 		* =>
 			if(c < 32 || (c >= 16rD800 && c <= 16rDFFF))
 				out += sys->sprint("\\u%04x", c);
@@ -6837,6 +6841,38 @@ jsonquote(s: string): string
 }
 
 # --- JSON.stringify -------------------------------------------------------
+iscallablev(v: JsRead->V): int
+{
+	if(v.tag == JsRead->VFUNC || v.tag == VNATIVE)
+		return 1;
+	if(isdda(v) != 0)
+		return 1;
+	if(v.tag == JsRead->VOBJ){
+		if(v.o.nkind == OK_BOUND)
+			return 1;
+		if(v.o.nkind == OK_PROXY){
+			if(v.o.refkind != 0)
+				typethrow("Cannot perform 'IsCallable' on a proxy that has been revoked");
+			return iscallablev(v.o.pval);
+		}
+	}
+	return 0;
+}
+
+isarrayval(v: JsRead->V): int
+{
+	if(v.tag != JsRead->VOBJ)
+		return 0;
+	if(v.o.nkind == OK_LIST && v.o.takind == 0)
+		return 1;
+	if(v.o.nkind == OK_PROXY){
+		if(v.o.refkind != 0)
+			typethrow("Cannot perform 'IsArray' on a proxy that has been revoked");
+		return isarrayval(v.o.pval);
+	}
+	return 0;
+}
+
 js_gap: string;
 js_repl: JsRead->V;
 js_seen: ref JsRead->Obj;
@@ -6906,34 +6942,89 @@ jsonrevive(holder: JsRead->V, key: string): JsRead->V
 	return callv(curg, currr, js_reviver, holder, two);
 }
 
-jsonval(v: JsRead->V, key: string): string
+jsonkeys(o: ref JsRead->Obj): ref JsRead->Obj
+{
+	ks := objkeys(o);
+	if(ks.nelem <= 1)
+		return ks;
+	ints := array[ks.nelem] of int;
+	intks := array[ks.nelem] of JsRead->V;
+	ni := 0;
+	rest := newlist();
+	for(ki := 0; ki < ks.nelem; ki++){
+		kv := ks.elems[ki];
+		if(kv.tag == JsRead->VSTR){
+			a := arrayname(kv.s);
+			if(a >= 0 && sys->sprint("%d", a) == kv.s){
+				pos := ni;
+				while(pos > 0 && ints[pos-1] > a){
+					ints[pos] = ints[pos-1];
+					intks[pos] = intks[pos-1];
+					pos--;
+				}
+				ints[pos] = a;
+				intks[pos] = kv;
+				ni++;
+				continue;
+			}
+		}
+		listpush(rest, kv);
+	}
+	out := newlist();
+	for(ki = 0; ki < ni; ki++)
+		listpush(out, intks[ki]);
+	for(ki = 0; ki < rest.nelem; ki++)
+		listpush(out, rest.elems[ki]);
+	return out;
+}
+
+jsonval(v: JsRead->V, key: string, holder: JsRead->V): string
 {
 	if(v.tag == JsRead->VOBJ && hasplain(v.o, "@@rawjson"))
 		return strval(getplain(v.o, "@@rawjson"));
 	# toJSON
-	if(v.tag == JsRead->VOBJ || v.tag == JsRead->VFUNC){
+	if(v.tag == JsRead->VOBJ || v.tag == JsRead->VFUNC ||
+	   v.tag == JsRead->VBIG){
 		tj := getprop(v, "toJSON");
-		if(tj.tag == JsRead->VFUNC || tj.tag == VNATIVE ||
-		   (tj.tag == JsRead->VOBJ && tj.o.nkind == OK_BOUND)){
+		if(iscallablev(tj) != 0){
 			one := array[1] of JsRead->V;
 			one[0] = mkstr(key);
 			v = callv(curg, currr, tj, v, one);
 		}
 	}
-	if(js_repl.tag == JsRead->VFUNC || js_repl.tag == VNATIVE ||
-	   (js_repl.tag == JsRead->VOBJ && js_repl.o.nkind == OK_BOUND)){
+	if(iscallablev(js_repl) != 0){
 		two := array[2] of JsRead->V;
 		two[0] = mkstr(key);
 		two[1] = v;
-		v = callv(curg, currr, js_repl, mkundef(), two);
+		v = callv(curg, currr, js_repl, holder, two);
 	}
+	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_BOX){
+		pv := v.o.pval;
+		if(pv.tag == JsRead->VINT ||
+		   pv.tag == JsRead->VREAL){
+			v = mkreal(numval(toprim(curg, currr,
+				v, "number")));
+		}else if(pv.tag == JsRead->VSTR){
+			v = mkstr(symstr(v));
+		}else if(pv.tag == JsRead->VBOOL ||
+			 pv.tag == JsRead->VBIG ||
+			 pv.tag == JsRead->VFUNC){
+			v = pv;
+		}else if(pv.tag == JsRead->VOBJ &&
+			 pv.o.nkind == OK_SYMBOL){
+			return "";
+		}
+	}
+	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_SYMBOL)
+		return "";
 	case v.tag {
+	JsRead->VNULL => return "null";
 	JsRead->VSTR => return jsonquote(v.s);
 	JsRead->VINT => return sys->sprint("%d", v.b);
 	JsRead->VREAL =>
 		if(isnanx(v.r) || isinfx(v.r))
 			return "null";
-		return sys->sprint("%g", v.r);
+		return jsnumstr(v.r);
 	JsRead->VBOOL =>
 		if(v.b)
 			return "true";
@@ -6945,43 +7036,36 @@ jsonval(v: JsRead->V, key: string): string
 	JsRead->VOBJ =>
 	}
 	o := v.o;
-	if(o.nkind == OK_LIST){
+	if(isarrayval(v) != 0){
 		if(jsobjseen(o))
 			typethrow("Converting circular structure to JSON");
 		jspushseen(o);
-		if(o.nelem == 0){
+		lv := getprop(v, "length");
+		x := numval(toprim(curg, currr, lv, "number"));
+		alen := 0;
+		if(isnanx(x) || x <= 0.0)
+			alen = 0;
+		else if(isinfx(x) || x > 1000000.0)
+			errthrow(E_RANGE, "too many array elements");
+		else
+			alen = truncr(x);
+		if(alen == 0){
 			jspopseen();
 			return "[]";
 		}
 		out := "[";
 		pad := jsonind(js_seen.nelem);
-		for(i := 0; i < o.nelem; i++){
-			vv := mkundef();
-			if(!hasplain(o, holekey(i))){
-				ek := elemkey(i);
-				if(hasplain(o, ek)){
-					vv = getplain(o, ek);
-					if(vv.tag == JsRead->VOBJ &&
-					   vv.o.nkind == OK_ACCESSOR){
-						if(vv.o.gfn.tag == JsRead->VFUNC ||
-						   vv.o.gfn.tag == VNATIVE)
-							vv = callv(curg, currr,
-								vv.o.gfn, v, nil);
-						else
-							vv = mkundef();
-					}
-				}else if(i < o.nelem)
-					vv = o.elems[i];
-			}
-			sv := jsonval(vv,
-				sys->sprint("%d", i));
+		for(i := 0; i < alen; i++){
+			isf := sys->sprint("%d", i);
+			vv := getprop(v, isf);
+			sv := jsonval(vv, isf, v);
 			if(js_gap != "")
 				out += "\n" + pad;
 			if(sv == "")
 				out += "null";
 			else
 				out += sv;
-			if(i + 1 < o.nelem)
+			if(i + 1 < alen)
 				out += ",";
 		}
 		cind := jsonind(js_seen.nelem - 1);
@@ -6993,7 +7077,7 @@ jsonval(v: JsRead->V, key: string): string
 	if(jsobjseen(o))
 		typethrow("Converting circular structure to JSON");
 	jspushseen(o);
-	ks := objkeys(o);
+	ks := jsonkeys(o);
 	if(js_wl.tag == JsRead->VOBJ && js_wl.o.nkind == OK_LIST){
 		filt := newlist();
 		for(wi := 0; wi < js_wl.o.nelem; wi++){
@@ -7013,7 +7097,7 @@ jsonval(v: JsRead->V, key: string): string
 	for(i := 0; i < ks.nelem; i++){
 		kn := strval(ks.elems[i]);
 		vv := getprop(v, kn);
-		sv := jsonval(vv, kn);
+		sv := jsonval(vv, kn, v);
 		if(sv == "")
 			continue;
 		if(n > 0)
@@ -7039,7 +7123,10 @@ jsonstr(v: JsRead->V): string
 	oldrepl := js_repl;
 	js_gap = "";
 	js_repl = mkundef();
-	r := jsonval(v, "");
+	wo := ref JsRead->Obj;
+	wo.nkind = OK_PLAIN;
+	setplain(wo, "", v);
+	r := jsonval(v, "", mkobj(wo));
 	js_gap = oldgap;
 	js_repl = oldrepl;
 	return r;
@@ -28660,6 +28747,50 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return mkint(recv.o.nelem);
 		typethrow("not a collection");
 	}
+	if(id == N_WMAP_GETORINSERT || id == N_WMAP_GETORINSERTCOMPUTED){
+		if(recv.tag != JsRead->VOBJ || recv.o.refkind != 1 ||
+		   recv.o.nkind != OK_MAP)
+			typethrow("not a WeakMap");
+		o := recv.o;
+		vs := o.pval.o;
+		k := argat(argv, 0);
+		if(k.tag != JsRead->VOBJ && k.tag != JsRead->VFUNC)
+			typethrow("invalid weak key");
+		if(k.tag == JsRead->VOBJ &&
+		   k.o.nkind == OK_SYMBOL && canholdweak(k) == 0)
+			typethrow("invalid weak key");
+		cbv: JsRead->V;
+		cbv = mkundef();
+		if(id == N_WMAP_GETORINSERTCOMPUTED){
+			cbv = argat(argv, 1);
+			if(!callable(cbv))
+				typethrow("callbackfn is not a function");
+		}
+		at := -1;
+		for(i := 0; i < o.nelem; i++)
+			if(samezero(o.elems[i], k))
+				at = i;
+		if(at >= 0)
+			return vs.elems[at];
+		v: JsRead->V;
+		if(id == N_WMAP_GETORINSERT){
+			v = argat(argv, 1);
+		}else{
+			ca := array[1] of JsRead->V;
+			ca[0] = k;
+			v = callv(g, rr, cbv, mkundef(), ca);
+		}
+		at = -1;
+		for(i = 0; i < o.nelem; i++)
+			if(samezero(o.elems[i], k))
+				at = i;
+		if(at < 0){
+			listpush(o, k);
+			listpush(vs, v);
+		}else
+			vs.elems[at] = v;
+		return v;
+	}
 	if(id >= N_WMAP_SET && id <= N_WSET_DELETE){
 		ism := id <= N_WMAP_DELETE;
 		if(recv.tag != JsRead->VOBJ ||
@@ -28678,6 +28809,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(id == N_WMAP_SET){
 				if(k.tag != JsRead->VOBJ &&
 				   k.tag != JsRead->VFUNC)
+					typethrow("invalid weak key");
+				if(k.tag == JsRead->VOBJ &&
+				   k.o.nkind == OK_SYMBOL &&
+				   canholdweak(k) == 0)
 					typethrow("invalid weak key");
 				if(at < 0){
 					listpush(o, k);
@@ -28706,6 +28841,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(id == N_WSET_ADD){
 			if(k.tag != JsRead->VOBJ &&
 			   k.tag != JsRead->VFUNC)
+				typethrow("invalid weak key");
+			if(k.tag == JsRead->VOBJ &&
+			   k.o.nkind == OK_SYMBOL &&
+			   canholdweak(k) == 0)
 				typethrow("invalid weak key");
 			if(at < 0)
 				listpush(o, k);
@@ -31414,9 +31553,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		return mkobj(o);
 	}
 	if(id == N_ARR_ISARRAY){
-		if(argv != nil && len argv >= 1 && argv[0].tag == JsRead->VOBJ &&
-		   argv[0].o.nkind == OK_LIST && argv[0].o.takind == 0)
-			return mkbool(1);
+		if(argv != nil && len argv >= 1)
+			return mkbool(isarrayval(argv[0]));
 		return mkbool(0);
 	}
 	if(id == N_EVAL || id == N_DIRECTEVAL){
@@ -32025,6 +32163,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		return mkobj(res5);
 	}
 	if(id == N_BIGINT_TOSTRING){
+		if(recv.tag == JsRead->VOBJ &&
+		   recv.o.nkind == OK_BOX &&
+		   recv.o.pval.tag == JsRead->VBIG)
+			recv = recv.o.pval;
 		if(recv.tag != JsRead->VBIG)
 			typethrow("not a BigInt");
 		rd := 10;
@@ -32721,40 +32863,96 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(argv == nil || len argv < 1)
 			return mkundef();
 		js_repl = mkundef();
+		js_wl = mkundef();
 		js_gap = "";
 		if(len argv >= 2){
 			rv := argv[1];
-			if(rv.tag == JsRead->VFUNC || rv.tag == VNATIVE ||
-			   (rv.tag == JsRead->VOBJ && rv.o.nkind == OK_BOUND)){
+			if(iscallablev(rv) != 0){
 				js_repl = rv;
-			}else if(rv.tag == JsRead->VOBJ &&
-				 rv.o.nkind == OK_LIST){
-				# property whitelist: keep only these keys
+			}else if(isarrayval(rv) != 0){
 				wl := newlist();
-				for(wi := 0; wi < rv.o.nelem; wi++)
-					listpush(wl,
-						mkstr(strval(rv.o.elems[wi])));
+				lv := getprop(rv, "length");
+				x := numval(toprim(g, rr, lv, "number"));
+				alen := 0;
+				if(isnanx(x) || x <= 0.0)
+					alen = 0;
+				else if(isinfx(x) || x > 1000000.0)
+					errthrow(E_RANGE, "too many replacer entries");
+				else
+					alen = truncr(x);
+				for(wi := 0; wi < alen; wi++){
+					item := getprop(rv,
+						sys->sprint("%d", wi));
+					okw := 0;
+					if(item.tag == JsRead->VSTR)
+						okw = 1;
+					else if(item.tag == JsRead->VINT ||
+						item.tag == JsRead->VREAL){
+						item = mkstr(symstr(item));
+						okw = 1;
+					}else if(item.tag == JsRead->VOBJ &&
+					   item.o.nkind == OK_BOX &&
+					   (item.o.pval.tag == JsRead->VSTR ||
+					    item.o.pval.tag == JsRead->VINT ||
+					    item.o.pval.tag == JsRead->VREAL)){
+						item = mkstr(symstr(item));
+						okw = 1;
+					}
+					if(okw == 0)
+						continue;
+					knw := item.s;
+					dupw := 0;
+					for(fiw := 0; fiw < wl.nelem; fiw++)
+						if(strval(wl.elems[fiw]) == knw)
+							dupw = 1;
+					if(dupw == 0)
+						listpush(wl, item);
+				}
 				js_wl = mkobj(wl);
 			}
 		}
 		if(len argv >= 3){
 			sv2 := argv[2];
-			if(sv2.tag == JsRead->VINT || sv2.tag == JsRead->VREAL){
-				n := truncr(numval(sv2));
-				if(n > 10)
-					n = 10;
-				if(n > 0)
-					for(gi := 0; gi < n; gi++)
+			isnumsp := sv2.tag == JsRead->VINT ||
+				sv2.tag == JsRead->VREAL ||
+				(sv2.tag == JsRead->VOBJ &&
+				 sv2.o.nkind == OK_BOX &&
+				 (sv2.o.pval.tag == JsRead->VINT ||
+				  sv2.o.pval.tag == JsRead->VREAL));
+			isstrsp := sv2.tag == JsRead->VSTR ||
+				(sv2.tag == JsRead->VOBJ &&
+				 sv2.o.nkind == OK_BOX &&
+				 sv2.o.pval.tag == JsRead->VSTR);
+			if(isnumsp != 0){
+				sn := numval(toprim(g, rr, sv2,
+					"number"));
+				if(!isnanx(sn) && sn > 0.0){
+					gi2 := 0;
+					if(isinfx(sn) || sn >= 10.0)
+						gi2 = 10;
+					else
+						gi2 = truncr(sn);
+					for(gi := 0; gi < gi2; gi++)
 						js_gap += " ";
-			}else if(sv2.tag == JsRead->VSTR){
-				g := sv2.s;
-				if(len g > 10)
-					g = g[0:10];
-				js_gap = g;
+				}
+			}else if(isstrsp != 0){
+				gsp := "";
+				if(sv2.tag == JsRead->VSTR)
+					gsp = sv2.s;
+				else
+					gsp = symstr(sv2);
+				if(len gsp > 10)
+					gsp = gsp[0:10];
+				js_gap = gsp;
 			}
 		}
-		r := jsonval(argv[0], "");
+		wo := ref JsRead->Obj;
+		wo.nkind = OK_PLAIN;
+		setplain(wo, "", argv[0]);
+		r := jsonval(argv[0], "", mkobj(wo));
 		js_wl = mkundef();
+		js_repl = mkundef();
+		js_gap = "";
 		if(r == "")
 			return mkundef();
 		return mkstr(r);
@@ -38311,8 +38509,6 @@ isprimv(v: JsRead->V): int
 
 toprim(g: ref G, rr: ref JsRead->R, v: JsRead->V, hint: string): JsRead->V
 {
-	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_BOX)
-		return v.o.pval;
 	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_SYMBOL)
 		typethrow("cannot convert a Symbol to a primitive value");
 	if(v.tag != JsRead->VOBJ && v.tag != JsRead->VFUNC)
@@ -43073,6 +43269,10 @@ if(root.tag != JsRead->VFUNC){
 	setplain(wmapproto, "get", mkn(N_WMAP_GET, "get"));
 	setplain(wmapproto, "has", mkn(N_WMAP_HAS, "has"));
 	setplain(wmapproto, "delete", mkn(N_WMAP_DELETE, "delete"));
+	setplain(wmapproto, "getOrInsert",
+		mkn(N_WMAP_GETORINSERT, "getOrInsert"));
+	setplain(wmapproto, "getOrInsertComputed",
+		mkn(N_WMAP_GETORINSERTCOMPUTED, "getOrInsertComputed"));
 	setplain(wmapproto, "@@toStringTag", mkstr("WeakMap"));
 	pfset(wmapproto, "@@toStringTag", P_NONENUM | P_NONWRITE, 1);
 	wsetproto = ref JsRead->Obj;
@@ -43843,6 +44043,7 @@ if(root.tag != JsRead->VFUNC){
 	hideall(setproto); hideall(promiseproto); hideall(iterproto);
 	hideall(arriterproto); hideall(striterproto);
 	hideall(mapiterproto); hideall(setiterproto);
+	hideall(wmapproto); hideall(wsetproto);
 	hideall(symproto); hideall(taproto); hideall(abufproto);
 	hideall(sabproto); hideall(dvproto);
 	hideall(weakrefproto); hideall(finregproto); hideall(aggerrproto);
