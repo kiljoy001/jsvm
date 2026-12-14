@@ -3336,6 +3336,8 @@ callable(v: JsRead->V): int
 		return 1;
 	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_PROXY)
 		return callable(v.o.pval);
+	if(v.tag == JsRead->VOBJ && v.o == funcproto)
+		return 1;
 	return 0;
 }
 
@@ -7462,6 +7464,8 @@ plainsetproto(o: ref JsRead->Obj, v: JsRead->V, name: string,
 setprop(v: JsRead->V, name: string, val: JsRead->V)
 {
 	setok = 1;
+	if(v.tag == JsRead->VUNDEF || v.tag == JsRead->VNULL)
+		typethrow("cannot set property of null or undefined");
 	if(v.tag == JsRead->VOBJ && v.o.isns != 0){
 		setok = 0;
 		return;
@@ -9363,6 +9367,8 @@ setindex(v: JsRead->V, key: JsRead->V, val: JsRead->V)
 		setprop(v, propekey(key), val);
 		return;
 	}
+	if(v.tag == JsRead->VUNDEF || v.tag == JsRead->VNULL)
+		typethrow("cannot set property of null or undefined");
 	if(v.tag != JsRead->VOBJ){
 		if(curstrict != 0)
 			typethrow("cannot set property on a primitive value");
@@ -32475,8 +32481,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(!callable(ct))
 			return mkbool(0);
 		pv2 := getprop(ct, "prototype");
-		if(pv2.tag != JsRead->VOBJ ||
-		   pv2.o.nkind == OK_SYMBOL)
+		if(!((pv2.tag == JsRead->VOBJ &&
+		      pv2.o.nkind != OK_SYMBOL) ||
+		     pv2.tag == JsRead->VFUNC ||
+		     pv2.tag == VNATIVE))
 			typethrow("prototype is not an object");
 		if(!((ov.tag == JsRead->VOBJ &&
 		      ov.o.nkind != OK_SYMBOL) ||
@@ -55014,6 +55022,8 @@ superset(base: JsRead->V, name: string, val: JsRead->V, recv: JsRead->V)
 {
 	found := 0;
 	nonwrite := 0;
+	if(base.tag == JsRead->VNULL || base.tag == JsRead->VUNDEF)
+		typethrow("cannot set property of null or undefined");
 	if(base.tag == JsRead->VOBJ){
 		q := base.o;
 		for(d := 0; d < 512 && q != nil; d++){
@@ -57279,7 +57289,17 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			av := popv(fr);
 			fv2 := popv(fr);
 			argv2 := arglist(av);
-			pushv(fr, callv(g, rr, fv2, mkundef(), argv2));
+			if(fv2.tag == VNATIVE && fv2.b == N_EVAL){
+				if(len argv2 < 1)
+					pushv(fr, mkundef());
+				else if(argv2[0].tag != JsRead->VSTR)
+					pushv(fr, argv2[0]);
+				else
+					pushv(fr, doeval(g, rr, argv2[0].s,
+						1, fr.thisv));
+			}else
+				pushv(fr, callv(g, rr, fv2, mkundef(),
+					argv2));
 		K_IMPORT or K_IMPORT_DEFER or K_IMPORT_SOURCE =>
 			ov2 := popv(fr);	# import options
 			spv := popv(fr);
@@ -57771,6 +57791,35 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			ov := toprim(g, rr, popv(fr), "number");
 			pushv(fr, mkreal(numval(ov)));
 		K_INSTANCEOF =>
+			{
+				cti := popv(fr);
+				avi := popv(fr);
+				if(!((cti.tag == JsRead->VOBJ &&
+				      cti.o.nkind != OK_SYMBOL) ||
+				     cti.tag == JsRead->VFUNC ||
+				     cti.tag == VNATIVE))
+					typethrow("Right-hand side of instanceof is not an object");
+				hvi := getprop(cti, "@@hasInstance");
+				instri: JsRead->V;
+				instri = mkbool(0);
+				if(hvi.tag != JsRead->VUNDEF &&
+				   hvi.tag != JsRead->VNULL){
+					if(!callable(hvi))
+						typethrow("@@hasInstance is not callable");
+					onei := array[1] of JsRead->V;
+					onei[0] = avi;
+					instri = callv(g, rr, hvi, cti, onei);
+				}else{
+					if(!callable(cti))
+						typethrow("Right-hand side of instanceof is not callable");
+					onei2 := array[1] of JsRead->V;
+					onei2[0] = avi;
+					instri = native(N_FUNC_HASINSTANCE,
+						g, rr, cti, onei2);
+				}
+				pushv(fr, mkbool(truthy(instri)));
+				continue;
+			}
 			ct := popv(fr);
 			av := popv(fr);
 			yes := 0;
