@@ -29248,6 +29248,11 @@ dynlocate(fr: ref Frame, name: string):
 		if(fr.dynenv != nil &&
 		   hasplain(fr.dynenv, name))
 			return (2, fr, 0);
+		if(fr.f != nil){
+			for(ci := 0; ci < len fr.f.closures; ci++)
+				if(fr.f.closures[ci].name == name)
+					return (3, fr, ci);
+		}
 	}
 	return (0, nil, 0);
 }
@@ -42349,7 +42354,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(nm == "")
 			return mkundef();
 		(lk, lf, li) := dynlocate(evalparent, nm);
-		if(lk != 0)
+		if(lk == 1 || lk == 2)
 			return mkundef();
 		vf := dynvarframe(evalparent);
 		if(vf != nil && vf.f != rootfunc){
@@ -42415,6 +42420,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				return dynslotget(lf, li);
 			if(lk == 2)
 				return getplain(lf.dynenv, nm);
+			if(lk == 3)
+				return vrefget(lf, li);
 		}
 		gi := find(g, nm);
 		if(gi >= 0)
@@ -42434,6 +42441,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				return dynslotget(lf, li);
 			if(lk == 2)
 				return getplain(lf.dynenv, nm);
+			if(lk == 3)
+				return vrefget(lf, li);
 		}
 		gi := find(g, nm);
 		if(gi < 0){
@@ -42464,6 +42473,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			dynslotset(lf, li, v);
 		else if(lk == 2)
 			setplain(lf.dynenv, nm, v);
+		else if(lk == 3)
+			vrefset(lf, li, v);
 		else{
 			if(curgobj != nil && find(g, nm) < 0 &&
 			   hasprop(mkobj(curgobj), nm, 0)){

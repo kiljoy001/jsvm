@@ -1281,7 +1281,10 @@ parseClassElement(): ref Node
 	if(punc("(")){
 		expectp("(");
 		(nil3, params) := parseParams();
+		oldce := evallow;
+		evallow = evallow | 16r40 | 16r80 | 16r100;
 		body := parseBlock();
+		evallow = oldce;
 		mfn := mknode(NK_FUNC);
 		mfn.s = e.s;
 		mfn.kids = params;
@@ -1290,8 +1293,12 @@ parseClassElement(): ref Node
 		e.b = mfn;
 	}else{
 		e.iv = e.iv | CE_FIELD;
-		if(eatp("="))
+		if(eatp("=")){
+			oldcf := evallow;
+			evallow = evallow | 16r40 | 16r100;
 			e.b = parseAssign();
+			evallow = oldcf;
+		}
 		semi();
 	}
 	return e;
@@ -1839,6 +1846,8 @@ parseUnary(): ref Node
 		return n;
 	}
 	if(t.k == TK_ID && t.s == "new"){
+		n: ref Node;
+		ctor: ref Node;
 		tp++;
 		if(punc(".") && tp + 1 < ntok && toks[tp+1].s == "target"){
 			if((evallow & 16r40) == 0)
@@ -1846,14 +1855,71 @@ parseUnary(): ref Node
 			tp += 2;
 			return mknode(NK_NEWTARGET);
 		}
-		n := mknode(NK_NEW);
-		n.a = parseUnary();
-		# if parseUnary already consumed a call, fold it
-		if(n.a != nil && n.a.k == NK_CALL){
-			calln := n.a;
-			n.a = calln.a;
-			n.kids = calln.kids;
-			n.n = calln.n;
+		n = mknode(NK_NEW);
+		if(cur().k == TK_ID && cur().s == "new")
+			ctor = parseUnary();
+		else
+			ctor = parsePrimary();
+		# constructor expression: member accesses but not calls
+		for(;;){
+			if(ctor == nil)
+				break;
+			if(punc(".")){
+				tp++;
+				if(punc("#") && classdepth > 0){
+					tp++;
+					nm := expectid();
+					pm := mknode(NK_PRIVMEMBER);
+					pm.a = ctor;
+					pm.s = "#" + nm;
+					ctor = pm;
+					continue;
+				}
+				name := expectid();
+				mm := mknode(NK_MEMBER);
+				mm.a = ctor;
+				mm.s = name;
+				ctor = mm;
+				continue;
+			}
+			if(punc("[")){
+				tp++;
+				ix := mknode(NK_INDEX);
+				ix.a = ctor;
+				spi := noin;
+				noin = 0;
+				ix.b = parseExpr();
+				noin = spi;
+				expectp("]");
+				ctor = ix;
+				continue;
+			}
+			break;
+		}
+		n.a = ctor;
+		if(punc("(")){
+			tp++;
+			n.kids = nil;
+			n.n = 0;
+			spc := noin;
+			noin = 0;
+			while(perr == "" && tp < ntok && !punc(")")){
+				if(punc("...")){
+					tp++;
+					sv := parseAssign();
+					sp := mknode(NK_SPREAD);
+					sp.a = sv;
+					n.kids = listadd(n.kids, n.n, sp);
+					n.n++;
+				}else{
+					arg := parseAssign();
+					n.kids = listadd(n.kids, n.n, arg);
+					n.n++;
+				}
+				if(!eatp(",")) break;
+			}
+			expectp(")");
+			noin = spc;
 		}
 		return parsePostfix(n);
 	}
@@ -2112,38 +2178,19 @@ parsePrimary(): ref Node
 		save := tp;
 		savd := perr;
 		tp++;
-		params: array of ref Node = nil;
-		np := 0;
-		ok := 1;
-		while(tp < ntok && !punc(")")){
-			if(cur().k != TK_ID){
-				ok = 0;
-				break;
-			}
-			params = listadd(params, np, mkid(cur().s));
-			np++;
+		(nilp3, params) := parseParams();
+		if(perr == "" && punc("=>")){
+			if(toks[tp].nl != 0)
+				perr = "SyntaxError: line terminator before =>";
 			tp++;
-			if(punc(",")){
-				tp++;
-				continue;
-			}
-			break;
-		}
-		if(ok && tp < ntok && punc(")")){
-			tp++;
-			if(punc("=>")){
-				if(toks[tp].nl != 0)
-					perr = "SyntaxError: line terminator before =>";
-				tp++;
-				isexpr := 1;
-				body: ref Node;
-				if(punc("{")){
-					isexpr = 0;
-					body = parseBlock();
-				}else
-					body = parseAssign();
-				return mkarrow(params, np, body, isexpr);
-			}
+			isexpr := 1;
+			body: ref Node;
+			if(punc("{")){
+				isexpr = 0;
+				body = parseBlock();
+			}else
+				body = parseAssign();
+			return mkarrow(params, len params, body, isexpr);
 		}
 		tp = save;
 		perr = savd;
@@ -2171,9 +2218,18 @@ parsePrimary(): ref Node
 				tp++;
 				continue;
 			}
-			e := parseAssign();
-			n.kids = listadd(n.kids, n.n, e);
-			n.n++;
+			if(punc("...")){
+				tp++;
+				sv := parseAssign();
+				sp := mknode(NK_SPREAD);
+				sp.a = sv;
+				n.kids = listadd(n.kids, n.n, sp);
+				n.n++;
+			}else{
+				e := parseAssign();
+				n.kids = listadd(n.kids, n.n, e);
+				n.n++;
+			}
 			if(!eatp(",")) break;
 		}
 		expectp("]");
@@ -2522,7 +2578,8 @@ resolve(c: ref CC, name: string): (int, int)
 			# top-level var/function bindings of a non-strict eval
 			# live in the caller/global variable environment
 			if(c.iseval != 0 && c.strict == 0 &&
-			   islex(c, name) == 0)
+			   islex(c, name) == 0 &&
+			   (len name == 0 || name[0] != ' '))
 				continue;
 			return (2, i);
 		}
@@ -3841,14 +3898,18 @@ genExpr(c: ref CC, n: ref Node)
 		emitop(c, "fclosure");
 		emit32(c, cp);
 	NK_ARRAY =>
-		for(i := 0; i < n.n; i++){
-			if(n.kids[i] == nil)
-				emitop(c, "undefined");
-			else
-				genExpr(c, n.kids[i]);
+		if(hasspread(n) != 0)
+			genArgsArray(c, n);
+		else{
+			for(i := 0; i < n.n; i++){
+				if(n.kids[i] == nil)
+					emitop(c, "undefined");
+				else
+					genExpr(c, n.kids[i]);
+			}
+			emitop(c, "array_from");
+			emit16(c, n.n);
 		}
-		emitop(c, "array_from");
-		emit16(c, n.n);
 	NK_OBJECT =>
 		emitop(c, "object");
 		for(i := 0; i < n.n; i++){
@@ -5761,6 +5822,8 @@ genClass(c: ref CC, n: ref Node)
 	# instance elements
 	for(i = 0; i < n.n; i++){
 		e := n.kids[i];
+		if(i == ctoridx)
+			continue;
 		if((e.iv & CE_STATIC) != 0)
 			continue;
 		if((e.iv & CE_FIELD) != 0 || (e.iv & CE_SBLOCK) != 0)
