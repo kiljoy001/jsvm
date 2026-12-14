@@ -991,6 +991,8 @@ parseFunctionExpr(asyncf: int): ref Node
 		name = cur().s;
 		tp++;
 	}
+	oldevp := evallow;
+	evallow = 16r240;
 	expectp("(");
 	(nil2, params) := parseParams();
 	oldasp := asyncparse;
@@ -999,6 +1001,7 @@ parseFunctionExpr(asyncf: int): ref Node
 	else
 		asyncparse = 0;
 	body := parseBlock();
+	evallow = oldevp;
 	asyncparse = oldasp;
 	n := mknode(NK_FUNC);
 	n.s = name;
@@ -1025,9 +1028,12 @@ parseFunctionDecl(): ref Node
 	name := expectid();
 	if(kwd(name))
 		perr = "SyntaxError: reserved word as identifier";
+	oldevd := evallow;
+	evallow = 16r240;
 	expectp("(");
 	(nil2, params) := parseParams();
 	body := parseBlock();
+	evallow = oldevd;
 	fnode := mknode(NK_FUNC);
 	fnode.s = name;
 	fnode.kids = params;
@@ -1342,10 +1348,10 @@ parseClassElement(): ref Node
 		}
 	}
 	if(punc("(")){
+		oldce := evallow;
+		evallow = evallow | 16r240;
 		expectp("(");
 		(nil3, params) := parseParams();
-		oldce := evallow;
-		evallow = evallow | 16r40 | 16r80 | 16r100;
 		oldaspc := asyncparse;
 		if(asyncf != 0)
 			asyncparse = 1;
@@ -3952,8 +3958,7 @@ genExpr(c: ref CC, n: ref Node)
 	NK_IDENT =>
 		loadName(c, n.s);
 	NK_NEWTARGET =>
-		emitop(c, "special_object");
-		emitb(c, 3);
+		loadName(c, " <newtarget>");
 	NK_SUPER =>
 		c.err = "unexpected super";
 	NK_CLASS =>
@@ -5525,6 +5530,8 @@ genFunc(c: ref CC, n: ref Node): JsRead->V
 	}
 	if(!isexpr)
 		collectDecls(fc, body);
+	if(isarrow == 0)
+		addvar(fc, " <newtarget>");
 	if((n.iv & F_NAMEDEXPR) != 0 && n.s != "" &&
 	   !namein(fc.params, fc.nparam, n.s) &&
 	   !namein(fc.vars, fc.nvar, n.s)){
@@ -5565,6 +5572,12 @@ genFunc(c: ref CC, n: ref Node): JsRead->V
 	}
 	if(isarrow == 0 && nonsimplep != 0 && hasvararg != 0)
 		pushAlias(fc, "arguments", " <parguments>");
+	if(isarrow == 0){
+		ntidx := addvar(fc, " <newtarget>");
+		emitop(fc, "special_object");
+		emitb(fc, 3);
+		putloc(fc, ntidx);
+	}
 	# destructured and defaulted parameters are bound after the prologue
 	for(i = 0; i < n.n; i++){
 		kid := n.kids[i];
@@ -5593,6 +5606,8 @@ genFunc(c: ref CC, n: ref Node): JsRead->V
 		nm0 = "";
 	f := buildfunc(fc, nm0);
 	f.ndef = flen;
+	if(isarrow != 0 && (oldev & 16r40) != 0)
+		f.flags = f.flags | (1 << 6);
 	if((n.iv & F_GEN) != 0)
 		f.flags = f.flags | (1 << 4);
 	if((n.iv & F_ASYNC) != 0)
@@ -5737,6 +5752,10 @@ genClassFunc(c: ref CC, mfn: ref Node, kind: int, fivar: int): JsRead->V
 		emitop(fc, "put_loc_check_init");
 		emit16(fc, thisidx + fc.nparam);
 	}
+	ntci := addvar(fc, " <newtarget>");
+	emitop(fc, "special_object");
+	emitb(fc, 3);
+	putloc(fc, ntci);
 	if(body != nil)
 		genStmts(fc, body);
 	if(kind != 2 && fivar >= 0){
@@ -6146,6 +6165,10 @@ compile(r: ref JsRead->R, src: string, mode: int,
 	thisidx0 := addvar(c, "this");
 	emitop(c, "push_this");
 	putloc(c, thisidx0);
+	ntidx0 := addvar(c, " <newtarget>");
+	emitop(c, "special_object");
+	emitb(c, 3);
+	putloc(c, ntidx0);
 	# Annex B: block-level function declarations create a var binding in
 	# the surrounding variable environment, initialized to undefined
 	for(ai := 0; ai < len annexnames; ai++){

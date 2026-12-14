@@ -273,9 +273,13 @@ getfunc(r: ref R): ref Func
 	if((f.flags & (1 << 10)) != 0){	# has_debug
 		f.filename = getatom(r);
 		pl := leb(r);
-		r.p += pl;
+		if(pl > 0 && r.p + pl <= len r.d)
+			r.p += pl;
 		sl := leb(r);
-		r.p += sl;
+		if(sl > 0 && r.p + sl <= len r.d){
+			f.source = string r.d[r.p:r.p+sl];
+			r.p += sl;
+		}
 	}
 	f.cp = array[f.ncpool] of V;
 	for(i = 0; i < f.ncpool; i++)

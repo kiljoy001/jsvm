@@ -123,6 +123,7 @@ Func: adt {
 	code:	array of byte;
 	cp:	array of V;
 	filename:	string;
+	source:	string;
 	props:	array of Prop;
 	nprop:	int;
 	rr:	ref R;		# atom/object table this code was decoded from
