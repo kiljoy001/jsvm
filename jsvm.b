@@ -48320,15 +48320,9 @@ hasbrand(obj: JsRead->V, func: JsRead->V): int
 
 scopable(obj: JsRead->V, name: string): int
 {
-	uv := getprop(obj, "Symbol.unscopables");
-	if(uv.tag == JsRead->VOBJ){
-		if(uv.o.nkind == OK_LIST){
-			for(i := 0; i < uv.o.nelem; i++)
-				if(strval(uv.o.elems[i]) == name)
-					return 0;
-			return 1;
-		}
-		if(hasprop(uv, name, 0))
+	uv := getprop(obj, "@@unscopables");
+	if(isobjv(uv) != 0){
+		if(truthy(getprop(uv, name)))
 			return 0;
 	}
 	return 1;
@@ -50432,9 +50426,14 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				# from a plain property reference; GetValue needs
 				# the bare property name
 				if(gk.tag == JsRead->VSTR && len gk.s > 7 &&
-				   gk.s[0:7] == "@@with:")
-					pushv(fr, getprop(base, gk.s[7:]));
-				else
+				   gk.s[0:7] == "@@with:"){
+					wnm3 := gk.s[7:];
+					if(hasprop(base, wnm3, 0) != 0)
+						pushv(fr,
+							getprop(base, wnm3));
+					else
+						pushv(fr, mkundef());
+				}else
 					pushv(fr, getprop(base, strval(gk)));
 			}
 		K_PUT_REF_VALUE =>
@@ -50449,7 +50448,8 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				# and strict code throws when it has gone
 				wnm2 := nmv.s[7:];
 				if(hasprop(base, wnm2, 0) == 0 &&
-				   (fr.f.jsmode & 1) != 0){
+				   ((fr.f.jsmode & 1) != 0 ||
+				    curstrict != 0)){
 					throwval = mkerr(E_REF,
 						wnm2 + " is not defined");
 					raise "js: throw";
@@ -50822,18 +50822,39 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				whit = 0;
 			if(whit){
 				k := kind[op];
-				if(k == K_WITH_GET_VAR)
-					fr.stk[fr.sp - 1] = getprop(wobj, wnm);
-				else if(k == K_WITH_PUT_VAR){
+				if(k == K_WITH_GET_VAR){
+					if(hasprop(wobj, wnm, 0) != 0)
+						fr.stk[fr.sp - 1] =
+							getprop(wobj, wnm);
+					else if(curstrict != 0 ||
+					   (fr.f.jsmode & 1) != 0)
+						errthrow(E_REF,
+							wnm +
+							" is not defined");
+					else
+						fr.stk[fr.sp - 1] =
+							mkundef();
+				}else if(k == K_WITH_PUT_VAR){
 					wval := fr.stk[fr.sp - 2];
+					if(hasprop(wobj, wnm, 0) == 0 &&
+					   (curstrict != 0 ||
+					    (fr.f.jsmode & 1) != 0))
+						errthrow(E_REF,
+							wnm +
+							" is not defined");
 					setprop(wobj, wnm, wval);
 					fr.sp -= 2;
 				}else if(k == K_WITH_DELETE_VAR)
 					fr.stk[fr.sp - 1] = mkbool(delprop(wobj, mkstr(wnm)));
 				else if(k == K_WITH_MAKE_REF)
 					pushv(fr, mkstr("@@with:" + wnm));
-				else
-					pushv(fr, getprop(wobj, wnm));
+				else{
+					if(hasprop(wobj, wnm, 0) != 0)
+						pushv(fr,
+							getprop(wobj, wnm));
+					else
+						pushv(fr, mkundef());
+				}
 				fr.pc = base + wdiff + 4;
 			}else
 				fr.sp--;
