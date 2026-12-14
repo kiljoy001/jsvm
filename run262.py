@@ -81,7 +81,9 @@ _heavy_sem = threading.Semaphore(8)
 
 def frontmatter(src):
     m = re.search(r"/\*---(.*?)---\*/", src, re.S)
-    return m.group(1) if m else ""
+    if not m:
+        return ""
+    return m.group(1).replace("\r\n", "\n").replace("\r", "\n")
 
 
 def fields(fm, key):

@@ -5562,6 +5562,8 @@ getproprecv(p: ref JsRead->Obj, recv: JsRead->V, name: string): JsRead->V
 {
 	if(p == nil)
 		return mkundef();
+	if(p.nkind == OK_PROXY)
+		return proxy_get_recv(mkobj(p), recv, name);
 	if(hasplain(p, name)){
 		pv := getplain(p, name);
 		if(pv.tag == JsRead->VOBJ &&
@@ -5616,7 +5618,7 @@ proxy_get_recv(p: JsRead->V, recv: JsRead->V, name: string): JsRead->V
 	tv := p.o.pval;
 	if(tv.tag == JsRead->VOBJ && tv.o.nkind == OK_PROXY)
 		return proxy_get_recv(tv, recv, name);
-	if(tv.tag == JsRead->VOBJ && tv.o.nkind == OK_PLAIN)
+	if(tv.tag == JsRead->VOBJ)
 		return getproprecv(tv.o, recv, name);
 	return getprop(tv, name);
 }
@@ -7471,7 +7473,9 @@ setprop(v: JsRead->V, name: string, val: JsRead->V)
 					typethrow("attempt to set a readonly property");
 				return;
 			}
-		}
+		}else if(curgobj != nil &&
+			plainsetproto(curgobj, v, name, val) != 0)
+			return;
 		setg(curg, name, val);
 		return;
 	}
@@ -43570,6 +43574,22 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				return mkobj(ks);
 			}
 			if(ov.tag == JsRead->VFUNC || ov.tag == VNATIVE){
+				if(id == N_OBJ_DESCS){
+					no := ref JsRead->Obj;
+					no.nkind = OK_PLAIN;
+					ks := ownkeysv(ov);
+					for(i := 0; i < ks.nelem; i++){
+						kn := propekey(ks.elems[i]);
+						aa := array[2] of JsRead->V;
+						aa[0] = ov;
+						aa[1] = ks.elems[i];
+						dv := native(N_OBJ_DESC, g, rr,
+							recv, aa);
+						if(dv.tag != JsRead->VUNDEF)
+							setplain(no, kn, dv);
+					}
+					return mkobj(no);
+				}
 				if(id == N_OBJ_PROTO ||
 				   id == N_OBJ_SETPROTO || id == N_OBJ_ISEXT ||
 				   id == N_OBJ_ISFROZEN || id == N_OBJ_ISSEALED ||
@@ -53288,11 +53308,6 @@ toprim(g: ref G, rr: ref JsRead->R, v: JsRead->V, hint: string): JsRead->V
 				return r;
 		}
 		return mkstr(strval(v));
-	}
-	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_DATE){
-		if(hint != "number")
-			return mkstr(datefmt(v.o));
-		return mkreal(v.o.dval);
 	}
 	m1 := "valueOf";
 	m2 := "toString";
