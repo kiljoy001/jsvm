@@ -51477,6 +51477,12 @@ gennext(g: ref G, rr: ref JsRead->R, gen: JsRead->V,
 		gens[o.off] = nil;
 		return mkresult(rv, 1);
 	} exception e {
+	"g:ystar" =>
+		o.refkind = 2;
+		return yieldval;
+	"g:yield" =>
+		o.refkind = 2;
+		return mkresult(yieldval, 0);
 	"g:*" =>
 		o.refkind = 2;
 		return mkresult(yieldval, 0);
@@ -53070,9 +53076,10 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			fr.aystar = 0;
 			raise "g:yield";
 		K_YIELD_STAR =>
-			# top of stack is the inner iterator's result object
+			# top of stack is the inner iterator's result object;
+			# yield* passes it through without touching value
 			res := popv(fr);
-			yieldval = getprop(res, "value");
+			yieldval = res;
 			fr.aystar = 1;
 			raise "g:ystar";
 		K_ASYNC_YIELD_STAR =>
@@ -53160,7 +53167,19 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				pushv(fr, mkobj(io));
 				pushv(fr, mknative(N_ITER_NEXTF));
 				pushv(fr, mkundef());
-			}else if(xv.tag == JsRead->VOBJ){
+			}else if(xv.tag == JsRead->VOBJ ||
+				xv.tag == JsRead->VFUNC ||
+				xv.tag == VNATIVE ||
+				xv.tag == JsRead->VINT ||
+				xv.tag == JsRead->VREAL ||
+				xv.tag == JsRead->VBOOL ||
+				xv.tag == JsRead->VBIG ||
+				(xv.tag == JsRead->VOBJ &&
+				 xv.o.nkind == OK_SYMBOL)){
+				if(xv.tag != JsRead->VOBJ &&
+				   xv.tag != JsRead->VFUNC &&
+				   xv.tag != VNATIVE)
+					xv = mkboxprim(xv);
 				mv := getprop(xv, "@@iterator");
 				if(mv.tag == JsRead->VFUNC || mv.tag == VNATIVE){
 					it := callv(g, rr, mv, xv, nil);
