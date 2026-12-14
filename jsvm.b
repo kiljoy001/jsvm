@@ -3175,6 +3175,67 @@ getprop(v: JsRead->V, name: string): JsRead->V
 			   (raw.o.gfn.tag == JsRead->VFUNC ||
 			    raw.o.gfn.tag == VNATIVE))
 				return callv(curg, currr, raw.o.gfn, v, nil);
+			# @@species returns the receiver in the native parents,
+			# even through several levels of class inheritance
+			if(name == "@@species"){
+				cur := sv;
+				for(dep := 0; dep < 64; dep++){
+					if(cur.tag == JsRead->VFUNC){
+						r2 := getfprop(cur.f,
+							"@@species");
+						if(r2.tag != JsRead->VUNDEF){
+							if(r2.tag == JsRead->VOBJ &&
+							   r2.o.nkind == OK_ACCESSOR){
+								g2 := r2.o.gfn;
+								if(g2.tag == JsRead->VFUNC ||
+								   g2.tag == VNATIVE)
+									return callv(curg, currr,
+										g2, v, nil);
+								return mkundef();
+							}
+							return r2;
+						}
+						svv := getfprop(cur.f, "@@super");
+						if(svv.tag == JsRead->VFUNC ||
+						   svv.tag == VNATIVE ||
+						   svv.tag == JsRead->VOBJ)
+							cur = svv;
+						else
+							break;
+					}else if(cur.tag == VNATIVE){
+						if(cur.b == N_ARRAY_CTOR ||
+						   cur.b == N_MAP_CTOR ||
+						   cur.b == N_SET_CTOR ||
+						   cur.b == N_REGEX_CTOR ||
+						   cur.b == N_PROMISE_CTOR ||
+						   cur.b == N_ABUF_CTOR ||
+						   cur.b == N_SAB_CTOR ||
+						   cur.b == N_DVIEW_CTOR ||
+						   cur.b == N_TYPEDARRAY_CTOR ||
+						   (cur.b >= N_TA_INT8 &&
+						    cur.b <= N_TA_BIGUINT64))
+							return v;
+						break;
+					}else if(cur.tag == JsRead->VOBJ){
+						r2 := getplain(cur.o,
+							"@@species");
+						if(r2.tag != JsRead->VUNDEF){
+							if(r2.tag == JsRead->VOBJ &&
+							   r2.o.nkind == OK_ACCESSOR){
+								g2 := r2.o.gfn;
+								if(g2.tag == JsRead->VFUNC ||
+								   g2.tag == VNATIVE)
+									return callv(curg, currr,
+										g2, v, nil);
+								return mkundef();
+							}
+							return r2;
+						}
+						break;
+					}else
+						break;
+				}
+			}
 			# @@species returns the receiver in the native parents
 			if(name == "@@species" && sv.tag == VNATIVE &&
 			   (sv.b == N_ARRAY_CTOR || sv.b == N_MAP_CTOR ||
@@ -6182,6 +6243,10 @@ tointarg(v: JsRead->V, def: int): int
 			return 2147483647;
 		return -2147483647;
 	}
+	if(x >= 2147483647.0)
+		return 2147483647;
+	if(x <= -2147483647.0)
+		return -2147483647;
 	return truncr(x);
 }
 
@@ -6746,7 +6811,8 @@ callv(g: ref G, rr: ref JsRead->R, fv: JsRead->V, recv: JsRead->V, argv: array o
 				typethrow("this is not a typed array");
 			oldtam := tamethod;
 			tamethod = 1;
-			tavalidate(recv);
+			if(fv.o.off != N_TA_SUBARRAY)
+				tavalidate(recv);
 			{
 				trv := native(fv.o.off, g, rr, recv, argv);
 				tamethod = oldtam;
@@ -19197,7 +19263,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 	natctor = 0;
 	rej := tdreject;
 	tdreject = 0;
-	if(isamethodid(id) && recv.tag == JsRead->VOBJ &&
+	if(isamethodid(id) && id != N_TA_SUBARRAY &&
+	   recv.tag == JsRead->VOBJ &&
 	   recv.o.nkind == OK_LIST && recv.o.takind != 0){
 		tb := recv.o;
 		if(tb.pval.tag == JsRead->VOBJ &&
@@ -25196,78 +25263,97 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return o.elems[i];
 		}
 		if(id == N_ARR_FILL){
+			lenf := o.nelem;
+			if(o.takind != 0)
+				lenf = talen(o);
 			v := argat(argv, 0);
-			lo := 0;
-			hi := o.nelem;
-			if(argv != nil && len argv >= 2)
-				lo = tointarg(argv[1], 0);
-			if(argv != nil && len argv >= 3)
-				hi = tointarg(argv[2], o.nelem);
 			if(o.takind != 0)
 				v = tacoerce(o.takind, v);
+			lo := 0;
+			hi := lenf;
+			if(argv != nil && len argv >= 2 &&
+			   argv[1].tag != JsRead->VUNDEF)
+				lo = tointarg(argv[1], lenf);
+			if(argv != nil && len argv >= 3 &&
+			   argv[2].tag != JsRead->VUNDEF)
+				hi = tointarg(argv[2], lenf);
+			if(lo < 0)
+				lo = lenf + lo;
+			if(lo < 0)
+				lo = 0;
+			if(lo > lenf)
+				lo = lenf;
+			if(hi < 0)
+				hi = lenf + hi;
+			if(hi < 0)
+				hi = 0;
+			if(hi > lenf)
+				hi = lenf;
 			# validation happens after every coercion: a resize
 			# triggered above can leave the view out of bounds
 			tavalidate(recv);
-			if(lo < 0)
-				lo += o.nelem;
-			if(hi > o.nelem)
-				hi = o.nelem;
-			if(lo < 0)
-				lo = 0;
-			if(o.takind != 0){
-				if(o.pval.tag == JsRead->VOBJ &&
-				   o.pval.o.nkind == OK_ABUF &&
-				   o.pval.o.tstr == "detached")
-					typethrow("ArrayBuffer is detached");
+			for(i = lo; i < hi; i++){
+				if(o.takind != 0)
+					taset1(o, i, v);
+				else
+					o.elems[i] = v;
 			}
-			for(i = lo; i < hi; i++)
-				o.elems[i] = v;
-			tasynco(o);
 			return orig2;
 		}
 		if(id == N_ARR_COPYWITHIN){
+			lenc := o.nelem;
+			if(o.takind != 0)
+				lenc = talen(o);
 			tgt := tointarg(argat(argv, 0), 0);
-			src := tointarg(argat(argv, 1), 0);
-			hi := o.nelem;
-			if(argv != nil && len argv >= 3)
-				hi = tointarg(argv[2], o.nelem);
 			if(tgt < 0)
-				tgt += o.nelem;
-			if(src < 0)
-				src += o.nelem;
-			if(hi < 0)
-				hi += o.nelem;
-			if(src < 0)
-				src = 0;
+				tgt = lenc + tgt;
 			if(tgt < 0)
 				tgt = 0;
-			if(hi > o.nelem)
-				hi = o.nelem;
-			if(hi < src)
-				hi = src;
+			if(tgt > lenc)
+				tgt = lenc;
+			src := tointarg(argat(argv, 1), 0);
+			if(src < 0)
+				src = lenc + src;
+			if(src < 0)
+				src = 0;
+			if(src > lenc)
+				src = lenc;
+			hi := lenc;
+			if(argv != nil && len argv >= 3 &&
+			   argv[2].tag != JsRead->VUNDEF)
+				hi = tointarg(argv[2], lenc);
+			if(hi < 0)
+				hi = lenc + hi;
+			if(hi < 0)
+				hi = 0;
+			if(hi > lenc)
+				hi = lenc;
 			n := hi - src;
-			if(n > o.nelem - tgt)
-				n = o.nelem - tgt;
+			if(n > lenc - tgt)
+				n = lenc - tgt;
 			if(n < 0)
 				n = 0;
-			if(o.takind != 0 && o.pval.tag == JsRead->VOBJ &&
-			   o.pval.o.nkind == OK_ABUF &&
-			   o.pval.o.tstr == "detached")
-				typethrow("ArrayBuffer is detached");
 			if(o.takind != 0){
-				# typed arrays read through the buffer so writes made
-				# via another view are observed
-				tasync(o);
+				tavalidate(recv);
+				if(taoob(recv) != 0)
+					typethrow("typed array is out of bounds");
+				curLen := talen(o);
+				if(hi > curLen)
+					hi = curLen;
+				n = hi - src;
+				if(n > lenc - tgt)
+					n = lenc - tgt;
+				if(n < 0)
+					n = 0;
 				if(src < tgt && tgt < src + n){
 					for(i = n - 1; i >= 0; i--)
-						o.elems[tgt+i] =
-							taelem(o, src+i);
+						taset1(o, tgt + i,
+							taelem(o, src + i));
 				}else{
 					for(i = 0; i < n; i++)
-						o.elems[tgt+i] =
-							taelem(o, src+i);
+						taset1(o, tgt + i,
+							taelem(o, src + i));
 				}
-				tasynco(o);
 				return orig2;
 			}
 			if(src < tgt && tgt < src + n){
@@ -25277,7 +25363,6 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				for(i = 0; i < n; i++)
 					o.elems[tgt+i] = o.elems[src+i];
 			}
-			tasynco(o);
 			return orig2;
 		}
 		if(id == N_ARR_SPLICE){
@@ -27053,7 +27138,17 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 						getindex(x, mkint(i)));
 				b2 := ref JsRead->Obj;
 				b2.nkind = OK_ABUF;
-				b2.off = nn * tabytes(k);
+				bl2 := nn * tabytes(k);
+				b2.off = bl2;
+				b2.nelem = bl2;
+				b2.etype = bl2;
+				b2.takind = 0;
+				b2.elems = array[bl2] of JsRead->V;
+				for(i = 0; i < bl2; i++)
+					b2.elems[i] = mkint(0);
+				for(i = 0; i < nn; i++)
+					taenc1(b2, i * tabytes(k), k,
+						o2.elems[i]);
 				o2.pval = mkobj(b2);
 				return mkobj(o2);
 			}
@@ -27096,8 +27191,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				bo2 = tointarg(argv[1], 0);
 			o.pval = buf;
 			o.off = bo2;
-			if(argv == nil || len argv < 3 ||
-			   argv[2].tag == JsRead->VUNDEF)
+			if((argv == nil || len argv < 3 ||
+			    argv[2].tag == JsRead->VUNDEF) &&
+			   x.o.refkind != 0)
 				o.etype = 1;
 			bd := buf.o;
 			tabytesof(bd);
@@ -27175,13 +27271,6 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(id == N_TA_SET || id == N_TA_SLICE)
 			tavalidate_force(recv);
 		o := recv.o;
-		if(id == N_TA_SUBARRAY){
-			tasync(o);
-			if(o.pval.tag == JsRead->VOBJ &&
-			   o.pval.o.nkind == OK_ABUF &&
-			   o.pval.o.tstr == "detached")
-				typethrow("ArrayBuffer is detached");
-		}
 		if(id == N_TA_SET){
 			src := argat(argv, 0);
 			at := tointarg(argat(argv, 1), 0);
@@ -27306,123 +27395,65 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(hi < lo)
 			hi = lo;
 		if(id == N_TA_SLICE){
-			ctor := getprop(mkobj(o), "constructor");
-			sp := mkundef();
-			if(ctor.tag == JsRead->VFUNC || ctor.tag == VNATIVE ||
-			   ctor.tag == JsRead->VOBJ)
-				sp = getprop(ctor, "@@species");
-			if(sp.tag != JsRead->VUNDEF && sp.tag != JsRead->VNULL){
-				if(sp.tag != JsRead->VFUNC &&
-				   sp.tag != VNATIVE)
-					typethrow("species is not a constructor");
-				one := array[1] of JsRead->V;
-				one[0] = mkint(hi - lo);
-				res := constructv(g, rr, sp, mkundef(), one);
-				if(res.tag != JsRead->VOBJ ||
-				   res.o.nkind != OK_LIST)
-					typethrow("species constructor returned a non-typed array");
-				tavalidate_force(recv);
-				for(i = 0; i < hi - lo && i < res.o.nelem; i++)
-					res.o.elems[i] = tacoerce(
-						res.o.takind, taelem(o,
-						lo + i));
-				tasynco(res.o);
-				return res;
+			count := hi - lo;
+			res := taspeciescreate(recv, count);
+			if(count > 0){
+				# MakeTypedArrayWithBufferWitnessRecord: an
+				# out-of-bounds or detached source throws
+				if(taoob(recv) != 0)
+					typethrow("typed array is out of bounds");
+				eff := hi;
+				curLen := talen(o);
+				if(curLen < eff)
+					eff = curLen;
+				if(eff < lo)
+					eff = lo;
+				for(i = lo; i < eff; i++)
+					taset1(res.o, i - lo,
+						tacoerce(res.o.takind,
+						taelem(o, i)));
 			}
+			return res;
 		}
-		tavalidate_force(recv);
 		if(id == N_TA_SUBARRAY){
-			# TypedArraySpeciesCreate(O, «buffer, byteOffset, length»)
-			ctor := getprop(recv, "constructor");
-			sp: JsRead->V;
-			if(ctor.tag == JsRead->VUNDEF ||
-			   ctor.tag == JsRead->VNULL)
-				sp = mknative(N_TA_INT8 +
-					(o.takind - TA_INT8));
-			else if(ctor.tag != JsRead->VOBJ &&
-			   ctor.tag != JsRead->VFUNC &&
-			   ctor.tag != VNATIVE)
-				typethrow("constructor is not an object");
-			else
-				sp = getprop(ctor, "@@species");
-			if(sp.tag == JsRead->VUNDEF ||
-			   sp.tag == JsRead->VNULL)
-				sp = mknative(N_TA_INT8 +
-					(o.takind - TA_INT8));
-			if(sp.tag != JsRead->VFUNC &&
-			   sp.tag != VNATIVE &&
-			   !(sp.tag == JsRead->VOBJ &&
-			     (sp.o.nkind == OK_BOUND ||
-			      sp.o.nkind == OK_PROXY)))
-				typethrow("species is not a constructor");
+			# TypedArraySpeciesCreate(O, «buffer, byteOffset[, length]»)
+			sp := speciesctor(recv, o.takind);
 			bb2 := tahasbuf(o);
 			nb2 := tabytes(o.takind);
+			endundef := argv == nil || len argv < 2 ||
+				argv[1].tag == JsRead->VUNDEF;
 			var3: array of JsRead->V;
 			if(bb2 != nil){
-				var3 = array[3] of JsRead->V;
-				var3[0] = o.pval;
-				var3[1] = mkint(o.off + lo * nb2);
-				var3[2] = mkint(hi - lo);
+				if(o.etype == 1 && endundef != 0){
+					var3 = array[2] of JsRead->V;
+					var3[0] = o.pval;
+					var3[1] = mkint(o.off + lo * nb2);
+				}else{
+					var3 = array[3] of JsRead->V;
+					var3[0] = o.pval;
+					var3[1] = mkint(o.off + lo * nb2);
+					var3[2] = mkint(hi - lo);
+				}
 			}else{
 				var3 = array[1] of JsRead->V;
 				var3[0] = mkint(hi - lo);
 			}
-			res2 := constructv(g, rr, sp, mkundef(),
-				var3);
-			if(res2.tag == JsRead->VOBJ &&
-			   res2.o.nkind == OK_LIST){
-				# the new view may share the source buffer, so fill
-				# it from the source's live elements and re-encode
-				for(i = 0; i < hi - lo &&
-				   i < res2.o.nelem; i++)
-					res2.o.elems[i] = taelem(o, lo + i);
-				tasynco(res2.o);
-			}
+			res2 := constructv(g, rr, sp, mkundef(), var3);
 			if(res2.tag != JsRead->VOBJ ||
 			   res2.o.nkind != OK_LIST ||
 			   res2.o.takind == 0)
 				typethrow("species constructor returned a non-typed array");
-			if(talen(res2.o) < hi - lo)
-				typethrow("typed array is too small");
+			if(taoob(res2) != 0)
+				typethrow("typed array is out of bounds");
+			# copy the source elements into a separately constructed
+			# result (a view sharing the same bytes just rewrites the
+			# same positions)
+			for(i = 0; i < hi - lo && i < talen(res2.o); i++)
+				taset1(res2.o, i,
+					tacoerce(res2.o.takind,
+					taelem(o, lo + i)));
 			return res2;
 		}
-		no := newtyped(o.takind, hi - lo);
-		bb := tahasbuf(o);
-		nb := tabytes(o.takind);
-		if(id == N_TA_SUBARRAY){
-			if(bb != nil){
-				no.pval = o.pval;
-				no.off = o.off + lo * nb;
-				for(i = 0; i < no.nelem; i++)
-					no.elems[i] = tadec1(bb,
-						no.off + i * nb, o.takind);
-			}else{
-				for(i = 0; i < no.nelem; i++)
-					no.elems[i] = o.elems[lo+i];
-				no.pval = o.pval;
-			}
-			return mkobj(no);
-		}
-		b := ref JsRead->Obj;
-		b.nkind = OK_ABUF;
-		bl := no.nelem * nb;
-		b.off = bl; b.nelem = bl; b.etype = bl; b.takind = 0;
-		b.elems = array[bl] of JsRead->V;
-		for(i = 0; i < bl; i++)
-			b.elems[i] = mkint(0);
-		if(bb != nil){
-			for(i = 0; i < bl; i++)
-				b.elems[i] = bb.elems[o.off + lo * nb + i];
-			for(i = 0; i < no.nelem; i++)
-				no.elems[i] = tadec1(b, i * nb, o.takind);
-		}else{
-			for(i = 0; i < no.nelem; i++){
-				no.elems[i] = o.elems[lo+i];
-				taenc1(b, i * nb, o.takind, no.elems[i]);
-			}
-		}
-		no.pval = mkobj(b);
-		return mkobj(no);
 	}
 	if(id == N_WEAKREF_CTOR || id == N_FINREG_CTOR){
 		if(!wasctor)
@@ -28374,16 +28405,18 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		}
 		if(id == N_ARR_WITH){
 			if(o.takind != 0){
-				# %TypedArray%.prototype.with: validate the index,
-				# coerce the value, then copy the live elements
+				# %TypedArray%.prototype.with: capture len, coerce
+				# index then value, validate the index against the
+				# current view, then copy the original length
 				tlenw := talen(o);
 				idxw := tointarg(argat(argv, 0), 0);
 				if(idxw < 0)
 					idxw += tlenw;
-				if(idxw < 0 || idxw >= tlenw)
-					errthrow(E_RANGE, "index out of range");
 				nvw := tacoerce(o.takind,
 					argat(argv, 1));
+				if(idxw < 0 || taoob(recv) != 0 ||
+				   idxw >= talen(o))
+					errthrow(E_RANGE, "index out of range");
 				now := newtyped(o.takind, tlenw);
 				for(i = 0; i < tlenw; i++){
 					if(i == idxw)
@@ -31636,7 +31669,6 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				no = taspeciescreate(recv, n);
 			else
 				no = arrspeciescreate(orig, n);
-			tavalidate(recv);
 			for(i = 0; i < n; i++){
 				if((o.takind == 0 || tamethod == 0) &&
 				   !tapresent(recv, sys->sprint("%d", i))){
@@ -31654,7 +31686,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					callv(g, rr, argat(argv, 0),
 						argat(argv, 1), three));
 			}
-			setprop(no, "length", mkint(n));
+			if(!(no.tag == JsRead->VOBJ &&
+			   no.o.nkind == OK_LIST && no.o.takind != 0))
+				setprop(no, "length", mkint(n));
 			return no;
 		N_ARR_SORT =>
 			cmp := mkundef();
@@ -31724,6 +31758,18 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return orig;
 		N_ARR_REVERSE =>
 			j: int;
+			if(o.takind != 0){
+				lenr := talen(o);
+				midr := lenr / 2;
+				for(i = 0; i < midr; i++){
+					j = lenr - 1 - i;
+					loVr := taelem(o, i);
+					upVr := taelem(o, j);
+					taset1(o, i, upVr);
+					taset1(o, j, loVr);
+				}
+				return recv;
+			}
 			mid := o.nelem / 2;
 			for(i = 0; i < mid; i++){
 				j = o.nelem - 1 - i;
@@ -33510,6 +33556,7 @@ Frame: adt {
 	env:	array of ref JsRead->Obj;
 	cells:	array of ref JsRead->Obj;
 	args:	array of JsRead->V;
+	argc:	int;
 	argcells:	array of ref JsRead->Obj;
 	ncatch:	int;
 	pending:	JsRead->V;
@@ -35411,32 +35458,41 @@ taoob(v: JsRead->V): int
 	return o.off + o.nelem * tabytes(o.takind) > o.pval.o.off;
 }
 
+# SpeciesConstructor for a typed array: undefined constructor and undefined/
+# null @@species default to the receiver's intrinsic constructor; any other
+# primitive constructor (including null and Symbol) throws TypeError
+speciesctor(v: JsRead->V, kind: int): JsRead->V
+{
+	defc := mknative(N_TA_INT8 + (kind - TA_INT8));
+	ctor := getprop(v, "constructor");
+	if(ctor.tag == JsRead->VUNDEF)
+		return defc;
+	if(isobjv(ctor) == 0)
+		typethrow("constructor is not an object");
+	sp := getprop(ctor, "@@species");
+	if(sp.tag == JsRead->VUNDEF || sp.tag == JsRead->VNULL)
+		return defc;
+	if(sp.tag != JsRead->VFUNC && sp.tag != VNATIVE &&
+	   !(sp.tag == JsRead->VOBJ && (sp.o.nkind == OK_BOUND ||
+	    sp.o.nkind == OK_PROXY)))
+		typethrow("species is not a constructor");
+	return sp;
+}
+
 # TypedArraySpeciesCreate: consult constructor/@@species, defaulting to the
 # receiver's own intrinsic constructor
 taspeciescreate(recv: JsRead->V, n: int): JsRead->V
 {
 	o := recv.o;
-	ctor := getprop(recv, "constructor");
-	sp: JsRead->V;
-	if(ctor.tag == JsRead->VUNDEF || ctor.tag == JsRead->VNULL)
-		sp = mknative(N_TA_INT8 + (o.takind - TA_INT8));
-	else if(ctor.tag != JsRead->VOBJ && ctor.tag != JsRead->VFUNC &&
-	   ctor.tag != VNATIVE)
-		typethrow("constructor is not an object");
-	else
-		sp = getprop(ctor, "@@species");
-	if(sp.tag == JsRead->VUNDEF || sp.tag == JsRead->VNULL)
-		sp = mknative(N_TA_INT8 + (o.takind - TA_INT8));
-	if(sp.tag != JsRead->VFUNC && sp.tag != VNATIVE &&
-	   !(sp.tag == JsRead->VOBJ && (sp.o.nkind == OK_BOUND ||
-	    sp.o.nkind == OK_PROXY)))
-		typethrow("species is not a constructor");
+	sp := speciesctor(recv, o.takind);
 	one := array[1] of JsRead->V;
 	one[0] = mkint(n);
 	res := constructv(curg, currr, sp, mkundef(), one);
 	if(res.tag != JsRead->VOBJ || res.o.nkind != OK_LIST ||
 	   res.o.takind == 0)
 		typethrow("species constructor returned a non-typed array");
+	if(taoob(res) != 0)
+		typethrow("typed array is out of bounds");
 	# TypedArrayCreate: the new array must be able to hold n elements
 	if(talen(res.o) < n)
 		typethrow("typed array is too small");
@@ -35774,6 +35830,20 @@ filltyped(k: int, src: ref JsRead->Obj): ref JsRead->Obj
 	o := newtyped(k, src.nelem);
 	for(i := 0; i < src.nelem; i++)
 		o.elems[i] = tacoerce(k, src.elems[i]);
+	nb := tabytes(k);
+	bl := o.nelem * nb;
+	b := ref JsRead->Obj;
+	b.nkind = OK_ABUF;
+	b.off = bl;
+	b.nelem = bl;
+	b.etype = bl;
+	b.takind = 0;
+	b.elems = array[bl] of JsRead->V;
+	for(i = 0; i < bl; i++)
+		b.elems[i] = mkint(0);
+	for(i = 0; i < o.nelem; i++)
+		taenc1(b, i * nb, k, o.elems[i]);
+	o.pval = mkobj(b);
 	return o;
 }
 
@@ -36568,6 +36638,9 @@ mkframe(f: ref JsRead->Func, args: array of JsRead->V, recv: JsRead->V,
 	fr.gqp = array[8] of JsRead->V;
 	for(i := 0; i < len fr.loc; i++)
 		fr.loc[i].tag = JsRead->VUNDEF;
+	fr.argc = 0;
+	if(args != nil)
+		fr.argc = len args;
 	na := f.nargs;
 	if(args != nil && len args > na)
 		na = len args;
@@ -37269,6 +37342,9 @@ reenter(fr: ref Frame, fv: JsRead->V, argv: array of JsRead->V, recv: JsRead->V)
 			fr.cells[i] = nil;
 		}
 	}
+	fr.argc = 0;
+	if(argv != nil)
+		fr.argc = len argv;
 	na := nf.nargs;
 	if(argv != nil && len argv > na)
 		na = len argv;
@@ -37707,17 +37783,20 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			if(so == 0 || so == 1){
 				o := ref JsRead->Obj;
 				o.nkind = OK_LIST;
+				nh := fr.argc;
+				if(nh > len fr.args)
+					nh = len fr.args;
 				if(so == 0){
 					# unmapped arguments: a copy, not the frame's
 					# parameter slots
-					cp := array[len fr.args] of JsRead->V;
-					for(ci := 0; ci < len fr.args; ci++)
+					cp := array[nh] of JsRead->V;
+					for(ci := 0; ci < nh; ci++)
 						cp[ci] = fr.args[ci];
 					o.elems = cp;
 				}else
 					o.elems = fr.args;
-				o.nelem = len fr.args;
-				o.off = len fr.args;
+				o.nelem = nh;
+				o.off = nh;
 				o.tstr = "@@args";
 				if((fr.f.jsmode & 1) == 0){
 					cv: JsRead->V;
@@ -39004,7 +39083,7 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			fr.pc += 2;
 			ro := ref JsRead->Obj;
 			ro.nkind = OK_LIST;
-			nr := len fr.args - first;
+			nr := fr.argc - first;
 			if(nr < 0)
 				nr = 0;
 			ro.elems = array[nr] of JsRead->V;
@@ -39052,9 +39131,22 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				   fv2.o.nkind == OK_SUPER)
 					pushv(fr, constructv(g, rr, fv2,
 						fr.thisv, argv2));
-				else
-					pushv(fr, constructv(g, rr, fv2,
-						tv2, argv2));
+				else{
+					oldnta := newtargetv;
+					if(tv2.tag != JsRead->VUNDEF)
+						newtargetv = tv2;
+					{
+						rva := constructv(g, rr,
+							fv2, mkundef(),
+							argv2);
+						newtargetv = oldnta;
+						pushv(fr, rva);
+					} exception e {
+					* =>
+						newtargetv = oldnta;
+						raise e;
+					}
+				}
 			}else
 				pushv(fr, callv(g, rr, fv2, tv2, argv2));
 		K_APPLY_EVAL =>
