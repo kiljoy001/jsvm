@@ -2120,6 +2120,59 @@ trapkey(name: string): JsRead->V
 	return mkstr(name);
 }
 
+# CanonicalNumericIndexString: ToString(ToNumber(s)) == s, or "-0"
+canonnumkey(s: string): int
+{
+	if(s == "-0" || s == "NaN" || s == "Infinity" ||
+	   s == "-Infinity")
+		return 1;
+	if(s == "")
+		return 0;
+	i := 0;
+	if(s[0] == '-')
+		i = 1;
+	if(i >= len s)
+		return 0;
+	st := i;
+	while(i < len s && s[i] >= '0' && s[i] <= '9')
+		i++;
+	if(i == st)
+		return 0;
+	if(i - st > 1 && s[st] == '0')
+		return 0;
+	ilen := i - st;
+	# |x| >= 1e21 prints in exponential form
+	if(ilen > 21)
+		return 0;
+	if(i == len s)
+		return 1;
+	if(s[i] != '.')
+		return 0;
+	i++;
+	fst := i;
+	while(i < len s && s[i] >= '0' && s[i] <= '9')
+		i++;
+	if(i == fst || i != len s)
+		return 0;
+	# ToString drops trailing fraction zeros
+	if(s[len s-1] == '0')
+		return 0;
+	# an integer part of zero with six or more leading fraction zeros
+	# is below 1e-6 and prints in exponential form
+	zero := 1;
+	for(zi := st; zi < st + ilen; zi++)
+		if(s[zi] != '0')
+			zero = 0;
+	if(zero != 0){
+		nz := 0;
+		while(fst + nz < len s && s[fst + nz] == '0')
+			nz++;
+		if(nz >= 6)
+			return 0;
+	}
+	return 1;
+}
+
 propekey(v: JsRead->V): string
 {
 	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_SYMBOL)
@@ -5547,6 +5600,11 @@ getindex(v: JsRead->V, key: JsRead->V): JsRead->V
 			if(v.o.proto != nil && v.o.frozen == 0)
 				return mkundef();
 		}
+		# integer-indexed exotic [[Get]]: a canonical numeric key never
+		# consults the prototype chain
+		if(v.o.takind != 0 && kd.tag == JsRead->VSTR &&
+		   canonnumkey(kd.s) != 0)
+			return mkundef();
 		if(i >= 0){
 			if(hasplain(v.o, holekey(i))){
 				if(v.o.proto != nil)
