@@ -10234,6 +10234,8 @@ tdgetprop(v: JsRead->V, name: string): JsRead->V
 	if(name == "dayOfYear") return tdgetfield(v, N_TD_G_DAYOFYEAR);
 	if(name == "weekOfYear") return tdgetfield(v, N_TD_G_WEEKOFYEAR);
 	if(name == "daysInMonth") return tdgetfield(v, N_TD_G_DAYSINMONTH);
+	if(name == "daysInWeek") return tdgetfield(v, N_TD_G_DAYSINWEEK);
+	if(name == "yearOfWeek") return tdgetfield(v, N_TD_G_YEAROFWEEK);
 	if(name == "daysInYear") return tdgetfield(v, N_TD_G_DAYSINYEAR);
 	if(name == "inLeapYear") return tdgetfield(v, N_TD_G_INLEAPYEAR);
 	if(name == "era") return tdgetfield(v, N_TD_G_ERA);
@@ -13550,6 +13552,13 @@ tdaspdt(v: JsRead->V): ref JsRead->Obj
 		return o;
 	}
 	if(v.tag == JsRead->VOBJ){
+		# a PlainDate argument means midnight on that date
+		if(tdis(v, TD_PDATE)){
+			o := tdnew(TD_DATETIME);
+			o.ty = v.o.ty; o.tm = v.o.tm; o.td = v.o.td;
+			o.boxed = tdcalv(v.o);
+			return o;
+		}
 		dobj := tdasdate(v);
 		h := tdobjint(v, "hour", 0);
 		mi := tdobjint(v, "minute", 0);
@@ -14243,6 +14252,13 @@ tdasdate(v: JsRead->V): ref JsRead->Obj
 		return o;
 	}
 	if(v.tag == JsRead->VOBJ){
+		# a PlainDateTime contributes its date part
+		if(tdis(v, TD_DATETIME)){
+			o := tdnew(TD_PDATE);
+			o.ty = v.o.ty; o.tm = v.o.tm; o.td = v.o.td;
+			o.boxed = tdcalv(v.o);
+			return o;
+		}
 		tdcheckcal(getprop(v, "calendar"));
 		yv := getprop(v, "year");
 		mv := getprop(v, "month");
@@ -19617,6 +19633,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			typethrow("not a constructor");
 		if((id >= N_TD_G_YEAR && id <= N_TD_G_TIMEZONEID) ||
 		   id == N_TD_G_OFFSETNS || id == N_TD_G_OFFSET ||
+		   id == N_TD_G_DAYSINWEEK || id == N_TD_G_YEAROFWEEK ||
 		   id == N_TD_G_HOURSINDAY)
 			return tdgetfield(recv, id);
 		if(id == N_TD_PDT_CTOR){
