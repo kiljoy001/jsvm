@@ -5591,6 +5591,29 @@ getindex(v: JsRead->V, key: JsRead->V): JsRead->V
 			i = int kd.r;
 		else if(kd.tag == JsRead->VSTR)
 			i = arrayname(kd.s);
+		if(v.o.takind != 0){
+			# integer-indexed exotic [[Get]]: a canonical numeric key
+			# is looked up in the buffer only and never falls through
+			# to the prototype chain
+			isnum := 0;
+			if(kd.tag == JsRead->VINT){
+				isnum = 1;
+				if(kd.b < 0)
+					i = -1;
+			}else if(kd.tag == JsRead->VREAL){
+				isnum = 1;
+				if(isnanx(kd.r) || isinfx(kd.r) ||
+				   kd.r < 0.0 || real i != kd.r)
+					i = -1;
+			}else if(kd.tag == JsRead->VSTR &&
+			   canonnumkey(kd.s) != 0)
+				isnum = 1;
+			if(isnum != 0){
+				if(i >= 0 && i < talen(v.o))
+					return taelem(v.o, i);
+				return mkundef();
+			}
+		}
 		if(i >= 0 && v.o.nprop == 0){
 			if(v.o.takind != 0){
 				if(i < talen(v.o))
@@ -5600,11 +5623,6 @@ getindex(v: JsRead->V, key: JsRead->V): JsRead->V
 			if(v.o.proto != nil && v.o.frozen == 0)
 				return mkundef();
 		}
-		# integer-indexed exotic [[Get]]: a canonical numeric key never
-		# consults the prototype chain
-		if(v.o.takind != 0 && kd.tag == JsRead->VSTR &&
-		   canonnumkey(kd.s) != 0)
-			return mkundef();
 		if(i >= 0){
 			if(hasplain(v.o, holekey(i))){
 				if(v.o.proto != nil)
@@ -25061,13 +25079,18 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				typethrow("Array method called on non-array");
 		}
 		o := recv.o;
+		# a typed-array method captures the live length at call time
+		taN := o.nelem;
+		if(o.takind != 0)
+			taN = talen(o);
 		if(id == N_ARR_EVERY || id == N_ARR_SOME || id == N_ARR_FIND ||
 		   id == N_ARR_FINDINDEX){
 			cb := argat(argv, 0);
 			res := mkbool(0);
-			n = o.nelem;
+			n = taN;
 			for(i = 0; i < n; i++){
-				if(!tapresent(recv, sys->sprint("%d", i)))
+				if(o.takind == 0 &&
+				   !tapresent(recv, sys->sprint("%d", i)))
 					continue;
 				three := array[3] of JsRead->V;
 				three[0] = getindex(recv, mkint(i));
@@ -25101,12 +25124,12 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				have = 1;
 				acc = argv[1];
 			}
-			n := o.nelem;
+			n := taN;
 			for(k = 0; k < n; k++){
 				idx := k;
 				if(id == N_ARR_REDUCER)
 					idx = n - 1 - k;
-				if((o.takind == 0 || tamethod == 0) &&
+				if(o.takind == 0 &&
 				   !tapresent(recv, sys->sprint("%d", idx)))
 					continue;
 				vv9 := getindex(recv, mkint(idx));
@@ -25128,7 +25151,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		}
 		if(id == N_ARR_LASTINDEX){
 			target := argat(argv, 0);
-			n = o.nelem;
+			n = taN;
 			if(n == 0)
 				return mkint(-1);
 			start := n - 1;
@@ -31407,6 +31430,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		i: int;
 		k: int;
 		n: int;
+		taN := o.nelem;
+		if(o.takind != 0)
+			taN = talen(o);
 		if((id == N_ARR_PUSH || id == N_ARR_POP ||
 		    id == N_ARR_SPLICE) &&
 		   recv.tag == JsRead->VOBJ && recv.o.nkind == OK_LIST)
@@ -31518,10 +31544,11 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			setprop(no, "length", mkint(hi - lo));
 			return no;
 		N_ARR_FOREACH =>
-			n = o.nelem;
+			n = taN;
 			if(argv != nil && len argv >= 1)
 				for(i = 0; i < n; i++){
-					if(!tapresent(recv, sys->sprint("%d", i)))
+					if(o.takind == 0 &&
+					   !tapresent(recv, sys->sprint("%d", i)))
 						continue;
 					three := array[3] of JsRead->V;
 					three[0] = getindex(recv, mkint(i));
@@ -31531,7 +31558,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				}
 			return mkundef();
 		N_ARR_MAP =>
-			n = o.nelem;
+			n = taN;
 			no: JsRead->V;
 			if(o.takind != 0)
 				no = taspeciescreate(recv, n);
@@ -31539,7 +31566,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				no = arrspeciescreate(orig, n);
 			tavalidate(recv);
 			for(i = 0; i < n; i++){
-				if(!tapresent(recv, sys->sprint("%d", i))){
+				if(o.takind == 0 &&
+				   !tapresent(recv, sys->sprint("%d", i))){
 					if(no.tag == JsRead->VOBJ &&
 					   no.o.nkind == OK_LIST)
 						setplain(no.o, holekey(i),
@@ -31738,7 +31766,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return mkbool(0);
 		N_ARR_FILTER =>
 			tavalidate(recv);
-			n = o.nelem;
+			n = taN;
 			if(o.takind != 0){
 				kept := newlist();
 				for(i = 0; i < n; i++){
