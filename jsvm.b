@@ -217,7 +217,8 @@ N_REGEX_ESCAPE, N_AGF_CTOR, N_AF_CTOR, N_ITER_ADISPOSE,
 N_WEAKREF_CTOR, N_WEAKREF_DEREF, N_FINREG_CTOR, N_FINREG_REGISTER,
 N_FINREG_UNREGISTER, N_FINREG_CLEANUP, N_AGGERR_CTOR,
 N_NUM_TOLOCALE, N_BIG_TOLOCALE, N_FUNC_TOSTRING, N_THROWTT,
-N_WMAP_GETORINSERT, N_WMAP_GETORINSERTCOMPUTED: con iota;
+N_WMAP_GETORINSERT, N_WMAP_GETORINSERTCOMPUTED,
+N_BOOL_TOSTRING, N_BOOL_VALUEOF: con iota;
 
 # Temporal instance classes (Obj.cls for OK_PLAIN instances)
 TD_NONE, TD_PDATE, TD_PTIME, TD_DATETIME, TD_DURATION, TD_INSTANT,
@@ -6878,6 +6879,47 @@ js_repl: JsRead->V;
 js_seen: ref JsRead->Obj;
 js_wl: JsRead->V;
 js_reviver: JsRead->V;
+json_srcs: ref JsRead->Obj;
+json_tracksrc: int;
+
+jsonrecordsrc(o: ref JsRead->Obj, key: string, src: string,
+              v: JsRead->V)
+{
+	if(json_tracksrc == 0)
+		return;
+	if(json_srcs == nil)
+		json_srcs = newlist();
+	e := ref JsRead->Obj;
+	e.nkind = OK_PLAIN;
+	setplain(e, "holder", mkobj(o));
+	setplain(e, "key", mkstr(key));
+	setplain(e, "src", mkstr(src));
+	setplain(e, "val", v);
+	listpush(json_srcs, mkobj(e));
+}
+
+jsonfindsrc(holder: JsRead->V, key: string, val: JsRead->V): string
+{
+	if(json_srcs == nil || holder.tag != JsRead->VOBJ)
+		return "";
+	for(i := 0; i < json_srcs.nelem; i++){
+		e := json_srcs.elems[i];
+		if(e.tag != JsRead->VOBJ)
+			continue;
+		hv := getplain(e.o, "holder");
+		kv := getplain(e.o, "key");
+		if(hv.tag == JsRead->VOBJ && hv.o == holder.o &&
+		   kv.tag == JsRead->VSTR && kv.s == key){
+			vv := getplain(e.o, "val");
+			if(sameval(vv, val) != 0){
+				sv := getplain(e.o, "src");
+				if(sv.tag == JsRead->VSTR)
+					return sv.s;
+			}
+		}
+	}
+	return "";
+}
 
 jsobjseen(o: ref JsRead->Obj): int
 {
@@ -6911,35 +6953,78 @@ jsonind(n: int): string
 	return out;
 }
 
+jsoncreatedata(holder: JsRead->V, kn: string, v: JsRead->V)
+{
+	if(holder.tag != JsRead->VOBJ)
+		return;
+	dsc := ref JsRead->Obj;
+	dsc.nkind = OK_PLAIN;
+	setplain(dsc, "value", v);
+	setplain(dsc, "writable", mkbool(1));
+	setplain(dsc, "enumerable", mkbool(1));
+	setplain(dsc, "configurable", mkbool(1));
+	if(holder.o.nkind == OK_PROXY){
+		proxy_define(holder, kn, dsc, mkobj(dsc));
+		return;
+	}
+	{
+		defpropobj(holder.o, kn, dsc);
+	} exception jdefex {
+	* =>
+		holder = holder;
+	}
+}
+
+jsondeletep(holder: JsRead->V, kn: string)
+{
+	if(holder.tag == JsRead->VOBJ)
+		delprop(holder, mkstr(kn));
+}
+
 jsonrevive(holder: JsRead->V, key: string): JsRead->V
 {
 	val := getprop(holder, key);
+	srcv := jsonfindsrc(holder, key, val);
 	if(val.tag == JsRead->VOBJ){
-		if(val.o.nkind == OK_LIST){
-			for(i := 0; i < val.o.nelem; i++){
+		if(isarrayval(val) != 0){
+			lv := getprop(val, "length");
+			x := numval(toprim(curg, currr, lv, "number"));
+			alen := 0;
+			if(isnanx(x) || x <= 0.0)
+				alen = 0;
+			else if(isinfx(x) || x > 1000000.0)
+				errthrow(E_RANGE, "too many array elements");
+			else
+				alen = truncr(x);
+			for(i := 0; i < alen; i++){
 				kn2 := sys->sprint("%d", i);
 				nv := jsonrevive(val, kn2);
 				if(nv.tag == JsRead->VUNDEF)
-					delprop(val, mkstr(kn2));
+					jsondeletep(val, kn2);
 				else
-					setprop(val, kn2, nv);
+					jsoncreatedata(val, kn2, nv);
 			}
-		}else if(val.o.nkind == OK_PLAIN){
-			ks := objkeys(val.o);
+		}else{
+			ks := jsonkeys(val.o);
 			for(i := 0; i < ks.nelem; i++){
 				kn2 := strval(ks.elems[i]);
 				nv := jsonrevive(val, kn2);
 				if(nv.tag == JsRead->VUNDEF)
-					delprop(val, mkstr(kn2));
+					jsondeletep(val, kn2);
 				else
-					setprop(val, kn2, nv);
+					jsoncreatedata(val, kn2, nv);
 			}
 		}
 	}
-	two := array[2] of JsRead->V;
-	two[0] = mkstr(key);
-	two[1] = val;
-	return callv(curg, currr, js_reviver, holder, two);
+	ctx := ref JsRead->Obj;
+	ctx.nkind = OK_PLAIN;
+	if(srcv != "")
+		setplain(ctx, "source", mkstr(srcv));
+	three := array[3] of JsRead->V;
+	three[0] = mkstr(key);
+	three[1] = val;
+	three[2] = mkobj(ctx);
+	return callv(curg, currr, js_reviver, holder, three);
 }
 
 jsonkeys(o: ref JsRead->Obj): ref JsRead->Obj
@@ -6998,6 +7083,8 @@ jsonval(v: JsRead->V, key: string, holder: JsRead->V): string
 		two[1] = v;
 		v = callv(curg, currr, js_repl, holder, two);
 	}
+	if(v.tag == JsRead->VOBJ && hasplain(v.o, "@@rawjson"))
+		return strval(getplain(v.o, "@@rawjson"));
 	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_BOX){
 		pv := v.o.pval;
 		if(pv.tag == JsRead->VINT ||
@@ -7228,9 +7315,14 @@ jarray(j: ref J): JsRead->V
 		return mkobj(o);
 	}
 	for(;;){
+		jskip(j);
+		vstart := j.i;
 		v := jvalue(j);
 		if(!j.ok)
 			return mkundef();
+		if(v.tag != JsRead->VOBJ && v.tag != JsRead->VFUNC)
+			jsonrecordsrc(o, sys->sprint("%d", n),
+				j.s[vstart:j.i], v);
 		items = v :: items;
 		n++;
 		jskip(j);
@@ -7275,9 +7367,13 @@ jobject(j: ref J): JsRead->V
 			return mkundef();
 		}
 		j.i++;
+		jskip(j);
+		vstart := j.i;
 		v := jvalue(j);
 		if(!j.ok)
 			return mkundef();
+		if(v.tag != JsRead->VOBJ && v.tag != JsRead->VFUNC)
+			jsonrecordsrc(o, k, j.s[vstart:j.i], v);
 		setplain(o, k, v);
 		jskip(j);
 		if(j.i < len j.s && j.s[j.i] == ','){
@@ -30879,6 +30975,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			}
 			if(id == N_OBJ_DESC){
 				kn := propekey(argat(argv, 1));
+				if(ov.tag == VNATIVE && kn == "prototype" &&
+				   !isnatctor(ov.b) && intlcidx(ov.b) < 0)
+					return mkundef();
 				if(ov.tag == VNATIVE && ov.b == N_PROXY_CTOR &&
 				   kn == "prototype")
 					return mkundef();
@@ -32372,6 +32471,20 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 	}
 	if(id == N_NUM_TOSTRING)
 		id = N_TOSTRING;
+	if(id == N_BOOL_TOSTRING || id == N_BOOL_VALUEOF){
+		bvv := recv;
+		if(bvv.tag == JsRead->VOBJ &&
+		   bvv.o.nkind == OK_BOX &&
+		   bvv.o.pval.tag == JsRead->VBOOL)
+			bvv = bvv.o.pval;
+		if(bvv.tag != JsRead->VBOOL)
+			typethrow("not a Boolean");
+		if(id == N_BOOL_VALUEOF)
+			return bvv;
+		if(bvv.b)
+			return mkstr("true");
+		return mkstr("false");
+	}
 	if(id == N_FUNC_TOSTRING){
 		okft := 0;
 		if(recv.tag == JsRead->VFUNC ||
@@ -32959,6 +33072,16 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 	}
 	if(id == N_JSON_RAWJSON){
 		sv := symstr(argat(argv, 0));
+		if(len sv == 0){
+			errthrow(E_SYNTAX, "invalid raw JSON");
+		}else{
+			c0 := int sv[0];
+			cl := int sv[len sv - 1];
+			if(c0 == ' ' || c0 == '\t' || c0 == '\n' ||
+			   c0 == '\r' || cl == ' ' || cl == '\t' ||
+			   cl == '\n' || cl == '\r')
+				errthrow(E_SYNTAX, "invalid raw JSON");
+		}
 		j := ref J;
 		j.s = sv;
 		j.i = 0;
@@ -32982,8 +33105,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			errthrow(E_SYNTAX, "invalid raw JSON");
 		o := ref JsRead->Obj;
 		o.nkind = OK_PLAIN;
+		o.nullproto = 1;
 		setplain(o, "@@rawjson", mkstr(sv));
-		o.frozen = 1;
+		setplain(o, "rawJSON", mkstr(sv));
 		return mkobj(o);
 	}
 	if(id == N_JSON_ISRAWJSON){
@@ -32998,22 +33122,41 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(pv0.tag == JsRead->VOBJ &&
 		   pv0.o.nkind == OK_SYMBOL)
 			typethrow("Cannot convert a Symbol to a string");
+		wantrev := 0;
+		if(argv != nil && len argv >= 2 &&
+		   iscallablev(argv[1]) != 0)
+			wantrev = 1;
+		oldtrk := json_tracksrc;
+		oldsrcs := json_srcs;
+		if(wantrev != 0)
+			json_srcs = newlist();
+		json_tracksrc = wantrev;
 		j := ref J;
 		j.s = strval(pv0);
 		j.i = 0;
 		j.ok = 1;
-		v := jvalue(j);
 		jskip(j);
-		if(!j.ok || j.i != len j.s)
+		pstart := j.i;
+		v := jvalue(j);
+		pend := j.i;
+		jskip(j);
+		if(!j.ok || j.i != len j.s){
+			json_tracksrc = oldtrk;
+			json_srcs = oldsrcs;
 			errthrow(E_SYNTAX, "Unexpected token in JSON");
-		if(argv != nil && len argv >= 2 &&
-		   callable(argv[1])){
+		}
+		if(wantrev != 0){
 			holder := ref JsRead->Obj;
 			holder.nkind = OK_PLAIN;
 			setplain(holder, "", v);
+			if(v.tag != JsRead->VOBJ && v.tag != JsRead->VFUNC)
+				jsonrecordsrc(holder, "", j.s[pstart:pend], v);
+			json_tracksrc = oldtrk;
 			js_reviver = argv[1];
 			v = jsonrevive(mkobj(holder), "");
-		}
+			json_srcs = oldsrcs;
+		}else
+			json_tracksrc = oldtrk;
 		return v;
 	}
 	if(id >= N_MATH_ABS && id <= N_MATH_POW){
@@ -43559,9 +43702,12 @@ if(root.tag != JsRead->VFUNC){
 	acc.gfn = mkn(N_ABUF_GETLEN, "get byteLength");
 	setplain(abufproto, "byteLength", mkobj(acc));
 	boolproto = ref JsRead->Obj;
-	boolproto.nkind = OK_PLAIN;
-	setplain(boolproto, "toString", mkn(N_TOSTRING, "toString"));
-	setplain(boolproto, "valueOf", mkn(N_VALUEOF, "valueOf"));
+	boolproto.nkind = OK_BOX;
+	boolproto.pval = mkbool(0);
+	if(objproto != nil)
+		boolproto.proto = objproto;
+	setplain(boolproto, "toString", mkn(N_BOOL_TOSTRING, "toString"));
+	setplain(boolproto, "valueOf", mkn(N_BOOL_VALUEOF, "valueOf"));
 	setplain(boolproto, "constructor", mkn(N_BOOLEAN, "constructor"));
 	setplain(boolproto, "hasOwnProperty", mkn(N_HASOWN, "hasOwnProperty"));
 	numproto = ref JsRead->Obj;
@@ -43978,6 +44124,7 @@ if(root.tag != JsRead->VFUNC){
 	setplain(jso, "rawJSON", mkn(N_JSON_RAWJSON, "rawJSON"));
 	setplain(jso, "isRawJSON", mkn(N_JSON_ISRAWJSON, "isRawJSON"));
 	setplain(jso, "@@toStringTag", mkstr("JSON"));
+	pfset(jso, "@@toStringTag", P_NONENUM | P_NONWRITE, 1);
 	setg(g, "JSON", mkobj(jso));
 	setg(g, "Object", mknative(N_OBJECT_CTOR));
 	setg(g, "Array", mknative(N_ARRAY_CTOR));
