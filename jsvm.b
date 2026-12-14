@@ -30849,7 +30849,15 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			n = 0;
 			if(concatspread(orig)){
 				for(i = 0; i < o.nelem; i++){
-					cdefine(no, n, o.elems[i]);
+					# holes are preserved, but an inherited
+					# element is still spread
+					if(hasprop(recv, sys->sprint("%d", i),
+					   0) != 0)
+						cdefine(no, n,
+							getindex(recv, mkint(i)));
+					else if(no.tag == JsRead->VOBJ)
+						setplain(no.o, holekey(n),
+							mkbool(1));
 					n++;
 				}
 			}else{
@@ -30883,9 +30891,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 								cdefine(no, n,
 								 getindex(xv2,
 								  mkint(i)));
-							else
-								cdefine(no, n,
-								 mkundef());
+							else if(no.tag == JsRead->VOBJ)
+								setplain(no.o,
+								 holekey(n),
+								 mkbool(1));
 							n++;
 						}
 					}else if(spread &&
