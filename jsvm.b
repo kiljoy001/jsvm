@@ -48783,15 +48783,15 @@ strbigv(s: string): JsRead->V
 		hi = hi + limbs[3] * big 1000000000;
 	v: JsRead->V;
 	v.tag = JsRead->VBIG;
-	if(hi == big 0){
-		if(neg == 0 && lo <= big 9223372036854775807){
+	v.bigv = big 0;
+	v.g = nil;
+	if(hi == big 0 && lo <= big 9223372036854775807){
+		if(neg == 0){
 			v.bigv = lo;
 			return v;
 		}
-		if(neg != 0 && lo <= big 9223372036854775808){
-			v.bigv = -lo;
-			return v;
-		}
+		v.bigv = -lo;
+		return v;
 	}
 	v.g = wbmk(neg, lo, hi);
 	return v;
@@ -49557,8 +49557,23 @@ refget(g: ref G, fr: ref Frame, rv: JsRead->V): JsRead->V
 {
 	if(rv.tag != JsRead->VOBJ || rv.o.nkind != OK_REF)
 		return mkundef();
-	if(rv.o.refkind == 0)
-		return getg(g, rv.o.boxed);
+	if(rv.o.refkind == 0){
+		nmr := rv.o.boxed;
+		gi := find(g, nmr);
+		if(gi >= 0){
+			if(isuninit(g.vals[gi]))
+				errthrow(E_REF,
+				  "cannot access lexical declaration before initialization");
+			return g.vals[gi];
+		}
+		if(fr != nil && fr.dynenv != nil &&
+		   hasplain(fr.dynenv, nmr))
+			return getplain(fr.dynenv, nmr);
+		if(curgobj != nil &&
+		   hasprop(mkobj(curgobj), nmr, 0))
+			return gobj_get(nmr);
+		errthrow(E_REF, nmr + " is not defined");
+	}
 	if(rv.o.refkind == 3)
 		return vrefget(fr, rv.o.off);
 	if(rv.o.off >= 0 && rv.o.off < len fr.loc)
@@ -53781,15 +53796,19 @@ abseq(g: ref G, rr: ref JsRead->R, a: JsRead->V, b: JsRead->V): int
 		return tobig(a) == b.bigv;
 	}
 	if(a.tag == JsRead->VBIG && b.tag == JsRead->VSTR){
-		bv := strbigv(b.s);
-		if(bv.tag == JsRead->VUNDEF)
+		if(strbigvalid(b.s) == 0)
 			return 0;
+		bv := strbigv(b.s);
+		if((a.g != nil && a.g.w != 0) || bv.g != nil)
+			return wbcmp(bigvnorm(a), bigvnorm(bv)) == 0;
 		return a.bigv == bv.bigv;
 	}
 	if(a.tag == JsRead->VSTR && b.tag == JsRead->VBIG){
-		avb := strbigv(a.s);
-		if(avb.tag == JsRead->VUNDEF)
+		if(strbigvalid(a.s) == 0)
 			return 0;
+		avb := strbigv(a.s);
+		if((b.g != nil && b.g.w != 0) || avb.g != nil)
+			return wbcmp(bigvnorm(avb), bigvnorm(b)) == 0;
 		return avb.bigv == b.bigv;
 	}
 	if(a.tag == JsRead->VBOOL)
