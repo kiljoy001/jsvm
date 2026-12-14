@@ -5754,7 +5754,7 @@ getprop(v: JsRead->V, name: string): JsRead->V
 				typethrow("caller and arguments are not accessible");
 			return mknull();
 		}
-		if(name != "@@species"){
+		if(name != "@@species" && name != "prototype"){
 			svp := getfprop(v.f, "@@super");
 			rvp: JsRead->V;
 			rvp = mkundef();
@@ -56568,7 +56568,9 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			   !isuninit(fr.env[vi].pval))
 				errthrow(E_REF,
 					"variable already initialized");
-			vrefset(fr, vi, vv);
+			if(fr.env != nil && vi >= 0 && vi < len fr.env &&
+			   fr.env[vi] != nil)
+				fr.env[vi].pval = vv;
 		K_SET_VAR_REF =>
 			vrefset(fr, op16(fr.f.code, fr.pc), topv(fr));
 			fr.pc += 2;
