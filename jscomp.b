@@ -2819,6 +2819,7 @@ CC: adt {
 	np:	int;
 	ntmp:	int;
 	iseval:	int;
+	allowargs:	int;
 	aliasFrom: array of string;
 	aliasTo: array of string;
 	nalias: int;
@@ -6441,6 +6442,8 @@ genFunc(c: ref CC, n: ref Node): JsRead->V
 		fc.isarrow = 1;
 		isarrow = 1;
 	}
+	if(isarrow == 0 || (oldev & 16r200) != 0)
+		fc.allowargs = 1;
 	for(i := 0; i < n.n; i++)
 		addparam(fc, n.kids[i].s);
 	for(i = 0; i < n.n; i++)
@@ -6563,6 +6566,8 @@ buildfunc(c: ref CC, name: string): ref JsRead->Func
 		f.flags = f.flags | (1 << 6);	# non-arrow marker
 	if(c.iseval != 0)
 		f.flags = f.flags | (1 << 7);	# eval frame marker
+	if(c.allowargs != 0)
+		f.flags = f.flags | 16r200;
 	f.jsmode = c.strict;
 	f.nargs = c.nparam;
 	f.nvars = c.nvar;
@@ -6592,7 +6597,7 @@ buildfunc(c: ref CC, name: string): ref JsRead->Func
 				fl[c.nparam + i].flags = 16r30;
 		}
 		else if(c.iseval != 0 && c.strict == 0)
-			fl[c.nparam + i].flags = 4;
+			fl[c.nparam + i].flags = 16r100;
 	}
 	f.locals = fl;
 	f.closures = array[c.ncl] of JsRead->Closure;
@@ -6631,6 +6636,7 @@ genClassFunc(c: ref CC, mfn: ref Node, kind: int, fivar: int): JsRead->V
 	fc := ccnew(c);
 	fc.strict = 1;
 	fc.direct = c.direct;
+	fc.allowargs = 1;
 	forcePrivCaptures(fc, c);
 	fi: int;
 	if(mfn != nil){
@@ -7136,6 +7142,8 @@ compile(r: ref JsRead->R, src: string, mode: int,
 	c.strict = st;
 	c.direct = mode;
 	c.iseval = 1;
+	if((evallow & 16r200) != 0)
+		c.allowargs = 1;
 	if(st == 0){
 		forceRename = 1;
 		annexPrepare(prog);

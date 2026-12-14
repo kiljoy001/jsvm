@@ -5666,6 +5666,56 @@ proxy_get_recv(p: JsRead->V, recv: JsRead->V, name: string): JsRead->V
 	return getprop(tv, name);
 }
 
+mkargsobj(fr: ref Frame, so: int): JsRead->V
+{
+	o := ref JsRead->Obj;
+	o.nkind = OK_LIST;
+	nh := fr.argc;
+	if(nh > len fr.args)
+		nh = len fr.args;
+	if(so == 0){
+		cp := array[nh] of JsRead->V;
+		for(ci := 0; ci < nh; ci++)
+			cp[ci] = fr.args[ci];
+		o.elems = cp;
+	}else{
+		o.elems = fr.args;
+		fr.argshared = 1;
+	}
+	o.nelem = nh;
+	o.off = nh;
+	o.tstr = "@@args";
+	setplain(o, "@@nmap", mkint(nh));
+	if(arrproto != nil){
+		iv0 := getplain(arrproto, "@@iterator");
+		if(iv0.tag != JsRead->VUNDEF){
+			setplain(o, "@@iterator", iv0);
+			pfset(o, "@@iterator", P_NONENUM, 1);
+		}
+	}
+	if(objproto != nil)
+		o.proto = objproto;
+	if((fr.f.jsmode & 1) == 0 && so == 1 &&
+	   fr.f.ndef >= fr.f.nargs){
+		cv: JsRead->V;
+		cv.tag = JsRead->VFUNC;
+		cv.f = fr.f;
+		cv.env = fr.env;
+		o.pval = cv;
+		o.etype = 1;
+		setplain(o, "callee", cv);
+		pfset(o, "callee", P_NONENUM, 1);
+	}else{
+		ko := ref JsRead->Obj;
+		ko.nkind = OK_ACCESSOR;
+		ko.gfn = throwttfn;
+		ko.sfn = throwttfn;
+		setplain(o, "callee", mkobj(ko));
+		pfset(o, "callee", P_NONENUM | P_NONCONF, 1);
+	}
+	return mkobj(o);
+}
+
 getprop(v: JsRead->V, name: string): JsRead->V
 {
 	lastfield = name;
@@ -5791,7 +5841,40 @@ getprop(v: JsRead->V, name: string): JsRead->V
 			if((v.f.jsmode & 1) != 0 || (v.f.flags & 1) == 0 ||
 			   isgen(v.f) || isasync(v.f))
 				typethrow("caller and arguments are not accessible");
-			return mknull();
+			af := curfr;
+			while(af != nil && af.f != v.f)
+				af = af.caller;
+			if(af == nil)
+				return mknull();
+			if(name == "arguments"){
+				if(af.argo.tag == JsRead->VUNDEF)
+					af.argo = mkargsobj(af, 1);
+				return af.argo;
+			}
+			cf := af.caller;
+			while(cf != nil){
+				if(cf.f == nil){
+					cf = cf.caller;
+					continue;
+				}
+				if(cf.f == rootfunc)
+					return mknull();
+				if((cf.f.flags & (1 << 7)) != 0 ||
+				   cf.f.name == "<eval>"){
+					cf = cf.caller;
+					continue;
+				}
+				if((cf.f.jsmode & 1) != 0)
+					return mknull();
+				break;
+			}
+			if(cf == nil)
+				return mknull();
+			cv: JsRead->V;
+			cv.tag = JsRead->VFUNC;
+			cv.f = cf.f;
+			cv.env = cf.env;
+			return cv;
 		}
 		if(name != "@@species" && name != "prototype"){
 			svp := getfprop(v.f, "@@super");
@@ -31518,6 +31601,17 @@ dynslotconst(fr: ref Frame, idx: int): int
 	return 0;
 }
 
+dynslotimmutable(fr: ref Frame, idx: int): int
+{
+	if(fr == nil || fr.f == nil || fisqjs(fr.f) == 0)
+		return 0;
+	if(idx < fr.f.nargs)
+		return 0;
+	if(idx >= 0 && idx < len fr.f.locals)
+		return (fr.f.locals[idx].flags & 16r0f) == 4;
+	return 0;
+}
+
 dynslotset(fr: ref Frame, idx: int, v: JsRead->V)
 {
 	if(idx < fr.f.nargs){
@@ -31619,7 +31713,7 @@ dynfind(fr: ref Frame, name: string): int
 	best := -1;
 	ns := floccount(f);
 	for(i = 0; i < ns; i++){
-		if(i < len f.locals && (f.locals[i].flags & 4) != 0)
+		if(i < len f.locals && (f.locals[i].flags & 16r100) != 0)
 			continue;
 		if(evalargscope != 0 || evalrootscope != 0){
 			vis := 0;
@@ -45377,6 +45471,11 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(lk == 1){
 			if(dynslotconst(lf, li))
 				typethrow("assignment to constant variable");
+			if(dynslotimmutable(lf, li)){
+				if(dstric != 0)
+					typethrow("assignment to constant variable");
+				return v;
+			}
 			dynslotset(lf, li, v);
 		}
 		else if(lk == 2)
@@ -49407,6 +49506,8 @@ Frame: adt {
 	catchpc:	array of int;
 	dynenv:	ref JsRead->Obj;
 	evalup:	ref Frame;
+	caller:	ref Frame;
+	argo:	JsRead->V;
 };
 
 curfr: ref Frame;
@@ -54536,6 +54637,8 @@ frameinit(fr: ref Frame, f: ref JsRead->Func,
 	fr.dynenv = nil;
 	fr.evalup = pendingevalup;
 	pendingevalup = nil;
+	fr.caller = nil;
+	fr.argo.tag = JsRead->VUNDEF;
 	if((f.flags & (1 << 7)) != 0 && fr.evalup != nil)
 		evalparent = fr;
 	fr.argc = 0;
@@ -54593,6 +54696,8 @@ releaseframe(fr: ref Frame)
 	fr.argcells = nil;
 	fr.dynenv = nil;
 	fr.evalup = nil;
+	fr.caller = nil;
+	fr.argo.tag = JsRead->VUNDEF;
 	fr.gqv = nil;
 	fr.gqm = nil;
 	fr.gqp = nil;
@@ -55413,6 +55518,9 @@ reenter(fr: ref Frame, fv: JsRead->V, argv: array of JsRead->V, recv: JsRead->V)
 	if(fv.tag != JsRead->VFUNC || isgen(fv.f) || isasync(fv.f))
 		return 0;
 	nf := fv.f;
+	oldf := fr.f;
+	oldenv := fr.env;
+	oldcaller := fr.caller;
 	if(trace)
 		sys->print("reenter %s nstack%d nargs%d\n", nf.name, nf.nstack, nf.nargs);
 	fr.f = nf;
@@ -55470,6 +55578,15 @@ reenter(fr: ref Frame, fv: JsRead->V, argv: array of JsRead->V, recv: JsRead->V)
 	}
 	fr.thisv = recv;
 	curstrict = nf.jsmode & 1;
+	if(oldf != nil && (oldf != nf || oldcaller == nil ||
+	   oldcaller.f != oldf)){
+		gh := ref Frame;
+		gh.f = oldf;
+		gh.env = oldenv;
+		gh.caller = oldcaller;
+		gh.argo = mkundef();
+		fr.caller = gh;
+	}
 	return 1;
 }
 
@@ -55550,6 +55667,7 @@ runframe(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 	rv: JsRead->V;
 	old := curstrict;
 	oldfr := curfr;
+	fr.caller = oldfr;
 	curstrict = fr.f.jsmode & 1;
 	curfr = fr;
 	{
