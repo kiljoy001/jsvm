@@ -22111,6 +22111,11 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			rlr := tdunitrank(rl);
 			if(rlr == 0 || rsr > rlr)
 				errthrow(E_RANGE, "invalid largestUnit");
+			# a calendar smallest unit with an increment cannot balance
+			# through a larger calendar unit: largestUnit must be it
+			if(tdunitrank(rsmall) >= 8 && rinc != 1 && rl != rsmall)
+				errthrow(E_RANGE,
+				  "largestUnit must equal smallestUnit for a calendar rounding increment");
 			rinc = tdcheckinc(rinc, rsmall);
 			if(r2.y != big 0 || r2.mo != big 0 || r2.w != big 0 ||
 			   rsr >= 8 || rlr >= 8){
