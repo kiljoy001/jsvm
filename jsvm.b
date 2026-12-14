@@ -32940,6 +32940,23 @@ vprotoof(v: JsRead->V): ref JsRead->Obj
 	return funcproto;
 }
 
+# IsConstructor for a value (an [[IsHTMLDDA]] object is callable but not
+# a constructor, and class heritage must reject it)
+isctorv(v: JsRead->V): int
+{
+	if(v.tag == JsRead->VFUNC)
+		return isgen(v.f) == 0 && isasync(v.f) == 0;
+	if(v.tag == VNATIVE)
+		return isnatctor(v.b);
+	if(v.tag == JsRead->VOBJ){
+		if(v.o.nkind == OK_BOUND)
+			return isctorv(v.o.pval);
+		if(v.o.nkind == OK_PROXY)
+			return isctorv(v.o.pval);
+	}
+	return 0;
+}
+
 isnatctor(id: int): int
 {
 	if(id == N_OBJECT_CTOR || id == N_ARRAY_CTOR || id == N_FUNCTION ||
@@ -36910,6 +36927,11 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			if(ct.tag == JsRead->VFUNC)
 				ct.f = clonefunc(ct.f);
 			parent := popv(fr);
+			# the heritage value must be a constructor (or null)
+			if(parent.tag != JsRead->VUNDEF &&
+			   parent.tag != JsRead->VNULL &&
+			   isctorv(parent) == 0)
+				typethrow("class heritage is not a constructor");
 			po := ref JsRead->Obj;
 			po.nkind = OK_PLAIN;
 			setplain(po, "constructor", ct);
@@ -36939,6 +36961,10 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			if(ct.tag == JsRead->VFUNC)
 				ct.f = clonefunc(ct.f);
 			parent := popv(fr);
+			if(parent.tag != JsRead->VUNDEF &&
+			   parent.tag != JsRead->VNULL &&
+			   isctorv(parent) == 0)
+				typethrow("class heritage is not a constructor");
 			nmv := topv(fr);
 			cname := "";
 			if(nmv.tag == JsRead->VSTR)
