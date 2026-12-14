@@ -6734,6 +6734,21 @@ setprop(v: JsRead->V, name: string, val: JsRead->V)
 		if((name == "caller" || name == "arguments") &&
 		   ((v.f.jsmode & 1) != 0 || (v.f.flags & 1) == 0))
 			typethrow("caller and arguments are not accessible");
+		if(vfrozenstate(v) != 0 && !hasfprop(v.f, name) &&
+		   name != "name" && name != "length" &&
+		   name != "prototype"){
+			setok = 0;
+			if(curstrict != 0)
+				typethrow("object is not extensible");
+			return;
+		}
+		if(vfrozenstate(v) == 1 && name == "prototype" &&
+		   !hasfprop(v.f, name)){
+			setok = 0;
+			if(curstrict != 0)
+				typethrow("attempt to set a readonly property");
+			return;
+		}
 		if(hasfprop(v.f, name) &&
 		   (fpfget(v.f, name) & P_NONWRITE) != 0){
 			if(curstrict != 0)
@@ -6774,6 +6789,12 @@ setprop(v: JsRead->V, name: string, val: JsRead->V)
 			setok = 0;
 			if(curstrict != 0)
 				typethrow("attempt to set a readonly property");
+			return;
+		}
+		if(vfrozenstate(v) != 0 && !hasplain(np9, name)){
+			setok = 0;
+			if(curstrict != 0)
+				typethrow("object is not extensible");
 			return;
 		}
 		setplain(np9, name, val);
@@ -7135,6 +7156,12 @@ setprop(v: JsRead->V, name: string, val: JsRead->V)
 				typethrow("attempt to set a readonly property");
 			return;
 		}
+		if(!hasplain(o, name) && o.frozen != 0){
+			setok = 0;
+			if(curstrict != 0)
+				typethrow("object is not extensible");
+			return;
+		}
 		if(!hasplain(o, name) &&
 		   plainsetproto(o, v, name, val) != 0)
 			return;
@@ -7192,6 +7219,12 @@ setprop(v: JsRead->V, name: string, val: JsRead->V)
 		if(isbuiltinproto(o) && (pfget(o, name) & P_NONENUM) == 0)
 			pfset(o, name, P_USER, 1);
 	* =>
+		if(!hasplain(o, name) && o.frozen != 0){
+			setok = 0;
+			if(curstrict != 0)
+				typethrow("object is not extensible");
+			return;
+		}
 		setplain(o, name, val);
 		if(isbuiltinproto(o) && (pfget(o, name) & P_NONENUM) == 0)
 			pfset(o, name, P_USER, 1);
@@ -27914,8 +27947,14 @@ is_frozen_obj(o: ref JsRead->Obj): int
 			if(hasplain(o, holekey(i)))
 				continue;
 			ek := elemkey(i);
-			if(!hasplain(o, ek) ||
-			   (pfget(o, ek) &
+			if(!hasplain(o, ek))
+				return 0;
+			raw0 := getplain(o, ek);
+			if(raw0.tag == JsRead->VOBJ &&
+			   raw0.o.nkind == OK_ACCESSOR){
+				if((pfget(o, ek) & P_NONCONF) == 0)
+					return 0;
+			}else if((pfget(o, ek) &
 			    (P_NONCONF | P_NONWRITE)) !=
 			    (P_NONCONF | P_NONWRITE))
 				return 0;
@@ -27926,10 +27965,134 @@ is_frozen_obj(o: ref JsRead->Obj): int
 		if(len nm >= 2 && nm[0:2] == "@@" &&
 		   !(len nm >= 6 && nm[0:6] == "@@sym:"))
 			continue;
-		if((o.props[i].flags &
+		rv0 := o.props[i].val;
+		if(rv0.tag == JsRead->VOBJ &&
+		   rv0.o.nkind == OK_ACCESSOR){
+			if((o.props[i].flags & P_NONCONF) == 0)
+				return 0;
+		}else if((o.props[i].flags &
 		    (P_NONCONF | P_NONWRITE)) !=
 		    (P_NONCONF | P_NONWRITE))
 			return 0;
+	}
+	return 1;
+}
+
+vfrozenstate(v: JsRead->V): int
+{
+	if(v.tag == JsRead->VFUNC){
+		fv := getfprop(v.f, "@@frozen");
+		if(fv.tag == JsRead->VINT)
+			return fv.b;
+		return 0;
+	}
+	if(v.tag == VNATIVE){
+		if(nativeprops != nil && v.b >= 0 &&
+		   v.b < len nativeprops && nativeprops[v.b] != nil){
+			fv := getplain(nativeprops[v.b], "@@frozen");
+			if(fv.tag == JsRead->VINT)
+				return fv.b;
+		}
+		return 0;
+	}
+	if(v.tag == JsRead->VOBJ)
+		return v.o.frozen;
+	return 0;
+}
+
+vsetfrozen(v: JsRead->V, state: int)
+{
+	if(v.tag == JsRead->VFUNC){
+		cur := vfrozenstate(v);
+		if(cur == 0 || state < cur)
+			setfprop(v.f, "@@frozen", mkint(state));
+		for(i := 0; i < v.f.nprop; i++){
+			nm := v.f.props[i].name;
+			if(len nm >= 2 && nm[0:2] == "@@")
+				continue;
+			if(state == 1)
+				v.f.props[i].flags =
+					v.f.props[i].flags |
+					P_NONCONF | P_NONWRITE;
+			else if(state == 2)
+				v.f.props[i].flags =
+					v.f.props[i].flags | P_NONCONF;
+		}
+		return;
+	}
+	if(v.tag == VNATIVE){
+		np := getnatprop(v.b);
+		cur := vfrozenstate(v);
+		if(cur == 0 || state < cur)
+			setplain(np, "@@frozen", mkint(state));
+		if(nativeprops != nil && v.b >= 0 &&
+		   v.b < len nativeprops && nativeprops[v.b] != nil){
+			no := nativeprops[v.b];
+			for(i := 0; i < no.nprop; i++){
+				nm := no.props[i].name;
+				if(len nm >= 2 && nm[0:2] == "@@")
+					continue;
+				if(state == 1)
+					no.props[i].flags =
+						no.props[i].flags |
+						P_NONCONF | P_NONWRITE;
+				else if(state == 2)
+					no.props[i].flags =
+						no.props[i].flags |
+						P_NONCONF;
+			}
+		}
+	}
+}
+
+vfrozenok(v: JsRead->V, frozen: int): int
+{
+	if(vfrozenstate(v) == 0)
+		return 0;
+	if(v.tag == JsRead->VFUNC){
+		for(i := 0; i < v.f.nprop; i++){
+			nm := v.f.props[i].name;
+			if(len nm >= 2 && nm[0:2] == "@@")
+				continue;
+			rv := v.f.props[i].val;
+			if(frozen == 0){
+				if((v.f.props[i].flags &
+				   P_NONCONF) == 0)
+					return 0;
+			}else if(rv.tag == JsRead->VOBJ &&
+			   rv.o.nkind == OK_ACCESSOR){
+				if((v.f.props[i].flags &
+				   P_NONCONF) == 0)
+					return 0;
+			}else if((v.f.props[i].flags &
+			   (P_NONCONF | P_NONWRITE)) !=
+			   (P_NONCONF | P_NONWRITE))
+				return 0;
+		}
+		return 1;
+	}
+	if(v.tag == VNATIVE && nativeprops != nil && v.b >= 0 &&
+	   v.b < len nativeprops && nativeprops[v.b] != nil){
+		no := nativeprops[v.b];
+		for(i := 0; i < no.nprop; i++){
+			nm := no.props[i].name;
+			if(len nm >= 2 && nm[0:2] == "@@")
+				continue;
+			rv := no.props[i].val;
+			if(frozen == 0){
+				if((no.props[i].flags &
+				   P_NONCONF) == 0)
+					return 0;
+			}else if(rv.tag == JsRead->VOBJ &&
+			   rv.o.nkind == OK_ACCESSOR){
+				if((no.props[i].flags &
+				   P_NONCONF) == 0)
+					return 0;
+			}else if((no.props[i].flags &
+			   (P_NONCONF | P_NONWRITE)) !=
+			   (P_NONCONF | P_NONWRITE))
+				return 0;
+		}
 	}
 	return 1;
 }
@@ -33316,11 +33479,22 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		return mkbool(hasprop(argat(argv, 1), strval(argat(argv, 0)), 0));
 	if(id == N_OBJ_HASOWN){
 		ov := argat(argv, 0);
+		if(ov.tag == JsRead->VUNDEF || ov.tag == JsRead->VNULL)
+			typethrow("Cannot convert undefined or null to object");
+		if(ov.tag != JsRead->VOBJ && ov.tag != JsRead->VFUNC &&
+		   ov.tag != VNATIVE)
+			ov = mkboxprim(ov);
 		kn := propekey(argat(argv, 1));
-		if(ov.tag == JsRead->VFUNC){
-			if(kn == "length" || kn == "name" || kn == "prototype")
+		if(ov.tag == JsRead->VFUNC)
+			return mkbool(ownhas(ov, kn));
+		if(ov.tag == VNATIVE){
+			if(ownhas(ov, kn) != 0)
 				return mkbool(1);
-			if(getfprop(ov.f, kn).tag != JsRead->VUNDEF)
+			if(kn != "name" && kn != "length" &&
+			   kn != "prototype" &&
+			   (objproto == nil || !hasplain(objproto, kn)) &&
+			   (funcproto == nil || !hasplain(funcproto, kn)) &&
+			   getprop(ov, kn).tag != JsRead->VUNDEF)
 				return mkbool(1);
 			return mkbool(0);
 		}
@@ -33435,7 +33609,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(callable(tr)){
 				three := array[3] of JsRead->V;
 				three[0] = recv.o.pval;
-				three[1] = mkstr(key);
+				three[1] = trapkey(key);
 				three[2] = mkobj(dsc);
 				db := truthy(callv(g, rr, tr,
 					recv.o.gfn, three));
@@ -38794,6 +38968,18 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return mkobj(no);
 		}
 		ov := argat(argv, 0);
+		if((id == N_OBJ_PROTO || id == N_OBJ_SETPROTO) &&
+		   (ov.tag == JsRead->VUNDEF || ov.tag == JsRead->VNULL))
+			typethrow("cannot convert undefined or null to object");
+		if(id == N_OBJ_SETPROTO){
+			pv0 := argat(argv, 1);
+			if(pv0.tag != JsRead->VNULL &&
+			   pv0.tag != JsRead->VFUNC &&
+			   pv0.tag != VNATIVE &&
+			   !(pv0.tag == JsRead->VOBJ &&
+			     pv0.o.nkind != OK_SYMBOL))
+				typethrow("prototype must be an object or null");
+		}
 		if(id == N_OBJ_ASSIGN)
 			return objassignv(ov, argv);
 		if(id == N_OBJ_NAMES || id == N_OBJ_KEYITER ||
@@ -38819,7 +39005,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				ov = mkboxprim(ov);
 			else if(ov.tag == JsRead->VSTR &&
 				(id == N_OBJ_DESC || id == N_OBJ_DESCS ||
-				 id == N_OBJ_OWNNAMES))
+				 id == N_OBJ_OWNNAMES ||
+				 id == N_OBJ_PROTO))
 				ov = mkboxprim(ov);
 		}
 		if(ov.tag == JsRead->VOBJ && ov.o.nkind == OK_GLOBAL){
@@ -39151,8 +39338,12 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 						return mkobj(agfproto);
 					return mkobj(funcproto);
 				}
-				if(ov.tag == VNATIVE)
+				if(ov.tag == VNATIVE){
+					if(ov.b >= N_TYPEERROR &&
+					   ov.b <= N_URIERROR)
+						return mknative(N_ERROR);
 					return mkobj(funcproto);
+				}
 				if(ov.tag == JsRead->VUNDEF || ov.tag == JsRead->VNULL)
 					typethrow("cannot convert to object");
 				if(ov.tag == JsRead->VOBJ){
@@ -39243,13 +39434,31 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 							return mkobj(agfproto);
 						return mkobj(funcproto);
 					}
-					if(id == N_OBJ_PROTO)
+					if(id == N_OBJ_PROTO){
+						if(ov.tag == VNATIVE &&
+						   ov.b >= N_TYPEERROR &&
+						   ov.b <= N_URIERROR)
+							return mknative(N_ERROR);
 						return mkobj(funcproto);
+					}
 					if(id == N_OBJ_ISEXT)
-						return mkbool(1);
-					if(id == N_OBJ_ISFROZEN ||
-					   id == N_OBJ_ISSEALED)
-						return mkbool(0);
+						return mkbool(vfrozenstate(ov) == 0);
+					if(id == N_OBJ_ISFROZEN)
+						return mkbool(vfrozenok(ov, 1));
+					if(id == N_OBJ_ISSEALED)
+						return mkbool(vfrozenok(ov, 0));
+					if(id == N_OBJ_FREEZE){
+						vsetfrozen(ov, 1);
+						return ov;
+					}
+					if(id == N_OBJ_SEAL){
+						vsetfrozen(ov, 2);
+						return ov;
+					}
+					if(id == N_OBJ_PREVENT){
+						vsetfrozen(ov, 3);
+						return ov;
+					}
 					return ov;
 				}
 				if(id == N_OBJ_NAMES || id == N_OBJ_KEYITER ||
@@ -39898,19 +40107,32 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		}
 		if(id == N_OBJ_FREEZE || id == N_OBJ_SEAL || id == N_OBJ_PREVENT){
 			if(ov.tag == JsRead->VOBJ && ov.o.nkind == OK_PROXY){
-				if(!truthy(proxy_prevent(ov)))
-					typethrow("cannot prevent extensions");
-				if(id != N_OBJ_PREVENT)
-					vo := ov.o.pval;
+				if(id == N_OBJ_PREVENT){
+					if(!truthy(proxy_prevent(ov)))
+						typethrow("cannot prevent extensions");
+					return ov;
+				}
+				frz := 0;
+				if(id == N_OBJ_FREEZE)
+					frz = 1;
+				if(proxy_setintegrity(ov, frz) == 0)
+					typethrow("cannot set integrity level");
 				return ov;
 			}
 			if(ov.tag == JsRead->VOBJ){
 				fo := ov.o;
 				j: int;
 				if(fo.nkind == OK_LIST && fo.takind != 0 &&
-				   id != N_OBJ_PREVENT && talen(fo) > 0){
-					fo.frozen = 3;
-					typethrow("Cannot seal or freeze a non-empty typed array");
+				   id != N_OBJ_PREVENT){
+					badta := talen(fo) > 0;
+					if(fo.pval.tag == JsRead->VOBJ &&
+					   fo.pval.o.nkind == OK_ABUF &&
+					   fo.pval.o.refkind != 0)
+						badta = 1;
+					if(badta != 0){
+						fo.frozen = 3;
+						typethrow("Cannot seal or freeze a non-empty typed array");
+					}
 				}
 				if(id == N_OBJ_FREEZE)
 					fo.frozen = 1;
@@ -39949,10 +40171,16 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				return proxy_isext(ov);
 			return mkbool(o.frozen == 0);
 		}
-		if(id == N_OBJ_ISFROZEN)
+		if(id == N_OBJ_ISFROZEN){
+			if(o.nkind == OK_PROXY)
+				return mkbool(proxy_testintegrity(ov, 1));
 			return mkbool(is_frozen_obj(o));
-		if(id == N_OBJ_ISSEALED)
+		}
+		if(id == N_OBJ_ISSEALED){
+			if(o.nkind == OK_PROXY)
+				return mkbool(proxy_testintegrity(ov, 0));
 			return mkbool(is_sealed_obj(o));
+		}
 		if(id == N_OBJ_ASSIGN){
 			if(argv == nil)
 				return ov;
@@ -46240,7 +46468,7 @@ proxy_define(ov: JsRead->V, key: string, dsc: ref JsRead->Obj,
 	}
 	three := array[3] of JsRead->V;
 	three[0] = ov.o.pval;
-	three[1] = mkstr(key);
+	three[1] = trapkey(key);
 	three[2] = dobj;
 	if(!truthy(callv(curg, currr, tr, ov.o.gfn, three))){
 		defok = 0;
@@ -46333,6 +46561,56 @@ proxy_prevent(ov: JsRead->V): JsRead->V
 	if(tv.tag == JsRead->VOBJ)
 		tv.o.frozen = 3;
 	return mkbool(1);
+}
+
+proxy_setintegrity(ov: JsRead->V, frozen: int): int
+{
+	if(!truthy(proxy_prevent(ov)))
+		return 0;
+	keys := ownkeysv(ov);
+	for(i := 0; i < keys.nelem; i++){
+		kn := propekey(keys.elems[i]);
+		dp := ref JsRead->Obj;
+		dp.nkind = OK_PLAIN;
+		setplain(dp, "configurable", mkbool(0));
+		if(frozen != 0){
+			dsc := proxy_desc(ov, kn);
+			if(dsc.tag == JsRead->VUNDEF)
+				continue;
+			if(!(hasplain(dsc.o, "get") ||
+			     hasplain(dsc.o, "set")))
+				setplain(dp, "writable", mkbool(0));
+		}
+		defok = 1;
+		proxy_define(ov, kn, dp, mkobj(dp));
+		if(defok == 0)
+			return 0;
+	}
+	return 1;
+}
+
+proxy_testintegrity(ov: JsRead->V, frozen: int): int
+{
+	if(truthy(proxy_isext(ov)))
+		return 0;
+	keys := ownkeysv(ov);
+	for(i := 0; i < keys.nelem; i++){
+		kn := propekey(keys.elems[i]);
+		dsc := proxy_desc(ov, kn);
+		if(dsc.tag == JsRead->VUNDEF)
+			continue;
+		if(hasplain(dsc.o, "configurable") &&
+		   truthy(getplain(dsc.o, "configurable")))
+			return 0;
+		if(frozen != 0){
+			isacc := hasplain(dsc.o, "get") ||
+				hasplain(dsc.o, "set");
+			if(!isacc && hasplain(dsc.o, "writable") &&
+			   truthy(getplain(dsc.o, "writable")))
+				return 0;
+		}
+	}
+	return 1;
 }
 
 proxy_setproto(ov: JsRead->V, pv: JsRead->V): JsRead->V
