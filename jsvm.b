@@ -35617,7 +35617,12 @@ vrefget(fr: ref Frame, i: int): JsRead->V
 {
 	if(fr.env == nil || i < 0 || i >= len fr.env || fr.env[i] == nil)
 		return mkundef();
-	return fr.env[i].pval;
+	v := fr.env[i].pval;
+	# a captured lexical binding read before its initializer runs
+	if(isuninit(v))
+		errthrow(E_REF,
+		  "cannot access lexical declaration before initialization");
+	return v;
 }
 
 vrefset(fr: ref Frame, i: int, v: JsRead->V)
