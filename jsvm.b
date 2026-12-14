@@ -32653,6 +32653,7 @@ op32(b: array of byte, p: int): int
 G: adt {
 	names:	array of string;
 	vals:	array of JsRead->V;
+	lexw:	array of int;		# 0 var, 1 let, 2 const
 	n:	int;
 };
 
@@ -32674,17 +32675,32 @@ setg(g: ref G, name: string, v: JsRead->V)
 	if(g.n >= len g.names){
 		nn := array[len g.names * 2] of string;
 		nv := array[len g.names * 2] of JsRead->V;
+		nw := array[len g.names * 2] of int;
 		for(j := 0; j < g.n; j++){
 			nn[j] = g.names[j];
 			nv[j] = g.vals[j];
+			if(g.lexw != nil)
+				nw[j] = g.lexw[j];
 		}
 		g.names = nn;
 		g.vals = nv;
+		g.lexw = nw;
 	}
 	g.names[g.n] = name;
 	g.vals[g.n] = v;
+	if(g.lexw != nil && g.n < len g.lexw)
+		g.lexw[g.n] = 0;
 	g.n++;
 	gggen++;
+}
+
+# assignment to a global binding: a const lexical binding is not writable
+gsetchk(g: ref G, name: string, v: JsRead->V)
+{
+	i := find(g, name);
+	if(i >= 0 && g.lexw != nil && i < len g.lexw && g.lexw[i] == 2)
+		typethrow("assignment to constant variable");
+	setg(g, name, v);
 }
 
 getg(g: ref G, name: string): JsRead->V
@@ -33152,7 +33168,7 @@ refset(g: ref G, fr: ref Frame, rv: JsRead->V, val: JsRead->V)
 	if(rv.tag != JsRead->VOBJ || rv.o.nkind != OK_REF)
 		return;
 	if(rv.o.refkind == 0)
-		setg(g, rv.o.boxed, val);
+		gsetchk(g, rv.o.boxed, val);
 	else if(rv.o.refkind == 3)
 		vrefset(fr, rv.o.off, val);
 	else if(rv.o.off >= 0 && rv.o.off < len fr.loc)
@@ -36818,6 +36834,15 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 					setg(g, nm, mkobj(uninitv));
 				else
 					setg(g, nm, mkundef());
+				gv2 := find(g, nm);
+				if(gv2 >= 0 && g.lexw != nil &&
+				   gv2 < len g.lexw){
+					g.lexw[gv2] = 0;
+					if((fl & 128) != 0)
+						g.lexw[gv2] = 2;
+					if((fl & 2) != 0)
+						g.lexw[gv2] = 1;
+				}
 			}
 		K_CHECK_DEFINE_VAR =>
 			fr.pc += 5;
@@ -36856,22 +36881,30 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			a := op32(fr.f.code, fr.pc);
 			fr.pc += 4;
 			nv := popv(fr);
+			chk := kind[op] == K_PUT_VAR;
 			gi := -1;
 			if(a >= 0 && a < GCMAX && gcagen[a] == gggen)
 				gi = gcaslot[a];
 			if(gi >= 0 && gi < g.n){
+				if(chk && g.lexw != nil && gi < len g.lexw &&
+				   g.lexw[gi] == 2)
+					typethrow("assignment to constant variable");
 				g.vals[gi] = nv;
 			}else{
 				nm := resolveatom(rr, a);
 				if(curgobj != nil && curgobj.frozen != 0 &&
 				   find(g, nm) < 0)
 					typethrow("Cannot add a global variable");
+				existed := find(g, nm) >= 0;
+				if(chk)
+					gsetchk(g, nm, nv);
+				else
+					setg(g, nm, nv);
 				# sloppy assignment to an unresolvable reference
 				# creates a configurable global property
-				if(curgobj != nil && find(g, nm) < 0)
+				if(existed == 0 && curgobj != nil)
 					setplain(curgobj, "@@imp:" + nm,
 						mkbool(1));
-				setg(g, nm, nv);
 				gi = find(g, nm);
 				if(gi >= 0 && a >= 0 && a < GCMAX){
 					gcaslot[a] = gi;
@@ -36902,7 +36935,7 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				throwval = mkerr(E_REF, nm + " is not defined");
 				raise "js: throw";
 			}
-			setg(g, nm, nv);
+			gsetchk(g, nm, nv);
 		K_GET_LOC0 or K_GET_LOC1 or K_GET_LOC2 or K_GET_LOC3 =>
 			pushv(fr, locget(fr, kind[op] - K_GET_LOC0));
 		K_PUT_LOC0 or K_PUT_LOC1 or K_PUT_LOC2 or K_PUT_LOC3 =>
@@ -39110,6 +39143,7 @@ if(root.tag != JsRead->VFUNC){
 	g := ref G;
 	g.names = array[64] of string;
 	g.vals = array[64] of JsRead->V;
+	g.lexw = array[64] of int;
 	curg = g;
 	setg(g, "setTimeout", mknative(N_TIMER));
 	setg(g, "print", mknative(N_PRINT));
