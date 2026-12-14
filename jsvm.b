@@ -35434,8 +35434,8 @@ arith(g: ref G, rr: ref JsRead->R, k: int, a: JsRead->V, b: JsRead->V): JsRead->
 				ag = wbfrombig(a.bigv);
 			if(bg == nil || bg.w == 0)
 				bg = wbfrombig(b.bigv);
-			if(ag.limbs[0] == big 0 && ag.limbs[1] == big 0)
-				return wbv(wbmk(0, big 0, big 0));
+			if(bg.limbs[0] == big 0 && bg.limbs[1] == big 0)
+				errthrow(E_RANGE, "Division by zero");
 			(qg, rg) := wbdivmod(ag, bg);
 			qn := 0;
 			if(ag.neg != bg.neg)
