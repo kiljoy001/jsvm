@@ -23760,6 +23760,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 	}
 	if(id == N_BIGINT_CTOR){
 		x := argat(argv, 0);
+		# ToBigInt: ToPrimitive with hint number first
+		if(x.tag == JsRead->VOBJ || x.tag == JsRead->VFUNC)
+			x = toprim(g, rr, x, "number");
 		if(x.tag == JsRead->VREAL){
 			z := x.r;
 			if(isnanx(z) || isinfx(z) ||
@@ -23776,10 +23779,67 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		typethrow("Cannot convert to BigInt");
 	}
 	if(id == N_BIGINT_ASINT || id == N_BIGINT_ASUINT){
-		bits := int numval(toprim(g, rr, argat(argv, 0), "number"));
-		x := tobig(argat(argv, 1));
-		if(bits <= 0 || bits > 64)
+		# ToIndex(bits): ToNumber, truncate, reject non-finite/negative
+		bv := argat(argv, 0);
+		if(bv.tag == JsRead->VBIG)
+			typethrow("Cannot convert a BigInt to a number");
+		if(bv.tag == JsRead->VOBJ && bv.o.nkind == OK_SYMBOL)
+			typethrow("Cannot convert a Symbol to a number");
+		z := numval(toprim(g, rr, bv, "number"));
+		bits: int;
+		bits = 0;
+		if(isinfx(z))
+			errthrow(E_RANGE, "Invalid index");
+		if(!isnanx(z)){
+			bits = trealint(z);
+			if(bits < 0 || real bits > 9007199254740991.0)
+				errthrow(E_RANGE, "Invalid index");
+		}
+		# ToBigInt(value)
+		xv := argat(argv, 1);
+		if(xv.tag == JsRead->VOBJ || xv.tag == JsRead->VFUNC){
+			xv = toprim(g, rr, xv, "number");
+		}
+		xw: ref JsRead->Big;
+		xw = nil;
+		x: big;
+		x = big 0;
+		if(xv.tag == JsRead->VBIG){
+			if(xv.g != nil && xv.g.w != 0)
+				xw = xv.g;
+			else
+				x = xv.bigv;
+		}else if(xv.tag == JsRead->VSTR)
+			x = strbig(xv.s);
+		else if(xv.tag == JsRead->VBOOL)
+			x = big xv.b;
+		else
+			typethrow("Cannot convert to a BigInt");
+		if(bits <= 0)
 			return mkbig(big 0);
+		if(xw != nil){
+			# reduce a wide value modulo 2^bits in wide arithmetic
+			if(bits > 120)
+				return wbv(xw);
+			mod := wbmk(0, big 1, big 0);
+			for(i := 0; i < bits; i++)
+				mod = wbmul2(mod);
+			(q2, r2) := wbdivmod(xw, mod);
+			r2.neg = xw.neg;
+			if(r2.neg != 0 &&
+			   (r2.limbs[0] != big 0 || r2.limbs[1] != big 0))
+				r2 = wbadd(mod, r2, 1);
+			r2.neg = 0;
+			if(id == N_BIGINT_ASINT){
+				half := wbdiv2(mod);
+				if(wbcmpmag(r2, half) >= 0)
+					r2 = wbadd(r2, mod, 1);
+			}
+			return wbv(wbnorm(r2));
+		}
+		if(bits > 64){
+			return mkbig(x);
+		}
 		if(id == N_BIGINT_ASINT){
 			m := big 1 << bits;
 			x = x % m;
