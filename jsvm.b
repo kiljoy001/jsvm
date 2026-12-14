@@ -49273,7 +49273,12 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				nm := resolveatom(rr, a);
 				gi = find(g, nm);
 				if(gi < 0){
-					if(curgobj != nil &&
+					if(curfr != nil &&
+					   curfr.dynenv != nil &&
+					   hasplain(curfr.dynenv, nm))
+						pushv(fr,
+						  getplain(curfr.dynenv, nm));
+					else if(curgobj != nil &&
 					   hasprop(mkobj(curgobj), nm, 0))
 						pushv(fr, gobj_get(nm));
 					else{
@@ -49325,7 +49330,11 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 					g.vals[gi] = nv;
 			}else{
 				nm := resolveatom(rr, a);
-				if(find(g, nm) < 0 && curgobj != nil &&
+				if(find(g, nm) < 0 &&
+				   curfr != nil && curfr.dynenv != nil &&
+				   hasplain(curfr.dynenv, nm))
+					setplain(curfr.dynenv, nm, nv);
+				else if(find(g, nm) < 0 && curgobj != nil &&
 				   hasprop(mkobj(curgobj), nm, 0)){
 					setok = 1;
 					setprop(mkobj(curgobj), nm, nv);
@@ -49670,6 +49679,9 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			guv: JsRead->V;
 			if(find(g, nm) >= 0)
 				guv = getg(g, nm);
+			else if(curfr != nil && curfr.dynenv != nil &&
+			   hasplain(curfr.dynenv, nm))
+				guv = getplain(curfr.dynenv, nm);
 			else if(curgobj != nil &&
 			   hasprop(mkobj(curgobj), nm, 0))
 				guv = gobj_get(nm);

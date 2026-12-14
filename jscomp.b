@@ -3257,7 +3257,10 @@ genUnary(c: ref CC, n: ref Node)
 				emitopatom(c, "get_var", atomid(rc, "__dyntypeof"));
 				pushstr(c, n.a.s);
 				emitop(c, "call1");
-			}else
+			}else if(k == 0)
+				emitopatom(c, "get_var_undef",
+					atomid(rc, n.a.s));
+			else
 				loadName(c, n.a.s);
 		}else
 			genExpr(c, n.a);
