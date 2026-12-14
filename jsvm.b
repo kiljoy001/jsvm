@@ -1942,6 +1942,7 @@ propflags(o: ref JsRead->Obj, name: string): int
 P_NONENUM: con 1;
 P_NONWRITE: con 2;
 P_NONCONF: con 4;
+P_USER: con 8;
 
 pfget(o: ref JsRead->Obj, name: string): int
 {
@@ -2421,16 +2422,23 @@ defpropobj(o: ref JsRead->Obj, key: string, desc: ref JsRead->Obj): int
 			if((lfl & P_NONWRITE) != 0 && n != o.nelem)
 				typethrow("Cannot redefine property");
 			if(n < o.nelem){
-				for(k := n; k < o.nelem; k++){
+				stop := n;
+				for(k := o.nelem - 1; k >= n; k--){
 					ek := elemkey(k);
 					if(hasplain(o, ek) &&
-					   (pfget(o, ek) & P_NONCONF) != 0)
-						typethrow("Cannot redefine property");
+					   (pfget(o, ek) & P_NONCONF) != 0){
+						stop = k + 1;
+						break;
+					}
 				}
-				o.nelem = n;
-				drop_elemprops(o, n);
-			}else
+				o.nelem = stop;
+				drop_elemprops(o, stop);
+				if(stop > n)
+					typethrow("Cannot redefine property");
+			}else{
+				addhole(o, o.nelem, n);
 				ensure_len(o, n);
+			}
 		}
 		if(hasw){
 			if(truthy(dget(desc, "writable")))
@@ -2458,7 +2466,7 @@ defpropobj(o: ref JsRead->Obj, key: string, desc: ref JsRead->Obj): int
 			   o.pval.o.nkind == OK_ABUF &&
 			   o.pval.o.tstr == "detached")
 				return 0;
-			if(ai >= o.nelem)
+			if(ai >= talen(o))
 				return 0;
 			if(hasc && !truthy(dget(desc, "configurable")))
 				return 0;
@@ -2511,7 +2519,8 @@ defpropobj(o: ref JsRead->Obj, key: string, desc: ref JsRead->Obj): int
 					typethrow("Cannot define property");
 			}
 			if((hasd || impl) && (oldflags & P_NONCONF) != 0){
-				if(oldacc != (hasget || hasset))
+				if((hasget || hasset || hasval || hasw) &&
+				   oldacc != (hasget || hasset))
 					typethrow("Cannot redefine property");
 				if(oldacc && hasget &&
 				   !sameval(oldval.o.gfn, gv))
@@ -2601,11 +2610,6 @@ defpropobj(o: ref JsRead->Obj, key: string, desc: ref JsRead->Obj): int
 		bi := arrayname(key);
 		if(key == "length" || (bi >= 0 && bi < len o.pval.s))
 			typethrow("Cannot redefine property");
-		exists := hasplain(o, key);
-		if(!exists && o.frozen != 0)
-			typethrow("Cannot define property");
-		setplain(o, key, dget(desc, "value"));
-		return 1;
 	}
 	exists := hasplain(o, key);
 	if(!exists && o.frozen != 0){
@@ -2619,7 +2623,8 @@ defpropobj(o: ref JsRead->Obj, key: string, desc: ref JsRead->Obj): int
 	oldval := getplain(o, key);
 	oldacc := oldval.tag == JsRead->VOBJ && oldval.o.nkind == OK_ACCESSOR;
 	if(exists && (oldflags & P_NONCONF) != 0){
-		if(oldacc != (hasget || hasset))
+		if((hasget || hasset || hasval || hasw) &&
+		   oldacc != (hasget || hasset))
 			typethrow("Cannot redefine property");
 		if(oldacc && hasget &&
 		   !sameval(oldval.o.gfn, gv))
@@ -2693,6 +2698,8 @@ defpropobj(o: ref JsRead->Obj, key: string, desc: ref JsRead->Obj): int
 		else
 			flags = flags | P_NONCONF;
 	}
+	if(isbuiltinproto(o) && (flags & P_NONENUM) == 0)
+		flags = flags | P_USER;
 	pfset(o, key, 7, 0);
 	for(i := 0; i < o.nprop; i++)
 		if(o.props[i].name == key){
@@ -4820,12 +4827,40 @@ ta_set_recv(t: ref JsRead->Obj, name: string, val: JsRead->V,
 	return define_receiver(recv, name, val);
 }
 
+implicitproto(o: ref JsRead->Obj): ref JsRead->Obj
+{
+	if(o.proto != nil)
+		return o.proto;
+	case o.nkind {
+	OK_LIST => if(arrproto != nil) return arrproto;
+	OK_DATE => if(dateproto != nil) return dateproto;
+	OK_REGEX => if(regexproto != nil) return regexproto;
+	OK_ITER => if(iterproto != nil) return iterproto;
+	OK_DVIEW => if(dvproto != nil) return dvproto;
+	OK_ABUF => if(abufproto != nil) return abufproto;
+	OK_SYMBOL => if(symproto != nil) return symproto;
+	OK_MAP => if(mapproto != nil) return mapproto;
+	OK_SET => if(setproto != nil) return setproto;
+	OK_PROMISE => if(promiseproto != nil) return promiseproto;
+	OK_BOUND => if(funcproto != nil) return funcproto;
+	OK_BOX =>
+		if(o.pval.tag == JsRead->VSTR && strproto != nil)
+			return strproto;
+		if((o.pval.tag == JsRead->VINT ||
+		    o.pval.tag == JsRead->VREAL) && numproto != nil)
+			return numproto;
+		if(o.pval.tag == JsRead->VBOOL && boolproto != nil)
+			return boolproto;
+	}
+	if(o != objproto && objproto != nil)
+		return objproto;
+	return nil;
+}
+
 plainsetproto(o: ref JsRead->Obj, v: JsRead->V, name: string,
 	val: JsRead->V): int
 {
-	q := o.proto;
-	if(q == nil && objproto != nil && o != objproto)
-		q = objproto;
+	q := implicitproto(o);
 	tried := 0;
 	for(depth := 0; depth < 32 && q != nil; depth++){
 		pp := getplain(q, name);
@@ -4868,6 +4903,29 @@ setprop(v: JsRead->V, name: string, val: JsRead->V)
 		return;
 	}
 	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_GLOBAL){
+		if(curgobj != nil && hasplain(curgobj, name)){
+			pvg := getplain(curgobj, name);
+			if(pvg.tag == JsRead->VOBJ &&
+			   pvg.o.nkind == OK_ACCESSOR){
+				svg := pvg.o.sfn;
+				if(svg.tag == JsRead->VFUNC ||
+				   svg.tag == VNATIVE)
+					callv(curg, currr, svg, v,
+						array[1] of {* => val});
+				else{
+					setok = 0;
+					if(curstrict != 0)
+						typethrow("property has no setter");
+				}
+				return;
+			}
+			if((pfget(curgobj, name) & P_NONWRITE) != 0){
+				setok = 0;
+				if(curstrict != 0)
+					typethrow("attempt to set a readonly property");
+				return;
+			}
+		}
 		setg(curg, name, val);
 		return;
 	}
@@ -5017,10 +5075,16 @@ setprop(v: JsRead->V, name: string, val: JsRead->V)
 				qb = qb.proto;
 			}
 		}
+		if(!hasplain(o, name) &&
+		   plainsetproto(o, v, name, val) != 0)
+			return;
 		setplain(o, name, val);
 		return;
 	}
 	if(o.nkind == OK_BOUND){
+		if(!hasplain(o, name) &&
+		   plainsetproto(o, v, name, val) != 0)
+			return;
 		if(name == "name" || name == "length"){
 			if(curstrict != 0)
 				typethrow("attempt to set a readonly property");
@@ -5232,6 +5296,11 @@ setprop(v: JsRead->V, name: string, val: JsRead->V)
 			return;
 		}
 		setplain(o, name, val);
+	OK_DATE =>
+		if(!hasplain(o, name) &&
+		   plainsetproto(o, v, name, val) != 0)
+			return;
+		setplain(o, name, val);
 	OK_REGEX =>
 		pv := getplain(o, name);
 		if(pv.tag == JsRead->VOBJ && pv.o.nkind == OK_ACCESSOR){
@@ -5301,8 +5370,12 @@ setprop(v: JsRead->V, name: string, val: JsRead->V)
 		   plainsetproto(o, v, name, val) != 0)
 			return;
 		setplain(o, name, val);
+		if(isbuiltinproto(o) && (pfget(o, name) & P_NONENUM) == 0)
+			pfset(o, name, P_USER, 1);
 	* =>
 		setplain(o, name, val);
+		if(isbuiltinproto(o) && (pfget(o, name) & P_NONENUM) == 0)
+			pfset(o, name, P_USER, 1);
 	}
 }
 
@@ -33518,6 +33591,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			raw := getplain(o, kn);
 			fl := propflags(o, kn);
 			if(len kn >= 2 && kn[0:2] == "@@" &&
+			   hasplain(o, kn) &&
 			   !(raw.tag == JsRead->VOBJ &&
 			     raw.o.nkind == OK_ACCESSOR)){
 				setplain(d, "value", getprop(ov, kn));
@@ -38896,8 +38970,10 @@ collect_forin(v: JsRead->V, out: ref JsRead->Obj, depth: int)
 			if((v.o.props[i].flags & 1) == 0)
 				listpush(out, mkstr(nm));
 		}
-		if(v.o.proto != nil && !isbuiltinproto(v.o.proto))
+		if(v.o.proto != nil)
 			collect_forin(mkobj(v.o.proto), out, depth + 1);
+		else if(arrproto != nil)
+			collect_forin(mkobj(arrproto), out, depth + 1);
 		return;
 	}
 	if(v.tag == JsRead->VSTR){
@@ -38917,20 +38993,19 @@ collect_forin(v: JsRead->V, out: ref JsRead->Obj, depth: int)
 			if((v.o.props[i].flags & 1) == 0)
 				listpush(out, mkstr(nm));
 		}
-		if(v.o.proto != nil && !isbuiltinproto(v.o.proto))
-			collect_forin(mkobj(v.o.proto), out, depth + 1);
+		pp2 := implicitproto(v.o);
+		if(pp2 != nil)
+			collect_forin(mkobj(pp2), out, depth + 1);
 		return;
 	}
 	if(v.tag == JsRead->VOBJ){
-		if(v.o.nkind != OK_PLAIN){
-			if(v.o.proto != nil && !isbuiltinproto(v.o.proto))
-				collect_forin(mkobj(v.o.proto), out, depth + 1);
-			return;
-		}
-		for(i = 0; i < v.o.nprop; i++){
+		builtinP := isbuiltinproto(v.o);
+		for(i := 0; i < v.o.nprop; i++){
 			skip := 0;
 			nm := v.o.props[i].name;
 			if((v.o.props[i].flags & 1) != 0 || (len nm >= 2 && nm[0:2] == "@@"))
+				skip = 1;
+			if(builtinP != 0 && (v.o.props[i].flags & P_USER) == 0)
 				skip = 1;
 			for(j := 0; j < out.nelem; j++)
 				if(strval(out.elems[j]) == nm)
@@ -38938,8 +39013,9 @@ collect_forin(v: JsRead->V, out: ref JsRead->Obj, depth: int)
 			if(!skip)
 				listpush(out, mkstr(nm));
 		}
-		if(v.o.proto != nil && !isbuiltinproto(v.o.proto))
-			collect_forin(mkobj(v.o.proto), out, depth + 1);
+		pp4 := implicitproto(v.o);
+		if(pp4 != nil)
+			collect_forin(mkobj(pp4), out, depth + 1);
 	}
 }
 
