@@ -10591,6 +10591,10 @@ tdgetfield(v: JsRead->V, id: int): JsRead->V
 	}
 	days := daysfrom(o.ty, o.tm, o.td);
 	caln := tdcalv(o);
+	# only the ISO calendar has a week numbering system
+	if((id == N_TD_G_DAYSINWEEK || id == N_TD_G_YEAROFWEEK ||
+	    id == N_TD_G_WEEKOFYEAR) && caln != "iso8601")
+		return mkundef();
 	cy := tddispyear(caln, o.ty); cm := o.tm; cd := o.td;
 	if(tdcalreal(caln) == 1)
 		(cy, cm, cd) = tdi2c(caln, o.ty, o.tm, o.td);
@@ -20706,6 +20710,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				errthrow(E_RANGE, "invalid largestUnit");
 			if(su != "" && su != "year" && su != "month")
 				errthrow(E_RANGE, "invalid smallestUnit");
+			if(lu != "auto" && su != "" &&
+			   tdunitrank(su) > tdunitrank(lu))
+				errthrow(E_RANGE, "smallestUnit is larger than largestUnit");
 			pa := tdnew(TD_PDATE);
 			pa.ty = a.ty; pa.tm = a.tm; pa.td = a.td;
 			pa.boxed = calm;
@@ -22637,6 +22644,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				kb := ob.ty * 12 + ob.tm;
 				if(ka < kb) return mkint(-1);
 				if(ka > kb) return mkint(1);
+				# the reference day breaks the tie
+				if(oa.td < ob.td) return mkint(-1);
+				if(oa.td > ob.td) return mkint(1);
 				return mkint(0);
 			}
 			if(tc == TD_PMD){
@@ -30345,9 +30355,14 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					   (P_NONCONF | P_NONWRITE))
 						typethrow("Cannot redefine property");
 					o.elems[i] = sv.elems[i];
+					# a sealed array keeps its elements as plain
+					# properties: keep the shadowing entry in step
+					if(hasplain(o, ek))
+						setplain(o, ek, sv.elems[i]);
 					delprop(mkobj(o), mkstr(holekey(i)));
 				}else{
 					o.elems[i] = mkundef();
+					delprop(mkobj(o), mkstr(elemkey(i)));
 					setplain(o, holekey(i), mkbool(1));
 				}
 			}
