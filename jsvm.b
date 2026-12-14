@@ -21198,12 +21198,401 @@ intlboolopt(o: ref JsRead->Obj, name: string, def: int): int
 	return def;
 }
 
+intl_allalpha(s: string): int
+{
+	if(len s == 0)
+		return 0;
+	for(i := 0; i < len s; i++){
+		c := int s[i];
+		if(!((c >= 'a' && c <= 'z') ||
+		     (c >= 'A' && c <= 'Z')))
+			return 0;
+	}
+	return 1;
+}
+
+intl_allalnum(s: string): int
+{
+	if(len s == 0)
+		return 0;
+	for(i := 0; i < len s; i++){
+		c := int s[i];
+		if(!((c >= 'a' && c <= 'z') ||
+		     (c >= 'A' && c <= 'Z') ||
+		     (c >= '0' && c <= '9')))
+			return 0;
+	}
+	return 1;
+}
+
+intl_isregion(s: string): int
+{
+	if(len s == 2)
+		return intl_allalpha(s);
+	if(len s == 3){
+		for(i := 0; i < 3; i++)
+			if(s[i] < '0' || s[i] > '9')
+				return 0;
+		return 1;
+	}
+	return 0;
+}
+
+intl_title(s: string): string
+{
+	if(len s == 0)
+		return s;
+	return strupper(s[0:1]) + strlower(s[1:]);
+}
+
+intl_lang_alias(lang: string): (string, string, string)
+{
+	if(lang == "cmn")
+		return ("zh", "", "");
+	if(lang == "mo")
+		return ("ro", "", "");
+	if(lang == "aar")
+		return ("aa", "", "");
+	if(lang == "heb")
+		return ("he", "", "");
+	if(lang == "ces")
+		return ("cs", "", "");
+	if(lang == "ji")
+		return ("yi", "", "");
+	if(lang == "in")
+		return ("id", "", "");
+	if(lang == "iw")
+		return ("he", "", "");
+	if(lang == "jw")
+		return ("jv", "", "");
+	if(lang == "sh")
+		return ("sr", "Latn", "");
+	if(lang == "cnr")
+		return ("sr", "", "ME");
+	return (lang, "", "");
+}
+
+intl_region_alias(reg: string, lang: string, script: string): string
+{
+	r := strupper(reg);
+	if(r == "DD")
+		return "DE";
+	if(r == "SU" || r == "810"){
+		if(lang == "hy" || (lang == "und" && script == "Armn"))
+			return "AM";
+		return "RU";
+	}
+	if(r == "CS")
+		return "RS";
+	if(r == "NT")
+		return "SA";
+	return r;
+}
+
+intl_subdiv_alias(v: string): string
+{
+	if(v == "no23") return "no50";
+	if(v == "cn11") return "cnbj";
+	if(v == "cz10a") return "cz110";
+	if(v == "fra" || v == "frg") return "frges";
+	if(v == "lud") return "lucl";
+	return v;
+}
+
+intl_u_type_alias(key: string, t: string): string
+{
+	if(key == "ca"){
+		if(t == "ethiopic-amete-alem") return "ethioaa";
+		if(t == "islamicc") return "islamic-civil";
+	}else if(key == "ks"){
+		if(t == "primary") return "level1";
+		if(t == "tertiary") return "level3";
+	}else if(key == "ms"){
+		if(t == "imperial") return "uksystem";
+	}else if(key == "tz"){
+		if(t == "cnckg") return "cnsha";
+		if(t == "eire") return "iedub";
+		if(t == "est") return "papty";
+		if(t == "gmt0") return "gmt";
+		if(t == "uct" || t == "zulu") return "utc";
+	}else if(key == "rg" || key == "sd")
+		return intl_subdiv_alias(t);
+	return t;
+}
+
+intl_isboolkey(key: string): int
+{
+	return key == "kb" || key == "kc" || key == "kh" ||
+		key == "kk" || key == "kn";
+}
+
+intl_t_type_alias(key: string, t: string): string
+{
+	if(key == "m0" && t == "names")
+		return "prprname";
+	return t;
+}
+
+intl_canon_u(arr: array of string, n: int, i0: int): (string, int, int)
+{
+	i: int;
+	na: int;
+	nkw: int;
+	have: int;
+	nt: int;
+	ntypes: int;
+	ti: int;
+	key: string;
+	kstr: string;
+	lp: string;
+	p: string;
+	p3: string;
+	tv: string;
+	out: string;
+	attrs := array[n + 2] of string;
+	kws := array[n + 2] of string;
+	types := array[n + 2] of string;
+	i = i0;
+	na = 0;
+	nkw = 0;
+	have = 0;
+	while(i < n){
+		p = arr[i];
+		if(len p == 1)
+			break;
+		lp = strlower(p);
+		if(len lp < 2 || len lp > 8)
+			return ("", i, 0);
+		if(na == 0 && nkw == 0 && len lp >= 3){
+			attrs[na++] = lp;
+			have = 1;
+			i++;
+			continue;
+		}
+		if(len lp != 2 || !intl_allalpha(lp[1:2]) ||
+		   !intl_allalnum(lp[0:1]))
+			return ("", i, 0);
+		key = lp;
+		i++;
+		nt = 0;
+		while(i < n && len arr[i] >= 3){
+			p3 = strlower(arr[i]);
+			if(len p3 > 8 || !intl_allalnum(p3))
+				return ("", i, 0);
+			types[nt++] = p3;
+			i++;
+		}
+		if(key == "ca" && nt == 3 &&
+		   types[0] == "ethiopic" &&
+		   types[1] == "amete" &&
+		   types[2] == "alem"){
+			kws[nkw++] = "ca-ethioaa";
+			have = 1;
+			continue;
+		}
+		kstr = key;
+		ntypes = 0;
+		for(ti = 0; ti < nt; ti++){
+			tv = intl_u_type_alias(key, types[ti]);
+			if(intl_isboolkey(key) && tv == "yes")
+				continue;
+			kstr += "-" + tv;
+			ntypes++;
+		}
+		kws[nkw++] = kstr;
+		have = 1;
+	}
+	if(have == 0)
+		return ("", i, 0);
+	out = "u";
+	for(ti = 0; ti < na; ti++)
+		out += "-" + attrs[ti];
+	for(ti = 0; ti < nkw; ti++)
+		out += "-" + kws[ti];
+	return (out, i, 1);
+}
+
+intl_canon_t(arr: array of string, n: int, i0: int): (string, int, int)
+{
+	i := i0;
+	ntv := 0;
+	nf := 0;
+	ti := 0;
+	nv := 0;
+	j := 0;
+	isTL := 0;
+	p := "";
+	lp := "";
+	key := "";
+	kstr := "";
+	p3 := "";
+	tv := "";
+	txx := "";
+	tlstr := "";
+	rawlang := "";
+	tlng := "";
+	addS := "";
+	addR := "";
+	tscript := "";
+	tregion := "";
+	tvd := ":";
+	out := "";
+	tvl := array[n + 2] of string;
+	fields := array[n + 2] of string;
+	isTL = 0;
+	if(i < n){
+		p = arr[i];
+		if(len p >= 2 && len p <= 8 && len p != 4 &&
+		   intl_allalpha(p))
+			isTL = 1;
+	}
+	tlstr = "";
+	tvd = ":";
+	if(isTL != 0){
+		rawlang = strlower(arr[i]);
+		i++;
+		lt := intl_lang_alias(rawlang);
+		tlng = lt.t0;
+		addS = lt.t1;
+		addR = lt.t2;
+		tlstr = tlng;
+		tscript = "";
+		tregion = "";
+		if(i < n && len arr[i] == 4 &&
+		   intl_allalpha(arr[i])){
+			tscript = strlower(arr[i]);
+			i++;
+		}
+		if(i < n && intl_isregion(arr[i])){
+			tregion = strlower(intl_region_alias(
+				strupper(arr[i]), tlng, tscript));
+			i++;
+		}
+		if(addS != "" && tscript == "")
+			tscript = strlower(addS);
+		if(addR != "" && tregion == "")
+			tregion = strlower(addR);
+		if(tscript != "")
+			tlstr += "-" + tscript;
+		if(tregion != "")
+			tlstr += "-" + tregion;
+		ntv = 0;
+		while(i < n && len arr[i] >= 2){
+			p = arr[i];
+			if(len p == 2 && intl_allalpha(p[0:1]) &&
+			   p[1] >= '0' && p[1] <= '9')
+				break;
+			lp = strlower(p);
+			if(!((len p >= 5 && len p <= 8) ||
+			   (len p == 4 && p[0] >= '0' && p[0] <= '9')))
+				return ("", i, 0);
+			if(indexof(tvd, ":" + lp + ":") >= 0)
+				return ("", i, 0);
+			tvd += lp + ":";
+			tvl[ntv++] = lp;
+			i++;
+		}
+		for(j = 1; j < ntv; j++){
+			txx = tvl[j];
+			ti = j - 1;
+			while(ti >= 0 && strcmp2(tvl[ti], txx) > 0){
+				tvl[ti+1] = tvl[ti];
+				ti--;
+			}
+			tvl[ti+1] = txx;
+		}
+		for(j = 0; j < ntv; j++)
+			tlstr += "-" + tvl[j];
+	}
+	nf = 0;
+	while(i < n){
+		p = arr[i];
+		if(len p == 1)
+			break;
+		if(len p != 2 || !intl_allalpha(p[0:1]) ||
+		   p[1] < '0' || p[1] > '9')
+			return ("", i, 0);
+		key = strlower(p);
+		i++;
+		kstr = key;
+		nv = 0;
+		while(i < n && len arr[i] >= 3){
+			p3 = strlower(arr[i]);
+			if(len p3 > 8 || !intl_allalnum(p3))
+				return ("", i, 0);
+			tv = intl_t_type_alias(key, p3);
+			kstr += "-" + tv;
+			nv++;
+			i++;
+		}
+		if(nv == 0)
+			return ("", i, 0);
+		fields[nf++] = kstr;
+	}
+	if(tlstr == "" && nf == 0)
+		return ("", i, 0);
+	for(j = 1; j < nf; j++){
+		txx = fields[j];
+		ti = j - 1;
+		while(ti >= 0 && strcmp2(fields[ti], txx) > 0){
+			fields[ti+1] = fields[ti];
+			ti--;
+		}
+		fields[ti+1] = txx;
+	}
+	out = "t";
+	if(tlstr != "")
+		out += "-" + tlstr;
+	for(j = 0; j < nf; j++)
+		out += "-" + fields[j];
+	return (out, i, 1);
+}
+
+intl_canon_other(arr: array of string, n: int, i0: int,
+	sg: string): (string, int, int)
+{
+	i: int;
+	cnt: int;
+	out: string;
+	p: string;
+	i = i0;
+	out = sg;
+	cnt = 0;
+	while(i < n && len arr[i] >= 2){
+		p = strlower(arr[i]);
+		if(len p < 2 || len p > 8)
+			return ("", i, 0);
+		out += "-" + p;
+		i++;
+		cnt++;
+	}
+	if(cnt == 0)
+		return ("", i, 0);
+	return (out, i, 1);
+}
+
 # Basic BCP-47 canonicalization: language lower, script title, region upper.
 intlcanon(tag: string): (string, int)
 {
 	if(tag == "")
 		return ("", 0);
 	low := strlower(tag);
+	if(low == "art-lojban")
+		return ("jbo", 1);
+	if(low == "cel-gaulish")
+		return ("xtg", 1);
+	if(low == "zh-guoyu")
+		return ("zh", 1);
+	if(low == "zh-hakka")
+		return ("hak", 1);
+	if(low == "zh-xiang")
+		return ("hsn", 1);
+	if(low == "sgn-gr")
+		return ("gss", 1);
+	if(low == "hy-arevela")
+		return ("hy", 1);
+	if(low == "hy-arevmda")
+		return ("hyw", 1);
 	if(low == "en-gb-oed" || low == "i-ami" ||
 	   low == "i-bnn" || low == "i-default" ||
 	   low == "i-enochian" || low == "i-hak" ||
@@ -21212,17 +21601,15 @@ intlcanon(tag: string): (string, int)
 	   low == "i-pwn" || low == "i-tao" ||
 	   low == "i-tay" || low == "i-tsu" ||
 	   low == "sgn-be-fr" || low == "sgn-be-nl" ||
-	   low == "sgn-ch-de" || low == "art-lojban" ||
-	   low == "cel-gaulish" || low == "no-bok" ||
-	   low == "no-nyn" || low == "zh-guoyu" ||
-	   low == "zh-hakka" || low == "zh-min" ||
-	   low == "zh-min-nan" || low == "zh-xiang")
+	   low == "sgn-ch-de" || low == "no-bok" ||
+	   low == "no-nyn" || low == "zh-min" ||
+	   low == "zh-min-nan")
 		return ("", 0);
 	parts: list of string;
 	n := 0;
 	start := 0;
 	for(i := 0; i <= len tag; i++){
-		if(i == len tag || tag[i] == '-' || tag[i] == '_'){
+		if(i == len tag || tag[i] == '-'){
 			if(i == start)
 				return ("", 0);
 			parts = tag[start:i] :: parts;
@@ -21235,7 +21622,6 @@ intlcanon(tag: string): (string, int)
 		arr[i] = hd parts;
 		parts = tl parts;
 	}
-	# reject non-ASCII and non-alphanumeric subtags
 	for(i = 0; i < n; i++){
 		p := arr[i];
 		for(j := 0; j < len p; j++){
@@ -21246,95 +21632,163 @@ intlcanon(tag: string): (string, int)
 				return ("", 0);
 		}
 	}
-	# language subtag: 2-3 letters, or 5-8 letters (not 4)
 	fp := arr[0];
-	if(len fp == 4 || len fp < 2 || len fp > 8)
+	if(len fp < 2 || len fp == 4 || len fp > 8 ||
+	   !intl_allalpha(fp))
 		return ("", 0);
-	for(j := 0; j < len fp; j++)
-		if(!((fp[j] >= 'a' && fp[j] <= 'z') ||
-		     (fp[j] >= 'A' && fp[j] <= 'Z')))
-			return ("", 0);
-	out := strlower(fp);
-	sawExt := 0;
-	privUse := 0;
-	extDone := 0;
-	singletons := ":";
+	(lang, addS, addR) := intl_lang_alias(strlower(fp));
+	scriptPresent := 0;
+	regionPresent := 0;
+	if(n > 1 && len arr[1] == 4 && intl_allalpha(arr[1]))
+		scriptPresent = 1;
+	ri := 1 + scriptPresent;
+	if(ri < n && intl_isregion(arr[ri]))
+		regionPresent = 1;
+	needS := 0;
+	needR := 0;
+	if(addS != "" && scriptPresent == 0)
+		needS = 1;
+	if(addR != "" && regionPresent == 0)
+		needR = 1;
+	nn := n + needS + needR;
+	arr2 := array[nn] of string;
+	pos := 0;
+	arr2[pos++] = lang;
+	if(needS != 0)
+		arr2[pos++] = addS;
+	src := 1;
+	if(scriptPresent != 0){
+		arr2[pos++] = arr[1];
+		src = 2;
+	}
+	if(needR != 0)
+		arr2[pos++] = addR;
+	for(; src < n; src++)
+		arr2[pos++] = arr[src];
+	arr = arr2;
+	n = nn;
+	out := lang;
+	i = 1;
+	script := "";
+	region := "";
+	if(i < n && len arr[i] == 4 && intl_allalpha(arr[i])){
+		script = intl_title(strlower(arr[i]));
+		out += "-" + script;
+		i++;
+	}
+	if(i < n && intl_isregion(arr[i])){
+		region = intl_region_alias(strupper(arr[i]),
+			lang, script);
+		out += "-" + region;
+		i++;
+	}
+	vlist := array[n + 2] of string;
+	nvl := 0;
 	variants := ":";
-	scriptDone := 0;
-	regionDone := 0;
-	for(i = 1; i < n; i++){
+	while(i < n && len arr[i] >= 2){
 		p := arr[i];
 		lp := strlower(p);
-		if(privUse != 0){
-			if(len p < 1 || len p > 8)
-				return ("", 0);
-			out += "-" + lp;
-			continue;
-		}
-		if(sawExt != 0){
-			if(len p == 1){
-				if(lp == "x"){
-					privUse = 1;
-					out += "-x";
-					continue;
-				}
-				if(indexof(singletons, ":" + lp + ":") >= 0)
-					return ("", 0);
-				singletons += lp + ":";
-				out += "-" + lp;
-			}else if(len p < 2 || len p > 8)
-				return ("", 0);
-			else
-				out += "-" + lp;
-			continue;
-		}
-		if(len p == 1){
-			if(lp == "x"){
-				sawExt = 1;
-				privUse = 1;
-				singletons += "x:";
-				out += "-x";
-				continue;
-			}
-			sawExt = 1;
-			singletons += lp + ":";
-			out += "-" + lp;
-			continue;
-		}
-		if(len p == 4 && !scriptDone && !regionDone){
-			allalpha := 1;
-			for(j = 0; j < 4; j++)
-				if(!((p[j] >= 'a' && p[j] <= 'z') ||
-				     (p[j] >= 'A' && p[j] <= 'Z')))
-					allalpha = 0;
-			if(allalpha != 0){
-				scriptDone = 1;
-				out += "-" + strupper(p[0:1]) +
-					strlower(p[1:]);
-				continue;
-			}
-		}
-		if(!regionDone &&
-		   ((len p == 2 && ((p[0] >= 'a' && p[0] <= 'z') ||
-		     (p[0] >= 'A' && p[0] <= 'Z')) &&
-		     ((p[1] >= 'a' && p[1] <= 'z') ||
-		     (p[1] >= 'A' && p[1] <= 'Z'))) ||
-		    (len p == 3 && p[0] >= '0' && p[0] <= '9'))){
-			regionDone = 1;
-			out += "-" + strupper(p);
-			continue;
-		}
-		# variant: 5-8 alnum, or 4 chars starting with a digit
-		if((len p >= 5 && len p <= 8) ||
-		   (len p == 4 && p[0] >= '0' && p[0] <= '9')){
-			if(indexof(variants, ":" + lp + ":") >= 0)
-				return ("", 0);
-			variants += lp + ":";
-			out += "-" + lp;
-			continue;
-		}
-		return ("", 0);
+		if(!((len p >= 5 && len p <= 8) ||
+		   (len p == 4 && p[0] >= '0' && p[0] <= '9')))
+			return ("", 0);
+		if(indexof(variants, ":" + lp + ":") >= 0)
+			return ("", 0);
+		variants += lp + ":";
+		vlist[nvl++] = lp;
+		i++;
 	}
+	hashep := 0;
+	haslo := 0;
+	for(k := 0; k < nvl; k++){
+		if(vlist[k] == "hepburn")
+			hashep = 1;
+		if(vlist[k] == "heploc")
+			haslo = 1;
+	}
+	if(hashep != 0 && haslo != 0){
+		vlist2 := array[n + 2] of string;
+		nv2 := 0;
+		for(k = 0; k < nvl; k++)
+			if(vlist[k] != "hepburn" &&
+			   vlist[k] != "heploc")
+				vlist2[nv2++] = vlist[k];
+		vlist2[nv2++] = "alalc97";
+		for(k = 0; k < nv2; k++)
+			vlist[k] = vlist2[k];
+		nvl = nv2;
+	}
+	for(k = 1; k < nvl; k++){
+		tmp := vlist[k];
+		j := k - 1;
+		while(j >= 0 && strcmp2(vlist[j], tmp) > 0){
+			vlist[j+1] = vlist[j];
+			j--;
+		}
+		vlist[j+1] = tmp;
+	}
+	for(k = 0; k < nvl; k++)
+		out += "-" + vlist[k];
+	exts := array[n + 4] of string;
+	nexts := 0;
+	seen := ":";
+	priv := "";
+	while(i < n){
+		p := arr[i];
+		if(len p != 1)
+			return ("", 0);
+		sg := strlower(p);
+		if(sg == "x"){
+			i++;
+			if(i >= n)
+				return ("", 0);
+			priv = "-x";
+			while(i < n){
+				lp := strlower(arr[i]);
+				if(len lp < 1 || len lp > 8)
+					return ("", 0);
+				priv += "-" + lp;
+				i++;
+			}
+			break;
+		}
+		if(indexof(seen, ":" + sg + ":") >= 0)
+			return ("", 0);
+		seen += sg + ":";
+		i++;
+		if(sg == "u"){
+			(es, i2, ok) := intl_canon_u(arr, n, i);
+			if(ok == 0)
+				return ("", 0);
+			exts[nexts++] = es;
+			i = i2;
+		}else if(sg == "t"){
+			(es2, i3, ok2) := intl_canon_t(arr, n, i);
+			if(ok2 == 0)
+				return ("", 0);
+			exts[nexts++] = es2;
+			i = i3;
+		}else{
+			(es3, i4, ok3) := intl_canon_other(arr, n,
+				i, sg);
+			if(ok3 == 0)
+				return ("", 0);
+			exts[nexts++] = es3;
+			i = i4;
+		}
+	}
+	for(k = 1; k < nexts; k++){
+		tmp := exts[k];
+		j := k - 1;
+		while(j >= 0 && strcmp2(exts[j], tmp) > 0){
+			exts[j+1] = exts[j];
+			j--;
+		}
+		exts[j+1] = tmp;
+	}
+	for(k = 0; k < nexts; k++)
+		out += "-" + exts[k];
+	if(priv != "")
+		out += priv;
 	return (out, 1);
 }
 
@@ -21411,7 +21865,18 @@ intlcanonlist(v: JsRead->V): ref JsRead->Obj
 		tag := "";
 		if(kv.tag == JsRead->VSTR)
 			tag = kv.s;
-		else if(kv.tag == JsRead->VOBJ ||
+		else if(kv.tag == JsRead->VOBJ &&
+		        kv.o.nkind == OK_PLAIN &&
+		        kv.o.cls == IN_LOCALE){
+			tag = kv.o.tstr;
+			if(kv.o.pval.tag == JsRead->VOBJ){
+				cal := getprop(kv.o.pval, "calendar");
+				if(cal.tag == JsRead->VSTR &&
+				   indexof(tag, "-u-") < 0)
+					tag += "-u-ca-" +
+						strlower(cal.s);
+			}
+		}else if(kv.tag == JsRead->VOBJ ||
 		        kv.tag == JsRead->VFUNC ||
 		        kv.tag == VNATIVE)
 			tag = intlcoerces(kv);
