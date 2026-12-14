@@ -3224,7 +3224,6 @@ genCall(c: ref CC, n: ref Node)
 	}
 	if(n.a != nil && n.a.k == NK_MEMBER){
 		genExpr(c, n.a.a);
-		emitop(c, "dup");
 		emitopatom(c, "get_field2", atomid(rc, n.a.s));
 		for(i := 0; i < n.n; i++)
 			genExpr(c, n.kids[i]);
