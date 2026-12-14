@@ -5707,6 +5707,8 @@ getprop(v: JsRead->V, name: string): JsRead->V
 				return callv(curg, currr, gv, v, nil);
 			return mkundef();
 		}
+		if(hasfprop(v.f, name))
+			return pv;
 		if(pv.tag != JsRead->VUNDEF)
 			return pv;
 		if(name == "caller" || name == "arguments"){
@@ -35262,9 +35264,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				return mkbool(hasfprop(recv.f, "prototype") ||
 					(recv.f.flags & 1) != 0 ||
 					isgen(recv.f));
-			if(getfprop(recv.f, nm).tag != JsRead->VUNDEF)
-				return mkbool(1);
-			return mkbool(0);
+			return mkbool(hasfprop(recv.f, nm));
 		}
 		if(recv.tag == JsRead->VOBJ && recv.o.nkind == OK_BOX &&
 		   recv.o.pval.tag == JsRead->VSTR){
@@ -35358,6 +35358,24 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(gi2 < 0)
 				return mkbool(0);
 			return mkbool(gi2 >= gbase);
+		}
+		if(recv.tag == JsRead->VFUNC){
+			if(isgoney(recv.f, nm))
+				return mkbool(0);
+			if(hasfprop(recv.f, nm))
+				return mkbool((fpfget(recv.f, nm) &
+					P_NONENUM) == 0);
+			return mkbool(0);
+		}
+		if(recv.tag == VNATIVE){
+			if(isnatdel(recv.b, nm) ||
+			   isnatgone(recv.b, nm))
+				return mkbool(0);
+			np2 := getnatprop(recv.b);
+			if(hasplain(np2, nm))
+				return mkbool((propflags(np2, nm) &
+					P_NONENUM) == 0);
+			return mkbool(0);
 		}
 		if(recv.tag == JsRead->VOBJ &&
 		   recv.o.nkind == OK_PROXY){
@@ -47696,6 +47714,28 @@ collect_forin(v: JsRead->V, out: ref JsRead->Obj, depth: int)
 			listpush(out, ks.elems[i]);
 		return;
 	}
+	if(v.tag == JsRead->VFUNC){
+		for(i = 0; i < v.f.nprop; i++){
+			nm := v.f.props[i].name;
+			if((v.f.props[i].flags & P_NONENUM) != 0 ||
+			   (len nm >= 2 && nm[0:2] == "@@"))
+				continue;
+			skip := 0;
+			for(j := 0; j < out.nelem; j++)
+				if(strval(out.elems[j]) == nm)
+					skip = 1;
+			if(!skip)
+				listpush(out, mkstr(nm));
+		}
+		if(funcproto != nil && funcproto != v.o)
+			collect_forin(mkobj(funcproto), out, depth + 1);
+		return;
+	}
+	if(v.tag == VNATIVE){
+		if(funcproto != nil)
+			collect_forin(mkobj(funcproto), out, depth + 1);
+		return;
+	}
 	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_GLOBAL){
 		for(i = 0; i < curg.n; i++){
 			if(i < gbase)
@@ -48974,6 +49014,16 @@ hasprop(v: JsRead->V, name: string, depth: int): int
 			if(funcproto != nil && hasplain(funcproto, name))
 				return 1;
 			return 0;
+		}
+		if(v.tag == JsRead->VFUNC){
+			if(hasfprop(v.f, name))
+				return 1;
+			if((name == "name" || name == "length") &&
+			   !isgoney(v.f, name))
+				return 1;
+			if(name == "prototype" &&
+			   ((v.f.flags & 1) != 0 || isgen(v.f)))
+				return 1;
 		}
 		return getprop(v, name).tag != JsRead->VUNDEF;
 	}
@@ -53015,6 +53065,8 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			if(ct.tag == JsRead->VFUNC){
 				setfprop(ct.f, "@@home", mkobj(po));
 				setfprop(ct.f, "prototype", mkobj(po));
+				fsetflagsf(ct.f, "prototype",
+					P_NONENUM | P_NONWRITE | P_NONCONF);
 				if(nm != "")
 					ct.f.name = nm;
 			}
@@ -53069,6 +53121,8 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 					setfprop(ct.f, "@@super", parent);
 				setfprop(ct.f, "@@home", mkobj(po));
 				setfprop(ct.f, "prototype", mkobj(po));
+				fsetflagsf(ct.f, "prototype",
+					P_NONENUM | P_NONWRITE | P_NONCONF);
 				if(cname != "")
 					ct.f.name = cname;
 			}
