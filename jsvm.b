@@ -7473,9 +7473,15 @@ setprop(v: JsRead->V, name: string, val: JsRead->V)
 					typethrow("attempt to set a readonly property");
 				return;
 			}
+			setg(curg, name, val);
+			setplain(curgobj, name, val);
+			return;
 		}else if(curgobj != nil &&
 			plainsetproto(curgobj, v, name, val) != 0)
 			return;
+		existed := find(curg, name) >= 0;
+		if(existed == 0 && curgobj != nil)
+			setplain(curgobj, "@@imp:" + name, mkbool(1));
 		setg(curg, name, val);
 		return;
 	}
@@ -50613,6 +50619,7 @@ delprop(ov: JsRead->V, key: JsRead->V): int
 		   (kn == "NaN" || kn == "Infinity" ||
 		    kn == "undefined"))
 			return 0;
+		plain := 0;
 		if(curgobj != nil && hasplain(curgobj, kn)){
 			if((pfget(curgobj, kn) & P_NONCONF) != 0)
 				return 0;
@@ -50624,26 +50631,37 @@ delprop(ov: JsRead->V, key: JsRead->V): int
 					n0++;
 				}
 			curgobj.nprop = n0;
+			plain = 1;
 		}
-		if(curgobj != nil && !hasplain(curgobj, kn)){
-			cfgdel := 0;
-			if(hasplain(curgobj, "@@imp:" + kn))
-				cfgdel = 1;
-			for(kd := 0; kd < len annexgnames; kd++)
-				if(annexgnames[kd] == kn)
+		if(plain == 0){
+			if(ggi < 0)
+				return 1;
+			if(ggi >= gbase){
+				cfgdel := 0;
+				if(curgobj != nil &&
+				   hasplain(curgobj, "@@imp:" + kn))
 					cfgdel = 1;
-			if(cfgdel == 0 && find(curg, kn) >= gbase)
-				return 0;
+				for(kd := 0; kd < len annexgnames; kd++)
+					if(annexgnames[kd] == kn)
+						cfgdel = 1;
+				if(cfgdel == 0)
+					return 0;
+			}
 		}
-		gi := find(curg, kn);
-		if(gi < 0)
-			return 1;
-		gggen++;
-		for(; gi + 1 < curg.n; gi++){
-			curg.names[gi] = curg.names[gi+1];
-			curg.vals[gi] = curg.vals[gi+1];
+		if(ggi >= 0){
+			gggen++;
+			for(; ggi + 1 < curg.n; ggi++){
+				curg.names[ggi] = curg.names[ggi+1];
+				curg.vals[ggi] = curg.vals[ggi+1];
+				if(curg.lexw != nil && ggi + 1 < len curg.lexw)
+					curg.lexw[ggi] = curg.lexw[ggi+1];
+			}
+			curg.n--;
+			if(curg.lexw != nil && curg.n < len curg.lexw)
+				curg.lexw[curg.n] = 0;
 		}
-		curg.n--;
+		if(curgobj != nil && hasplain(curgobj, "@@imp:" + kn))
+			delprop(mkobj(curgobj), mkstr("@@imp:" + kn));
 		return 1;
 	}
 	if(ov.tag == JsRead->VFUNC){
@@ -53911,6 +53929,8 @@ addbrand(obj: JsRead->V, home: JsRead->V)
 	}else if(obj.tag == JsRead->VFUNC){
 		if(hasfprop(obj.f, k))
 			typethrow("private method already initialized");
+		if(vfrozenstate(obj) != 0)
+			typethrow("object is not extensible");
 		setfprop(obj.f, k, mkbool(1));
 		markhiddenf(obj.f, k);
 	}else
@@ -55475,19 +55495,29 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			val := popv(fr);
 			if(trace)
 				sys->print("dfield %s top tag %d\n", nm, topv(fr).tag);
+			dfd := ref JsRead->Obj;
+			dfd.nkind = OK_PLAIN;
+			setplain(dfd, "value", val);
+			setplain(dfd, "writable", mkbool(1));
+			setplain(dfd, "enumerable", mkbool(1));
+			setplain(dfd, "configurable", mkbool(1));
 			if(topv(fr).tag == JsRead->VOBJ &&
-			   topv(fr).o.nkind == OK_PLAIN){
-				dfd := ref JsRead->Obj;
-				dfd.nkind = OK_PLAIN;
-				setplain(dfd, "value", val);
-				setplain(dfd, "writable", mkbool(1));
-				setplain(dfd, "enumerable", mkbool(1));
-				setplain(dfd, "configurable", mkbool(1));
+			   topv(fr).o.nkind == OK_PROXY){
+				defok = 1;
+				proxy_define(topv(fr), nm, dfd, mkobj(dfd));
+				if(defok == 0)
+					typethrow("Cannot define property");
+			}else if(topv(fr).tag == JsRead->VOBJ){
 				if(defpropobj(topv(fr).o, nm, dfd) == 0)
 					typethrow("Cannot define property");
-			}else if(nm != "__proto__")
-				setprop(topv(fr), nm, val);
-			else
+			}else if(topv(fr).tag == JsRead->VFUNC){
+				if(defpropfun(topv(fr).f, nm, dfd) == 0)
+					typethrow("Cannot define property");
+			}else if(topv(fr).tag == VNATIVE){
+				if(defpropobj(getnatprop(topv(fr).b),
+				   nm, dfd) == 0)
+					typethrow("Cannot define property");
+			}else
 				setprop(topv(fr), nm, val);
 		K_ARRAY_FROM =>
 			argc := op16(fr.f.code, fr.pc);
@@ -55845,9 +55875,20 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			fv2 := fr.stk[fr.sp-1];
 			nmc := "";
 			if(nv.tag == JsRead->VOBJ &&
-			   nv.o.nkind == OK_SYMBOL)
-				nmc = propmethodname(nv);
-			else if(nv.tag == JsRead->VSTR)
+			   nv.o.nkind == OK_SYMBOL){
+				bx := nv.o.boxed;
+				if(len bx >= 6 && bx[0:6] == "#priv:"){
+					last := -1;
+					for(pi := 6; pi < len bx; pi++)
+						if(bx[pi] == ':')
+							last = pi;
+					if(last > 6)
+						nmc = bx[6:last];
+					else
+						nmc = bx[6:];
+				}else
+					nmc = propmethodname(nv);
+			}else if(nv.tag == JsRead->VSTR)
 				nmc = nv.s;
 			else if(nv.tag != JsRead->VUNDEF)
 				nmc = propekey(nv);
@@ -56560,6 +56601,8 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				}else if(ov.tag == JsRead->VFUNC){
 					if(hasfprop(ov.f, k))
 						typethrow("private field already initialized");
+					if(vfrozenstate(ov) != 0)
+						typethrow("object is not extensible");
 					setfprop(ov.f, k, val);
 					markhiddenf(ov.f, k);
 				}

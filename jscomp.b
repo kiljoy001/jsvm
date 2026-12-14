@@ -2654,6 +2654,25 @@ addparam(c: ref CC, name: string): int
 }
 
 # resolve finds an identifier: 0 global, 1 arg, 2 local, 3 closure, 4 dynamic
+genhidden(name: string): int
+{
+	if(name == "")
+		return 0;
+	if(name[0] == ' ' || name[0] == '#')
+		return 1;
+	if(len name >= 3 && name[0] == '$'){
+		if(name[1] == 'b' && (name[2] == 'f' || name[2] == 'l'))
+			return 1;
+		if(name[1] == 'c' && name[2] == 'p')
+			return 1;
+		if(name[1] == 'e' && name[2] == 'c')
+			return 1;
+	}
+	if(len name >= 5 && name[0:5] == "$parg")
+		return 1;
+	return 0;
+}
+
 resolve(c: ref CC, name: string): (int, int)
 {
 	# block-scoped names are renamed to a hidden local in this unit; aliases
@@ -2670,8 +2689,8 @@ resolve(c: ref CC, name: string): (int, int)
 			# top-level var/function bindings of a non-strict eval
 			# live in the caller/global variable environment
 			if(c.iseval != 0 && c.strict == 0 &&
-			   islex(c, name) == 0 &&
-			   (len name == 0 || name[0] != ' '))
+			   islex(c, name) == 0 && name != "this" &&
+			   genhidden(name) == 0)
 				continue;
 			return (2, i);
 		}
@@ -5047,6 +5066,47 @@ renameBlkPat(pat: ref Node, id: int)
 	}
 }
 
+renameLexStmt(k: ref Node, id: int)
+{
+	if(k == nil)
+		return;
+	if(k.k == NK_VAR && k.s != "var"){
+		for(b2 := 0; b2 < k.n; b2++){
+			if(k.kids[b2] == nil)
+				continue;
+			if(k.kids[b2].a != nil &&
+			   (k.kids[b2].a.k == NK_ARRAY ||
+			    k.kids[b2].a.k == NK_OBJECT))
+				renameBlkPat(k.kids[b2].a, id);
+			else if(k.kids[b2].s != ""){
+				orig := k.kids[b2].s;
+				k.kids[b2].s = "$bl" +
+					sys->sprint("%d", ncatch);
+				ncatch++;
+				blkOrig = appendStr(blkOrig, orig);
+				blkHidden = appendStr(blkHidden,
+					k.kids[b2].s);
+				blkN[id] = blkN[id] + 1;
+			}
+		}
+	}else if(k.k == NK_CLASSDECL){
+		orig := k.s;
+		k.s = "$bl" + sys->sprint("%d", ncatch);
+		ncatch++;
+		blkOrig = appendStr(blkOrig, orig);
+		blkHidden = appendStr(blkHidden, k.s);
+		blkN[id] = blkN[id] + 1;
+	}else if(k.k == NK_FUNCDECL && k.d == nil && k.iv == 0){
+		orig := k.s;
+		k.s = "$bf" + sys->sprint("%d", nbfn);
+		nbfn++;
+		k.d = mkid(orig);
+		blkOrig = appendStr(blkOrig, orig);
+		blkHidden = appendStr(blkHidden, k.s);
+		blkN[id] = blkN[id] + 1;
+	}
+}
+
 blockRename(n: ref Node)
 {
 	if(n == nil)
@@ -5154,8 +5214,32 @@ blockRename(n: ref Node)
 		blockRename(n.b);
 		blockRename(n.c);
 	NK_SWITCH =>
-		for(i := 0; i < n.n; i++)
-			blockRename(n.kids[i]);
+		id3 := len blkStart;
+		nk3 := array[id3 + 1] of int;
+		for(i := 0; i < id3; i++)
+			nk3[i] = blkStart[i];
+		nk3[id3] = len blkOrig;
+		blkStart = nk3;
+		nn3 := array[id3 + 1] of int;
+		for(i = 0; i < id3; i++)
+			nn3[i] = blkN[i];
+		nn3[id3] = 0;
+		blkN = nn3;
+		for(i = 0; i < n.n; i++){
+			cs := n.kids[i];
+			if(cs == nil || cs.k != NK_CASE)
+				continue;
+			for(j := 0; j < cs.n; j++)
+				renameLexStmt(cs.kids[j], id3);
+		}
+		n.iv = id3 + 1;
+		for(i = 0; i < n.n; i++){
+			cs := n.kids[i];
+			if(cs == nil)
+				continue;
+			for(j := 0; j < cs.n; j++)
+				blockRename(cs.kids[j]);
+		}
 	NK_CASE or NK_PROGRAM =>
 		for(i := 0; i < n.n; i++)
 			blockRename(n.kids[i]);
@@ -5450,6 +5534,8 @@ genSwitch(c: ref CC, n: ref Node)
 	cptreset(c);
 	genExpr(c, n.a);
 	putloc(c, c.t0);
+	if(n.iv > 0)
+		pushLexAliases(c, n.iv - 1);
 	cases := n.n;
 	bodyjump := array[cases] of int;
 	defidx := -1;
@@ -5484,6 +5570,8 @@ genSwitch(c: ref CC, n: ref Node)
 	else
 		patch(c, nomatch);
 	ctrlpop(c);
+	if(n.iv > 0)
+		popLexAliases(c, n.iv - 1);
 }
 
 
@@ -6105,7 +6193,11 @@ compile(r: ref JsRead->R, src: string, mode: int,
 	# a direct eval is strict when the calling code is strict
 	if(mode == 1 && parent != nil && (parent.jsmode & 1) != 0)
 		st = 1;
-	if(mode == 1 && parent != nil && st == 0 &&
+	isroots := 0;
+	if(parent != nil && (parent.flags & (1 << 15)) != 0 &&
+	   parent.name == "<eval>")
+		isroots = 1;
+	if(mode == 1 && parent != nil && st == 0 && isroots == 0 &&
 	   parent.ndef >= parent.nargs){
 		names: array of string;
 		nn := 0;
@@ -6153,7 +6245,8 @@ compile(r: ref JsRead->R, src: string, mode: int,
 	if(st == 0){
 		for(vi := 0; vi < c.nvar; vi++){
 			vn := c.vars[vi];
-			if(islex(c, vn))
+			if(islex(c, vn) || genhidden(vn) != 0 ||
+			   vn == "this")
 				continue;
 			emitopatom(c, "get_var",
 				atomid(rc, "__dynvar"));
