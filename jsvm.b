@@ -784,12 +784,10 @@ setmethod_native(g: ref G, rr: ref JsRead->R, av: JsRead->V,
 	if(id == N_SET_ISSUBSET){
 		if(olive > osz2)
 			return mkbool(0);
-		for(i = 0; i < o.nelem; i++){
-			if(setslot_hole(o.elems[i]))
-				continue;
-			if(!setrec_has(g, rr, av, hf, o.elems[i]))
+		for(i = 0; i < o.nelem; i++)
+			if(!setslot_hole(o.elems[i]) &&
+			   !setrec_has(g, rr, av, hf, o.elems[i]))
 				return mkbool(0);
-		}
 		return mkbool(1);
 	}
 	if(id == N_SET_ISSUPERSET){
@@ -811,13 +809,11 @@ setmethod_native(g: ref G, rr: ref JsRead->R, av: JsRead->V,
 	}
 	if(id == N_SET_ISDISJOINT){
 		if(olive <= osz2){
-			for(i = 0; i < o.nelem; i++){
-				if(setslot_hole(o.elems[i]))
-					continue;
-				if(setrec_has(g, rr, av, hf,
-				   o.elems[i]))
+			for(i = 0; i < o.nelem; i++)
+				if(!setslot_hole(o.elems[i]) &&
+				   setrec_has(g, rr, av, hf,
+				    o.elems[i]))
 					return mkbool(0);
-			}
 			return mkbool(1);
 		}
 		kit: (JsRead->V, JsRead->V);
@@ -837,36 +833,35 @@ setmethod_native(g: ref G, rr: ref JsRead->R, av: JsRead->V,
 	res := ref JsRead->Obj;
 	res.nkind = OK_SET;
 	res.proto = setproto;
-	if(id == N_SET_UNION || id == N_SET_SYMMETRIC){
-		for(i = 0; i < o.nelem; i++)
-			if(!setslot_hole(o.elems[i]))
-				listpush(res, o.elems[i]);
-	}
 	if(id == N_SET_INTERSECTION && olive <= osz2){
 		for(i = 0; i < o.nelem; i++){
 			if(setslot_hole(o.elems[i]))
 				continue;
-			if(setrec_has(g, rr, av, hf, o.elems[i]))
-				listpush(res, o.elems[i]);
+			iv := o.elems[i];
+			if(setrec_has(g, rr, av, hf, iv) &&
+			   !setloc_has(res, iv))
+				listpush(res, iv);
 		}
 		return mkobj(res);
 	}
 	if(id == N_SET_DIFFERENCE && olive <= osz2){
-		for(i = 0; i < o.nelem; i++){
-			if(setslot_hole(o.elems[i]))
-				continue;
-			if(!setrec_has(g, rr, av, hf, o.elems[i]))
-				listpush(res, o.elems[i]);
-		}
+		snap := newlist();
+		for(i = 0; i < o.nelem; i++)
+			if(!setslot_hole(o.elems[i]))
+				listpush(snap, o.elems[i]);
+		for(i = 0; i < snap.nelem; i++)
+			if(!setrec_has(g, rr, av, hf, snap.elems[i]))
+				listpush(res, snap.elems[i]);
 		return mkobj(res);
 	}
-	if(id == N_SET_DIFFERENCE){
+	kit: (JsRead->V, JsRead->V);
+	kit = setlike_kiter(av, kf);
+	if(id == N_SET_UNION || id == N_SET_SYMMETRIC ||
+	   id == N_SET_DIFFERENCE){
 		for(i = 0; i < o.nelem; i++)
 			if(!setslot_hole(o.elems[i]))
 				listpush(res, o.elems[i]);
 	}
-	kit: (JsRead->V, JsRead->V);
-	kit = setlike_kiter(av, kf);
 	for(;;){
 		kv: (JsRead->V, int);
 		kv = setlike_knext(kit.t0, kit.t1);
@@ -40743,11 +40738,39 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return mkstr(s[0:at] + b + s[at+len a:]);
 		N_STR_LASTINDEXOF =>
 			a := symstr(argat(argv, 0));
-			found := -1;
-			for(i := 0; i + len a <= len s; i++)
+			pos := len s;
+			if(argv != nil && len argv >= 2){
+				x := numval(toprim(curg, currr,
+					argv[1], "number"));
+				if(isnanx(x))
+					pos = len s;
+				else if(isinfx(x)){
+					if(x > 0.0)
+						pos = len s;
+					else
+						pos = 0;
+				}else if(x <= -1.0)
+					pos = 0;
+				else{
+					t := truncr(x);
+					if(t < 0)
+						t = 0;
+					if(t > len s)
+						t = len s;
+					pos = t;
+				}
+			}
+			if(len a == 0)
+				return mkint(pos);
+			if(len a > len s)
+				return mkint(-1);
+			start := pos;
+			if(start > len s - len a)
+				start = len s - len a;
+			for(i := start; i >= 0; i--)
 				if(s[i:i+len a] == a)
-					found = i;
-			return mkint(found);
+					return mkint(i);
+			return mkint(-1);
 		N_STR_CHARCODE =>
 			i := tointarg(argat(argv, 0), 0);
 			if(i < 0 || i >= len s)
