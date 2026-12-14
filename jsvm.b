@@ -37765,7 +37765,12 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			val := popv(fr);
 			ov := topv(fr);
 			if(val.tag == JsRead->VFUNC){
-				val.f.name = nm;
+				if((fl & 3) == 1)
+					val.f.name = "get " + nm;
+				else if((fl & 3) == 2)
+					val.f.name = "set " + nm;
+				else
+					val.f.name = nm;
 				setfprop(val.f, "@@home", ov);
 			}
 			if((fl & 3) == 0){
@@ -38013,7 +38018,12 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			if(mnm == "prototype" && ovm.tag == JsRead->VFUNC)
 				typethrow("Cannot redefine property: prototype");
 			if(mval.tag == JsRead->VFUNC){
-				mval.f.name = mnm;
+				if((fl2 & 3) == 1)
+					mval.f.name = "get " + mnm;
+				else if((fl2 & 3) == 2)
+					mval.f.name = "set " + mnm;
+				else
+					mval.f.name = mnm;
 				setfprop(mval.f, "@@home", ovm);
 			}
 			if((fl2 & 3) == 0){
