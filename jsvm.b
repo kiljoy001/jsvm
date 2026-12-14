@@ -4277,6 +4277,9 @@ getprop(v: JsRead->V, name: string): JsRead->V
 			return pv0;
 		}
 		if(name == "@@iterator"){
+			if(hasplain(o, "@@seginput"))
+				return mkn(N_ARR_VALUES,
+					"[Symbol.iterator]");
 			# Array.prototype[@@iterator] is the source of truth: a
 			# deleted property must not be re-synthesized
 			if(arrproto != nil){
@@ -20314,6 +20317,512 @@ intlnfinit(o: ref JsRead->Obj, opts: JsRead->V)
 	setplain(no, "trailingZeroDisplay", mkstr(tzdisp));
 }
 
+intltoopts(opts: JsRead->V, allowprim: int): JsRead->V
+{
+	if(opts.tag == JsRead->VUNDEF){
+		eo := ref JsRead->Obj;
+		eo.nkind = OK_PLAIN;
+		eo.nullproto = 1;
+		return mkobj(eo);
+	}
+	if(opts.tag == JsRead->VNULL)
+		typethrow("Cannot convert null to an object");
+	if(opts.tag == JsRead->VOBJ){
+		if(opts.o.nkind == OK_SYMBOL){
+			if(allowprim == 0)
+				typethrow("options must be an object");
+			bo := ref JsRead->Obj;
+			bo.nkind = OK_BOX;
+			bo.pval = opts;
+			if(symproto != nil)
+				bo.proto = symproto;
+			else if(objproto != nil)
+				bo.proto = objproto;
+			return mkobj(bo);
+		}
+		return opts;
+	}
+	if(opts.tag == JsRead->VFUNC || opts.tag == VNATIVE)
+		return opts;
+	if(allowprim == 0)
+		typethrow("options must be an object");
+	return mkboxprim(opts);
+}
+
+intlutfc(s: string, i: int): (int, int)
+{
+	return (int s[i], 1);
+}
+
+intlsegcomb(cp: int): int
+{
+	if(cp >= 16r0300 && cp <= 16r036F) return 1;
+	if(cp >= 16r0483 && cp <= 16r0489) return 1;
+	if(cp >= 16r0591 && cp <= 16r05BD) return 1;
+	if(cp == 16r05BF || cp == 16r05C7) return 1;
+	if(cp >= 16r05C1 && cp <= 16r05C2) return 1;
+	if(cp >= 16r05C4 && cp <= 16r05C5) return 1;
+	if(cp >= 16r0610 && cp <= 16r061A) return 1;
+	if(cp >= 16r064B && cp <= 16r065F) return 1;
+	if(cp == 16r0670) return 1;
+	if(cp >= 16r06D6 && cp <= 16r06DC) return 1;
+	if(cp >= 16r06DF && cp <= 16r06E4) return 1;
+	if(cp >= 16r06E7 && cp <= 16r06E8) return 1;
+	if(cp >= 16r06EA && cp <= 16r06ED) return 1;
+	if(cp >= 16r0900 && cp <= 16r0902) return 1;
+	if(cp == 16r093A || cp == 16r093C) return 1;
+	if(cp >= 16r0941 && cp <= 16r0948) return 1;
+	if(cp == 16r094D) return 1;
+	if(cp >= 16r0951 && cp <= 16r0957) return 1;
+	if(cp >= 16r0962 && cp <= 16r0963) return 1;
+	if(cp == 16r0981 || cp == 16r09BC || cp == 16r09CD) return 1;
+	if(cp >= 16r09C1 && cp <= 16r09C4) return 1;
+	if(cp >= 16r09E2 && cp <= 16r09E3) return 1;
+	if(cp == 16r0A3C || cp == 16r0ABC || cp == 16r0ACD) return 1;
+	if(cp >= 16r0A41 && cp <= 16r0A42) return 1;
+	if(cp >= 16r0A47 && cp <= 16r0A48) return 1;
+	if(cp >= 16r0A4B && cp <= 16r0A4D) return 1;
+	if(cp >= 16r0A70 && cp <= 16r0A71) return 1;
+	if(cp >= 16r0AC1 && cp <= 16r0AC5) return 1;
+	if(cp >= 16r0AC7 && cp <= 16r0AC8) return 1;
+	if(cp == 16r0B3C || cp == 16r0B3F || cp == 16r0B4D) return 1;
+	if(cp >= 16r0B41 && cp <= 16r0B44) return 1;
+	if(cp == 16r0B56 || cp == 16r0B82 || cp == 16r0BC0) return 1;
+	if(cp == 16r0BCD || cp == 16r0E31 || cp == 16r0EB1) return 1;
+	if(cp >= 16r0B62 && cp <= 16r0B63) return 1;
+	if(cp >= 16r0E34 && cp <= 16r0E3A) return 1;
+	if(cp >= 16r0E47 && cp <= 16r0E4E) return 1;
+	if(cp >= 16r0EB4 && cp <= 16r0EBC) return 1;
+	if(cp >= 16r0EC8 && cp <= 16r0ECD) return 1;
+	if(cp >= 16r1AB0 && cp <= 16r1AFF) return 1;
+	if(cp >= 16r1DC0 && cp <= 16r1DFF) return 1;
+	if(cp >= 16r20D0 && cp <= 16r20FF) return 1;
+	if(cp >= 16r3099 && cp <= 16r309A) return 1;
+	if(cp >= 16rFE00 && cp <= 16rFE0F) return 1;
+	if(cp >= 16rFE20 && cp <= 16rFE2F) return 1;
+	if(cp >= 16r1F3FB && cp <= 16r1F3FF) return 1;
+	if(cp >= 16rE0020 && cp <= 16rE007F) return 1;
+	return 0;
+}
+
+intlsegclusters(txt: string): ref JsRead->Obj
+{
+	out := newlist();
+	n := len txt;
+	i := 0;
+	while(i < n){
+		start := i;
+		(cp, sz) := intlutfc(txt, i);
+		i += sz;
+		prevcp := cp;
+		while(i < n){
+			(ncp, nsz) := intlutfc(txt, i);
+			join := 0;
+			if(prevcp == 16r200D || ncp == 16r200D)
+				join = 1;
+			else if(intlsegcomb(ncp))
+				join = 1;
+			else if(ncp >= 16r1100 && ncp <= 16r11FF &&
+				prevcp >= 16r1100 && prevcp <= 16r11FF)
+				join = 1;
+			else if(prevcp >= 16rD800 && prevcp <= 16rDBFF &&
+				ncp >= 16rDC00 && ncp <= 16rDFFF)
+				join = 1;
+			if(join == 0)
+				break;
+			prevcp = ncp;
+			i += nsz;
+		}
+		listpush(out, mkstr(txt[start:i]));
+	}
+	return out;
+}
+
+intlseglike(cp: int): int
+{
+	if(cp == 32 || (cp >= 9 && cp <= 13) || cp == 16rA0 ||
+	   cp == 16r1680 || (cp >= 16r2000 && cp <= 16r200A) ||
+	   cp == 16r2028 || cp == 16r2029 || cp == 16r202F ||
+	   cp == 16r205F || cp == 16r3000 || cp == 16rFEFF)
+		return 0;
+	if(cp < 128){
+		if((cp >= 'A' && cp <= 'Z') ||
+		   (cp >= 'a' && cp <= 'z') ||
+		   (cp >= '0' && cp <= '9') || cp == '_')
+			return 1;
+		return 0;
+	}
+	if(cp >= 16rD800 && cp <= 16rDFFF)
+		return 0;
+	return 1;
+}
+
+intlsegwords(txt: string): ref JsRead->Obj
+{
+	cl := intlsegclusters(txt);
+	out := newlist();
+	i := 0;
+	nc := cl.nelem;
+	while(i < nc){
+		cs := strval(cl.elems[i]);
+		(cp, csz) := intlutfc(cs, 0);
+		if(intlseglike(cp) != 0){
+			cur := cs;
+			i++;
+			while(i < nc){
+				ns := strval(cl.elems[i]);
+				(ncp, nsz) := intlutfc(ns, 0);
+				if(intlseglike(ncp) != 0){
+					cur += ns;
+					i++;
+				}else if(ncp == '.' && i + 1 < nc){
+					nxt := strval(cl.elems[i+1]);
+					(ncp2, nsz2) := intlutfc(nxt, 0);
+					if(ncp2 >= '0' && ncp2 <= '9'){
+						cur += ns;
+						i++;
+					}else
+						break;
+				}else
+					break;
+			}
+			listpush(out, mkstr(cur));
+		}else{
+			listpush(out, mkstr(cs));
+			i++;
+		}
+	}
+	return out;
+}
+
+intlrtfplunit(style: string, unit: string, cat: string): string
+{
+	if(unit == "second"){
+		if(style == "long"){
+			if(cat == "one")
+				return "sekund" + utf8app("", 281);
+			if(cat == "few" || cat == "other")
+				return "sekundy";
+			return "sekund";
+		}
+		if(style == "narrow")
+			return "s";
+		return "sek.";
+	}
+	if(unit == "minute"){
+		if(style == "long"){
+			if(cat == "one")
+				return "minut" + utf8app("", 281);
+			if(cat == "few" || cat == "other")
+				return "minuty";
+			return "minut";
+		}
+		return "min";
+	}
+	if(unit == "hour"){
+		if(style == "long"){
+			if(cat == "one")
+				return "godzin" + utf8app("", 281);
+			if(cat == "few" || cat == "other")
+				return "godziny";
+			return "godzin";
+		}
+		if(style == "narrow")
+			return "g.";
+		return "godz.";
+	}
+	if(unit == "day"){
+		if(cat == "one")
+			return "dzie" + utf8app("", 324);
+		if(cat == "few" || cat == "many")
+			return "dni";
+		return "dnia";
+	}
+	if(unit == "week"){
+		if(style == "long"){
+			if(cat == "one")
+				return "tydzie" + utf8app("", 324);
+			if(cat == "few")
+				return "tygodnie";
+			if(cat == "many")
+				return "tygodni";
+			return "tygodnia";
+		}
+		if(cat == "one")
+			return "tydz.";
+		return "tyg.";
+	}
+	if(unit == "month"){
+		if(style == "long"){
+			if(cat == "one")
+				return "miesi" + utf8app("", 261) + "c";
+			if(cat == "few")
+				return "miesi" + utf8app("", 261) + "ce";
+			if(cat == "many")
+				return "miesi" + utf8app("", 281) + "cy";
+			return "miesi" + utf8app("", 261) + "ca";
+		}
+		return "mies.";
+	}
+	if(unit == "quarter"){
+		if(style == "long"){
+			if(cat == "one")
+				return "kwarta" + utf8app("", 322);
+			if(cat == "few")
+				return "kwarta" + utf8app("", 322) + "y";
+			if(cat == "many")
+				return "kwarta" + utf8app("", 322) +
+					utf8app("", 243) + "w";
+			return "kwarta" + utf8app("", 322) + "u";
+		}
+		return "kw.";
+	}
+	if(style == "long" || style == "short" || style == "narrow"){
+		if(cat == "one")
+			return "rok";
+		if(cat == "few")
+			return "lata";
+		if(cat == "many")
+			return "lat";
+		return "roku";
+	}
+	return unit;
+}
+
+intlrtfenunit(style: string, unit: string, plural: int): string
+{
+	if(style == "long"){
+		if(plural != 0)
+			return unit + "s";
+		return unit;
+	}
+	if(style == "short"){
+		if(unit == "second") return "sec.";
+		if(unit == "minute") return "min.";
+		if(unit == "hour") return "hr.";
+		if(unit == "day"){
+			if(plural != 0) return "days";
+			return "day";
+		}
+		if(unit == "week") return "wk.";
+		if(unit == "month") return "mo.";
+		if(unit == "quarter"){
+			if(plural != 0) return "qtrs.";
+			return "qtr.";
+		}
+		return "yr.";
+	}
+	if(unit == "second") return "sec";
+	if(unit == "minute") return "min";
+	if(unit == "hour") return "hr";
+	if(unit == "day"){
+		if(plural != 0) return "days";
+		return "day";
+	}
+	if(unit == "week") return "wk";
+	if(unit == "month") return "mo";
+	if(unit == "quarter"){
+		if(plural != 0) return "qtrs";
+		return "qtr";
+	}
+	return "yr";
+}
+
+intlrtfaddpartu(o: ref JsRead->Obj, typ: string, val: string,
+	unit: string)
+{
+	p := ref JsRead->Obj;
+	p.nkind = OK_PLAIN;
+	setplain(p, "type", mkstr(typ));
+	setplain(p, "value", mkstr(val));
+	setplain(p, "unit", mkstr(unit));
+	listpush(o, mkobj(p));
+}
+
+intlrtfnum(o: ref JsRead->Obj, x: real, ns: string, lang: string,
+	unit: string)
+{
+	(dg, e) := intldecdigits(x);
+	(whole, frac) := intlroundfrac(dg, e, 0, 3, 1,
+		"halfExpand", 0);
+	gsep := ",";
+	dsep := ".";
+	minG := 0;
+	if(lang == "pl"){
+		gsep = utf8app("", 160);
+		dsep = ",";
+		minG = 2;
+	}
+	nw := len whole;
+	first := nw % 3;
+	if(first == 0)
+		first = 3;
+	if(minG != 0 && first < minG){
+		intlrtfaddpartu(o, "integer",
+			intlnsmapdigits(ns, whole), unit);
+	}else{
+		intlrtfaddpartu(o, "integer",
+			intlnsmapdigits(ns, whole[0:first]), unit);
+		pos := first;
+		while(pos < nw){
+			intlrtfaddpartu(o, "group", gsep, unit);
+			intlrtfaddpartu(o, "integer",
+				intlnsmapdigits(ns, whole[pos:pos+3]),
+				unit);
+			pos += 3;
+		}
+	}
+	if(len frac > 0){
+		intlrtfaddpartu(o, "decimal", dsep, unit);
+		intlrtfaddpartu(o, "fraction",
+			intlnsmapdigits(ns, frac), unit);
+	}
+}
+
+intlrtffmt(o: ref JsRead->Obj, valv: JsRead->V,
+	unitv: JsRead->V): ref JsRead->Obj
+{
+	x := numval(toprim(curg, currr, valv, "number"));
+	if(isnanx(x) || isinfx(x))
+		errthrow(E_RANGE, "relative time value must be finite");
+	us := intlcoerces(unitv);
+	un := us;
+	if(us == "seconds") un = "second";
+	else if(us == "minutes") un = "minute";
+	else if(us == "hours") un = "hour";
+	else if(us == "days") un = "day";
+	else if(us == "weeks") un = "week";
+	else if(us == "months") un = "month";
+	else if(us == "quarters") un = "quarter";
+	else if(us == "years") un = "year";
+	if(un != "second" && un != "minute" && un != "hour" &&
+	   un != "day" && un != "week" && un != "month" &&
+	   un != "quarter" && un != "year")
+		errthrow(E_RANGE, "invalid relative time unit");
+	neg := (x < 0.0 || (x == 0.0 && 1.0 / x < 0.0));
+	ax := x;
+	if(ax < 0.0)
+		ax = -ax;
+	style := intlstr(o, "style", "long");
+	numeric := intlstr(o, "numeric", "always");
+	ns := intlstr(o, "numberingSystem", "latn");
+	lang := intllang(o.tstr, 0);
+	parts := newlist();
+	if(numeric == "auto" && lang == "en"){
+		exc := "";
+		if(x == 0.0){
+			if(un == "year") exc = "this year";
+			else if(un == "quarter") exc = "this quarter";
+			else if(un == "month") exc = "this month";
+			else if(un == "week") exc = "this week";
+			else if(un == "day") exc = "today";
+			else if(un == "hour") exc = "this hour";
+			else if(un == "minute") exc = "this minute";
+			else if(un == "second") exc = "now";
+		}else if(x == 1.0){
+			if(un == "year") exc = "next year";
+			else if(un == "quarter") exc = "next quarter";
+			else if(un == "month") exc = "next month";
+			else if(un == "week") exc = "next week";
+			else if(un == "day") exc = "tomorrow";
+		}else if(x == -1.0){
+			if(un == "year") exc = "last year";
+			else if(un == "quarter") exc = "last quarter";
+			else if(un == "month") exc = "last month";
+			else if(un == "week") exc = "last week";
+			else if(un == "day") exc = "yesterday";
+		}
+		if(exc != ""){
+			intlpushpart(parts, "literal", exc);
+			return parts;
+		}
+	}
+	ustr := "";
+	if(lang == "pl"){
+		cat := "many";
+		n := truncr(ax * 1000.0 + 0.5);
+		if(n % 1000 != 0)
+			cat = "other";
+		else{
+			iv := n / 1000;
+			m10 := iv % 10;
+			m100 := iv % 100;
+			if(m10 == 1 && m100 != 11)
+				cat = "one";
+			else if(m10 >= 2 && m10 <= 4 &&
+				(m100 < 12 || m100 > 14))
+				cat = "few";
+			else
+				cat = "many";
+		}
+		ustr = intlrtfplunit(style, un, cat);
+	}else{
+		plural := 1;
+		if(ax == 1.0)
+			plural = 0;
+		ustr = intlrtfenunit(style, un, plural);
+	}
+	if(lang == "pl"){
+		if(!neg)
+			intlpushpart(parts, "literal", "za ");
+		intlrtfnum(parts, ax, ns, lang, un);
+		if(neg)
+			intlpushpart(parts, "literal",
+				" " + ustr + " temu");
+		else
+			intlpushpart(parts, "literal", " " + ustr);
+	}else{
+		if(!neg)
+			intlpushpart(parts, "literal", "in ");
+		intlrtfnum(parts, ax, ns, lang, un);
+		if(neg)
+			intlpushpart(parts, "literal",
+				" " + ustr + " ago");
+		else
+			intlpushpart(parts, "literal", " " + ustr);
+	}
+	return parts;
+}
+
+intlrtfinit(o: ref JsRead->Obj, opts: JsRead->V)
+{
+	ov := intltoopts(opts, 1);
+	intlgetoptstr(ov, "localeMatcher", "lookup|best fit",
+		"best fit");
+	nsraw := intloptraw(ov, "numberingSystem");
+	optNS := "";
+	if(nsraw.tag != JsRead->VUNDEF){
+		optNS = strlower(intlcoerces(nsraw));
+		if(!intlnsvalsyntax(optNS))
+			errthrow(E_RANGE, "invalid numberingSystem");
+	}
+	sty := intlgetoptstr(ov, "style", "long|short|narrow", "long");
+	num := intlgetoptstr(ov, "numeric", "always|auto", "always");
+	(rloc, rns) := intlnsresolve(o.tstr, optNS);
+	o.tstr = rloc;
+	no := ref JsRead->Obj;
+	no.nkind = OK_PLAIN;
+	setplain(no, "@@norm", mkbool(1));
+	setplain(no, "numberingSystem", mkstr(rns));
+	setplain(no, "style", mkstr(sty));
+	setplain(no, "numeric", mkstr(num));
+	o.pval = mkobj(no);
+}
+
+intlseginit(o: ref JsRead->Obj, opts: JsRead->V)
+{
+	ov := intltoopts(opts, 0);
+	intlgetoptstr(ov, "localeMatcher", "lookup|best fit",
+		"best fit");
+	gran := intlgetoptstr(ov, "granularity",
+		"grapheme|word|sentence", "grapheme");
+	no := ref JsRead->Obj;
+	no.nkind = OK_PLAIN;
+	setplain(no, "@@norm", mkbool(1));
+	setplain(no, "granularity", mkstr(gran));
+	o.pval = mkobj(no);
+}
+
 intllistinit(o: ref JsRead->Obj, opts: JsRead->V)
 {
 	if(opts.tag != JsRead->VUNDEF){
@@ -20985,7 +21494,17 @@ intlnew(cls: int, argv: array of JsRead->V): JsRead->V
 	lv := argat(argv, 0);
 	if(lv.tag != JsRead->VUNDEF){
 		ls := intlcanonlist(lv);
-		if(ls.nelem > 0)
+		if(cls == IN_SEG){
+			for(li := 0; li < ls.nelem; li++){
+				cand := strval(ls.elems[li]);
+				if(cand != "xyz" &&
+				   !(len cand > 4 &&
+				     cand[0:4] == "xyz-")){
+					loc = cand;
+					break;
+				}
+			}
+		}else if(ls.nelem > 0)
 			loc = strval(ls.elems[0]);
 	}
 	opts: JsRead->V;
@@ -21010,6 +21529,10 @@ intlnew(cls: int, argv: array of JsRead->V): JsRead->V
 		intllistinit(o, opts);
 	else if(cls == IN_DUR)
 		intldurinit(o, opts);
+	else if(cls == IN_RTF)
+		intlrtfinit(o, opts);
+	else if(cls == IN_SEG)
+		intlseginit(o, opts);
 	return mkobj(o);
 }
 
@@ -23945,7 +24468,8 @@ intlresolved(o: ref JsRead->Obj): JsRead->V
 	}else if(o.cls == IN_RTF){
 		setplain(r, "style", mkstr(intlstr(o, "style", "long")));
 		setplain(r, "numeric", mkstr(intlstr(o, "numeric", "always")));
-		setplain(r, "numberingSystem", mkstr("latn"));
+		setplain(r, "numberingSystem",
+			mkstr(intlstr(o, "numberingSystem", "latn")));
 	}else if(o.cls == IN_SEG){
 		setplain(r, "granularity", mkstr(intlstr(o, "granularity", "grapheme")));
 	}else if(o.cls == IN_DISP){
@@ -25258,100 +25782,16 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		}
 		if(o.etype == 20 || o.etype == 21){
 			nv3 := o.gfn;
-			if(nv3.tag != JsRead->VFUNC &&
-			   nv3.tag != VNATIVE)
+			if(callable(nv3) == 0)
 				typethrow("not a function");
 			res3 := callv(g, rr, nv3, o.pval, nil);
-			if(res3.tag != JsRead->VOBJ)
+			if(isobjv(res3) == 0)
 				typethrow("iterator must return an object");
 			return mkresult(getprop(res3, "value"),
 				truthy(getprop(res3, "done")));
 		}
-		if(o.etype == 10){
-			(v, d) := itstepclose(o.pval);
-			if(d){
-				o.refkind = 1;
-				return mkresult(mkundef(), 1);
-			}
-			ci := o.off;
-			o.off++;
-			return mkresult(itcall2(o.gfn, v, mkint(ci), o.pval),
-				0);
-		}
-		if(o.etype == 11){
-			for(;;){
-				(v, d) := itstepclose(o.pval);
-				if(d){
-					o.refkind = 1;
-					return mkresult(mkundef(), 1);
-				}
-				ci := o.off;
-				o.off++;
-				if(truthy(itcall2(o.gfn, v, mkint(ci), o.pval)))
-					return mkresult(v, 0);
-			}
-		}
-		if(o.etype == 12){
-			if(o.off >= o.nelem){
-				# remaining is zero: close once, then stay exhausted
-				if(o.refkind == 0){
-					o.refkind = 1;
-					iterclose(o.pval);
-				}
-				return mkresult(mkundef(), 1);
-			}
-			(v, d) := itstepclose(o.pval);
-			if(d){
-				o.refkind = 1;
-				return mkresult(mkundef(), 1);
-			}
-			o.off++;
-			return mkresult(v, 0);
-		}
-		if(o.etype == 13){
-			while(o.off < o.nelem){
-				(v, d) := itstepclose(o.pval);
-				if(d){
-					o.refkind = 1;
-					return mkresult(mkundef(), 1);
-				}
-				o.off++;
-			}
-			(v, d) := itstepclose(o.pval);
-			if(d){
-				o.refkind = 1;
-				return mkresult(mkundef(), 1);
-			}
-			return mkresult(v, 0);
-		}
-		if(o.etype == 14){
-			for(;;){
-				if(o.sfn.tag == JsRead->VOBJ){
-					(v, d) := iterstep(o.sfn);
-					if(!d)
-						return mkresult(v, 0);
-					o.sfn = mkundef();
-				}
-				(v, d) := itstepclose(o.pval);
-				if(d){
-					o.refkind = 1;
-					return mkresult(mkundef(), 1);
-				}
-				ci := o.off;
-				o.off++;
-				inner := itcall2(o.gfn, v, mkint(ci), o.pval);
-				if(inner.tag != JsRead->VOBJ &&
-				   inner.tag != JsRead->VFUNC)
-					typethrow("flatMap mapper must return an object");
-				iv := getprop(inner, "@@iterator");
-				if(iv.tag == JsRead->VFUNC || iv.tag == VNATIVE)
-					o.sfn = callv(g, rr, iv, inner, nil);
-				else if(callable(getprop(inner, "next")))
-					o.sfn = inner;
-				else
-					typethrow("mapper result is not iterable");
-			}
-		}
+		if(o.etype >= 10 && o.etype <= 14)
+			return iterlazynext(o);
 		if(o.etype >= 3){
 			# object key/value iterators; elems holds the names
 			if(o.off < o.nelem){
@@ -29766,41 +30206,41 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			}
 			if(id == N_RTF_FORMAT || id == N_RTF_PARTS){
 				o := intlthis(recv, IN_RTF);
-				n := tdtrunc(numval(toprim(g, rr, argat(argv, 0), "number")));
-				unit := strval(argat(argv, 1));
-				auto := intlstr(o, "numeric", "always") == "auto";
-				s := "";
-				if(auto && unit == "day" && n == 0) s = "today";
-				else if(auto && unit == "day" && n == -1) s = "yesterday";
-				else if(auto && unit == "day" && n == 1) s = "tomorrow";
-				else{
-					un := unit;
-					av := n;
-					if(av < 0) av = -av;
-					if(av != 1)
-						un += "s";
-					if(n < 0)
-						s = sys->sprint("%d %s ago", -n, un);
-					else
-						s = sys->sprint("in %d %s", n, un);
-				}
+				ps := intlrtffmt(o, argat(argv, 0),
+					argat(argv, 1));
 				if(id == N_RTF_FORMAT)
-					return mkstr(s);
-				no := newlist();
-				intlpushpart(no, "literal", s);
-				return mkobj(no);
+					return mkstr(intlpartstr(ps));
+				return mkobj(ps);
 			}
 			if(id == N_SEG_SEGMENT){
 				o := intlthis(recv, IN_SEG);
-				txt := strval(argat(argv, 0));
+				txt := intlcoerces(argat(argv, 0));
+				gran := intlstr(o, "granularity", "grapheme");
+				segs: ref JsRead->Obj;
+				if(gran == "sentence"){
+					segs = newlist();
+					if(len txt > 0)
+						listpush(segs, mkstr(txt));
+				}else if(gran == "word")
+					segs = intlsegwords(txt);
+				else
+					segs = intlsegclusters(txt);
 				no := newlist();
-				for(i := 0; i < len txt; i++){
+				idx := 0;
+				for(i := 0; i < segs.nelem; i++){
+					sg := strval(segs.elems[i]);
 					p := ref JsRead->Obj;
 					p.nkind = OK_PLAIN;
-					setplain(p, "segment", mkstr(txt[i:i+1]));
-					setplain(p, "index", mkint(i));
+					setplain(p, "segment", mkstr(sg));
+					setplain(p, "index", mkint(idx));
 					setplain(p, "input", mkstr(txt));
+					if(gran == "word"){
+						(ws, wsz) := intlutfc(sg, 0);
+						setplain(p, "isWordLike",
+							mkbool(intlseglike(ws)));
+					}
 					listpush(no, mkobj(p));
+					idx += len sg;
 				}
 				setplain(no, "@@seginput", mkstr(txt));
 				setplain(no, "containing",
@@ -29816,9 +30256,21 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				iv := argat(argv, 0);
 				if(iv.tag == JsRead->VBIG)
 					typethrow("cannot convert a BigInt to a number");
-				n := int numval(toprim(g, rr, iv, "number"));
 				inp := strval(getplain(recv.o, "@@seginput"));
-				if(n < 0 || n >= len inp)
+				x := numval(toprim(g, rr, iv, "number"));
+				n := 0;
+				if(isinfx(x))
+					return mkundef();
+				if(isnanx(x))
+					n = 0;
+				else{
+					if(x <= -1.0 || x >= real len inp)
+						return mkundef();
+					n = truncr(x);
+					if(n < 0)
+						return mkundef();
+				}
+				if(n >= len inp)
 					return mkundef();
 				for(i := 0; i < recv.o.nelem; i++){
 					e := recv.o.elems[i];
@@ -32223,6 +32675,20 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(rcv.tag == JsRead->VUNDEF)
 				rcv = ov;
 			if(ov.tag == JsRead->VOBJ &&
+			   ov.o.nkind == OK_PROXY)
+				return mkbool(proxy_set_rcv(ov, kn,
+					rval, rcv));
+			sameobj := 0;
+			if(ov.tag == JsRead->VOBJ &&
+			   rcv.tag == JsRead->VOBJ && ov.o == rcv.o)
+				sameobj = 1;
+			if(ov.tag == JsRead->VFUNC &&
+			   rcv.tag == JsRead->VFUNC && ov.f == rcv.f)
+				sameobj = 1;
+			if(sameobj == 0)
+				return mkbool(ordinary_set_receiver_block(
+					ov, kn, rval, rcv));
+			if(ov.tag == JsRead->VOBJ &&
 			   ov.o.nkind == OK_LIST && ov.o.takind != 0 &&
 			   tacanon(kn) != 0){
 				rv1 := ta_set_recv(ov.o, kn, rval, rcv);
@@ -32934,10 +33400,20 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			nv0 := numval(toprim(g, rr, argat(argv, 0), "number"));
 			if(isnanx(nv0))
 				errthrow(E_RANGE, "limit must not be NaN");
-			loi := dtint(nv0);
-			if(loi < 0)
-				errthrow(E_RANGE, "limit must be positive");
-			nlim = loi;
+			if(isinfx(nv0)){
+				if(nv0 < 0.0)
+					errthrow(E_RANGE, "limit must be positive");
+				nlim = 1000000000;
+			}else if(nv0 <= -1000000.0 || nv0 >= 1000000.0){
+				if(nv0 < 0.0)
+					errthrow(E_RANGE, "limit must be positive");
+				nlim = 1000000000;
+			}else{
+				loi := truncr(nv0);
+				if(loi < 0)
+					errthrow(E_RANGE, "limit must be positive");
+				nlim = loi;
+			}
 		}
 		if(id == N_ITER_MAP || id == N_ITER_FILTER ||
 		   id == N_ITER_FLATMAP || id == N_ITER_FOREACH ||
@@ -32991,30 +33467,30 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				acc = argv[1];
 				have = 1;
 			}
-			{
-				for(;;){
-					(v, d) := iterstep(recv);
-					if(d)
-						break;
-					if(!have){
-						acc = v;
-						have = 1;
-						cnt++;
-						continue;
-					}
-					three := array[3] of JsRead->V;
-					three[0] = acc;
-					three[1] = v;
-					three[2] = mkint(cnt);
-					acc = callv(g, rr, cb, mkundef(), three);
+			for(;;){
+				(v, d) := iterstep(recv);
+				if(d)
+					break;
+				if(!have){
+					acc = v;
+					have = 1;
 					cnt++;
+					continue;
 				}
-			} exception e {
-			"*" =>
-				saved := throwval;
-				iterclosequiet(recv);
-				throwval = saved;
-				raise e;
+				three := array[3] of JsRead->V;
+				three[0] = acc;
+				three[1] = v;
+				three[2] = mkint(cnt);
+				{
+					acc = callv(g, rr, cb, mkundef(), three);
+				} exception e {
+				"*" =>
+					saved := throwval;
+					iterclosequiet(recv);
+					throwval = saved;
+					raise e;
+				}
+				cnt++;
 			}
 			if(!have)
 				typethrow("Reduce of empty iterator");
@@ -33027,34 +33503,38 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			found: JsRead->V;
 			found = mkundef();
 			stop := 0;
-			{
-				for(;;){
-					(v, d) := iterstep(recv);
-					if(d)
-						break;
-					two := array[2] of JsRead->V;
-					two[0] = v;
-					two[1] = mkint(cnt);
-					tv := callv(g, rr, cb, mkundef(), two);
-					cnt++;
-					if(truthy(tv)){
-						if(id != N_ITER_EVERY){
-							found = v;
-							stop = 1;
-							break;
-						}
-					}else if(id == N_ITER_EVERY){
-						found = mkbool(0);
-						stop = 1;
-						break;
-					}
+			for(;;){
+				(v, d) := iterstep(recv);
+				if(d)
+					break;
+				two := array[2] of JsRead->V;
+				two[0] = v;
+				two[1] = mkint(cnt);
+				tv: JsRead->V;
+				{
+					tv = callv(g, rr, cb, mkundef(), two);
+				} exception e {
+				"*" =>
+					saved := throwval;
+					iterclosequiet(recv);
+					throwval = saved;
+					raise e;
 				}
-			} exception e {
-			"*" =>
-				saved := throwval;
-				iterclosequiet(recv);
-				throwval = saved;
-				raise e;
+				cnt++;
+				if(id == N_ITER_FOREACH)
+					continue;
+				if(truthy(tv)){
+					if(id == N_ITER_EVERY)
+						continue;
+					found = v;
+					stop = 1;
+					break;
+				}
+				if(id == N_ITER_EVERY){
+					found = mkbool(0);
+					stop = 1;
+					break;
+				}
 			}
 			if(stop != 0){
 				iterclose(recv);
@@ -41652,10 +42132,10 @@ iterstep(src: JsRead->V): (JsRead->V, int)
 	}
 	if(havenv == 0)
 		nv = getprop(tgt, "next");
-	if(nv.tag != JsRead->VFUNC && nv.tag != VNATIVE)
+	if(callable(nv) == 0)
 		typethrow("next is not a function");
 	res := callv(curg, currr, nv, tgt, nil);
-	if(res.tag != JsRead->VOBJ)
+	if(isobjv(res) == 0)
 		typethrow("iterator result is not an object");
 	# done is read first: the value getter is not touched when done
 	donev := getprop(res, "done");
@@ -41674,10 +42154,10 @@ iterclose(src: JsRead->V)
 	rv := getprop(tgt, "return");
 	if(rv.tag == JsRead->VUNDEF || rv.tag == JsRead->VNULL)
 		return;
-	if(rv.tag != JsRead->VFUNC && rv.tag != VNATIVE)
+	if(callable(rv) == 0)
 		typethrow("return is not a function");
 	res := callv(curg, currr, rv, tgt, nil);
-	if(res.tag != JsRead->VOBJ)
+	if(isobjv(res) == 0)
 		typethrow("iterator return must return an object");
 }
 
@@ -41692,7 +42172,7 @@ iterclosequiet(src: JsRead->V)
 		tgt = src.o.pval;
 	{
 		rv := getprop(tgt, "return");
-		if(rv.tag == JsRead->VFUNC || rv.tag == VNATIVE)
+		if(callable(rv) != 0)
 			callv(curg, currr, rv, tgt, nil);
 	} exception e {
 	* => ;
@@ -41777,6 +42257,151 @@ itcall2(cb: JsRead->V, a: JsRead->V, b: JsRead->V,
 		throwval = saved;
 		raise e;
 	}
+}
+
+iterstepclose2(inn: JsRead->V, outr: JsRead->V): JsRead->V
+{
+	{
+		(v, d) := iterstep(inn);
+		if(d != 0)
+			return mkresult(mkundef(), 1);
+		return mkresult(v, 0);
+	} exception e {
+	"*" =>
+		saved := throwval;
+		iterclosequiet(outr);
+		throwval = saved;
+		raise e;
+	}
+}
+
+iterlazynext0(o: ref JsRead->Obj): JsRead->V
+{
+	if(o.refkind != 0)
+		return mkresult(mkundef(), 1);
+	if(o.etype == 10){
+		(v, d) := iterstep(o.pval);
+		if(d){
+			o.refkind = 1;
+			return mkresult(mkundef(), 1);
+		}
+		ci := o.off;
+		o.off++;
+		return mkresult(itcall2(o.gfn, v, mkint(ci), o.pval), 0);
+	}
+	if(o.etype == 11){
+		for(;;){
+			(v, d) := iterstep(o.pval);
+			if(d){
+				o.refkind = 1;
+				return mkresult(mkundef(), 1);
+			}
+			ci := o.off;
+			o.off++;
+			if(truthy(itcall2(o.gfn, v, mkint(ci), o.pval)))
+				return mkresult(v, 0);
+		}
+	}
+	if(o.etype == 12){
+		if(o.off >= o.nelem){
+			o.refkind = 1;
+			iterclose(o.pval);
+			return mkresult(mkundef(), 1);
+		}
+		(v, d) := iterstep(o.pval);
+		if(d){
+			o.refkind = 1;
+			return mkresult(mkundef(), 1);
+		}
+		o.off++;
+		return mkresult(v, 0);
+	}
+	if(o.etype == 13){
+		while(o.off < o.nelem){
+			(v, d) := iterstep(o.pval);
+			if(d){
+				o.refkind = 1;
+				return mkresult(mkundef(), 1);
+			}
+			o.off++;
+		}
+		(v, d) := iterstep(o.pval);
+		if(d){
+			o.refkind = 1;
+			return mkresult(mkundef(), 1);
+		}
+		return mkresult(v, 0);
+	}
+	if(o.etype == 14){
+		for(;;){
+			if(o.sfn.tag != JsRead->VUNDEF){
+				rr0 := iterstepclose2(o.sfn, o.pval);
+				if(!truthy(getprop(rr0, "done")))
+					return rr0;
+				o.sfn = mkundef();
+			}
+			(v, d) := iterstep(o.pval);
+			if(d){
+				o.refkind = 1;
+				return mkresult(mkundef(), 1);
+			}
+			ci := o.off;
+			o.off++;
+			inner := itcall2(o.gfn, v, mkint(ci), o.pval);
+			if(inner.tag != JsRead->VOBJ &&
+			   inner.tag != JsRead->VFUNC){
+				iterclosequiet(o.pval);
+				typethrow("mapper result is not iterable");
+			}
+			itv: JsRead->V;
+			itv = mkundef();
+			{
+				ivm := getprop(inner, "@@iterator");
+				if(ivm.tag == JsRead->VFUNC ||
+				   ivm.tag == VNATIVE){
+					itv = callv(curg, currr, ivm,
+						inner, nil);
+					if(itv.tag != JsRead->VOBJ &&
+					   itv.tag != JsRead->VFUNC)
+						typethrow("iterator method did not return an object");
+				}else if(ivm.tag != JsRead->VUNDEF &&
+				         ivm.tag != JsRead->VNULL)
+					typethrow("@@iterator is not callable");
+				else{
+					nxm := getprop(inner, "next");
+					if(nxm.tag != JsRead->VFUNC &&
+					   nxm.tag != VNATIVE)
+						typethrow("mapper result is not iterable");
+					itv = inner;
+				}
+			} exception e {
+			"*" =>
+				saved := throwval;
+				iterclosequiet(o.pval);
+				throwval = saved;
+				raise e;
+			}
+			o.sfn = itv;
+		}
+	}
+	return mkresult(mkundef(), 1);
+}
+
+iterlazynext(o: ref JsRead->Obj): JsRead->V
+{
+	if(o.pstate != 0)
+		typethrow("iterator helper is already running");
+	o.pstate = 1;
+	rv: JsRead->V;
+	{
+		rv = iterlazynext0(o);
+	} exception e {
+	"*" =>
+		o.pstate = 0;
+		raise e;
+	}
+	o.pstate = 0;
+	return rv;
 }
 
 mathpow(x: real, n: int): real
@@ -42520,9 +43145,38 @@ proxy_desc(ov: JsRead->V, kn: string): JsRead->V
 	if(rv.tag != JsRead->VOBJ ||
 	   rv.o.nkind == OK_SYMBOL)
 		typethrow("proxy descriptor is not an object");
+	# ToPropertyDescriptor: HasProperty then Get in spec order
+	desc := ref JsRead->Obj;
+	desc.nkind = OK_PLAIN;
+	if(hasprop(rv, "enumerable", 0) != 0)
+		setplain(desc, "enumerable",
+			mkbool(truthy(getprop(rv, "enumerable"))));
+	if(hasprop(rv, "configurable", 0) != 0)
+		setplain(desc, "configurable",
+			mkbool(truthy(getprop(rv, "configurable"))));
+	if(hasprop(rv, "value", 0) != 0)
+		setplain(desc, "value", getprop(rv, "value"));
+	if(hasprop(rv, "writable", 0) != 0)
+		setplain(desc, "writable",
+			mkbool(truthy(getprop(rv, "writable"))));
+	if(hasprop(rv, "get", 0) != 0){
+		gv := getprop(rv, "get");
+		if(gv.tag != JsRead->VUNDEF && !callable(gv))
+			typethrow("getter must be a function");
+		setplain(desc, "get", gv);
+	}
+	if(hasprop(rv, "set", 0) != 0){
+		sv := getprop(rv, "set");
+		if(sv.tag != JsRead->VUNDEF && !callable(sv))
+			typethrow("setter must be a function");
+		setplain(desc, "set", sv);
+	}
+	if((hasplain(desc, "get") || hasplain(desc, "set")) &&
+	   (hasplain(desc, "value") || hasplain(desc, "writable")))
+		typethrow("invalid property descriptor");
 	rconf := 0;
-	if(getprop(rv, "configurable").tag != JsRead->VUNDEF &&
-	   !truthy(getprop(rv, "configurable")))
+	if(!hasplain(desc, "configurable") ||
+	   !truthy(getplain(desc, "configurable")))
 		rconf = 1;
 	if(inv_own(tv, kn)){
 		fl := inv_flags(tv, kn);
@@ -42532,32 +43186,27 @@ proxy_desc(ov: JsRead->V, kn: string): JsRead->V
 		if(tconf){
 			if(!rconf)
 				typethrow("proxy descriptor invariant");
-			if(getprop(rv, "enumerable").tag !=
-			   JsRead->VUNDEF &&
-			   truthy(getprop(rv, "enumerable")) !=
+			if(hasplain(desc, "enumerable") &&
+			   truthy(getplain(desc, "enumerable")) !=
 			   ((fl & P_NONENUM) == 0))
 				typethrow("proxy descriptor invariant");
 			raw := inv_get(tv, kn);
 			if(raw.tag == JsRead->VOBJ &&
 			   raw.o.nkind == OK_ACCESSOR){
-				if(getprop(rv, "get").tag !=
-				   JsRead->VUNDEF &&
-				   !sameval(getprop(rv, "get"),
+				if(hasplain(desc, "get") &&
+				   !sameval(getplain(desc, "get"),
 				    raw.o.gfn))
 					typethrow("proxy descriptor invariant");
-				if(getprop(rv, "set").tag !=
-				   JsRead->VUNDEF &&
-				   !sameval(getprop(rv, "set"),
+				if(hasplain(desc, "set") &&
+				   !sameval(getplain(desc, "set"),
 				    raw.o.sfn))
 					typethrow("proxy descriptor invariant");
 			}else if((fl & P_NONWRITE) != 0){
-				if(getprop(rv, "writable").tag !=
-				   JsRead->VUNDEF &&
-				   truthy(getprop(rv, "writable")))
+				if(hasplain(desc, "writable") &&
+				   truthy(getplain(desc, "writable")))
 					typethrow("proxy descriptor invariant");
-				if(getprop(rv, "value").tag !=
-				   JsRead->VUNDEF &&
-				   !sameval(getprop(rv, "value"),
+				if(hasplain(desc, "value") &&
+				   !sameval(getplain(desc, "value"),
 				    raw))
 					typethrow("proxy descriptor invariant");
 			}
@@ -42568,7 +43217,7 @@ proxy_desc(ov: JsRead->V, kn: string): JsRead->V
 		if(rconf)
 			typethrow("proxy descriptor invariant");
 	}
-	return rv;
+	return mkobj(desc);
 }
 
 proxy_getproto(ov: JsRead->V): JsRead->V
@@ -42828,6 +43477,189 @@ setslot(o: ref JsRead->Obj, pv: JsRead->V): int
 	o.proto = pv.o;
 	o.nullproto = 0;
 	return 1;
+}
+
+proxy_set_rcv(p: JsRead->V, name: string, val: JsRead->V,
+	rcv: JsRead->V): int
+{
+	tr := proxytrap(p, "set");
+	if(tr.tag == JsRead->VFUNC || tr.tag == VNATIVE){
+		four := array[4] of JsRead->V;
+		four[0] = p.o.pval;
+		four[1] = trapkey(name);
+		four[2] = val;
+		four[3] = rcv;
+		sb := truthy(callv(curg, currr, tr, p.o.gfn, four));
+		if(!sb)
+			return 0;
+		tv := p.o.pval;
+		if(!inv_own(tv, name) && inv_frozen(tv))
+			typethrow("proxy set invariant");
+		if(inv_own(tv, name)){
+			fl := inv_flags(tv, name);
+			raw := inv_get(tv, name);
+			if(raw.tag == JsRead->VOBJ &&
+			   raw.o.nkind == OK_ACCESSOR){
+				if((fl & P_NONCONF) != 0 &&
+				   raw.o.sfn.tag != JsRead->VFUNC &&
+				   raw.o.sfn.tag != VNATIVE)
+					typethrow("proxy set invariant");
+			}else if((fl & P_NONCONF) != 0 &&
+			   (fl & P_NONWRITE) != 0 &&
+			   !sameval(val, raw))
+				typethrow("proxy set invariant");
+		}
+		return 1;
+	}
+	return ordinary_set_receiver_block(p.o.pval, name, val, rcv);
+}
+
+ordinary_set_receiver_block(tv: JsRead->V, name: string,
+	val: JsRead->V, rcv: JsRead->V): int
+{
+	if(tv.tag == JsRead->VOBJ && tv.o.nkind == OK_PROXY)
+		return proxy_set_rcv(tv, name, val, rcv);
+	found := 0;
+	accessor := 0;
+	setf: JsRead->V;
+	setf = mkundef();
+	writable := 1;
+	if(tv.tag == JsRead->VOBJ){
+		if(tv.o.nkind == OK_LIST && tv.o.takind == 0 &&
+		   arrayname(name) >= 0){
+			ai := arrayname(name);
+			if(ai < tv.o.nelem ||
+			   hasplain(tv.o, elemkey(ai))){
+				found = 1;
+				writable = 1;
+			}
+		}
+		if(found == 0){
+			q := tv.o;
+			for(d := 0; d < 32 && q != nil; d++){
+				if(q.nkind == OK_LIST &&
+				   q.takind == 0 && arrayname(name) >= 0){
+					ai := arrayname(name);
+					if(ai < q.nelem){
+						found = 1;
+						writable = 1;
+						break;
+					}
+				}
+				if(hasplain(q, name)){
+					rawq := getplain(q, name);
+					flq := pfget(q, name);
+					found = 1;
+					if(rawq.tag == JsRead->VOBJ &&
+					   rawq.o.nkind == OK_ACCESSOR){
+						accessor = 1;
+						setf = rawq.o.sfn;
+					}else if((flq & P_NONWRITE) != 0)
+						writable = 0;
+					break;
+				}
+				if(q.nullproto != 0)
+					break;
+				if(q.proto != nil)
+					q = q.proto;
+				else if(q == objproto)
+					break;
+				else
+					q = objproto;
+			}
+		}
+	}else if(tv.tag == JsRead->VFUNC){
+		if(hasfprop(tv.f, name)){
+			found = 1;
+			writable = 1;
+		}
+	}else if(tv.tag != VNATIVE)
+		return 0;
+	if(found != 0 && accessor != 0){
+		if(setf.tag == JsRead->VFUNC || setf.tag == VNATIVE){
+			one := array[1] of JsRead->V;
+			one[0] = val;
+			callv(curg, currr, setf, rcv, one);
+			return 1;
+		}
+		return 0;
+	}
+	if(found != 0 && writable == 0)
+		return 0;
+	if(isobjv(rcv) == 0)
+		return 0;
+	if(rcv.tag == JsRead->VOBJ && rcv.o.nkind == OK_PROXY){
+		exist := proxy_desc(rcv, name);
+		dsc := ref JsRead->Obj;
+		dsc.nkind = OK_PLAIN;
+		setplain(dsc, "value", val);
+		dobj := ref JsRead->Obj;
+		dobj.nkind = OK_PLAIN;
+		setplain(dobj, "value", val);
+		full := 0;
+		if(exist.tag == JsRead->VOBJ &&
+		   exist.o.nkind != OK_SYMBOL){
+			if(hasplain(exist.o, "get") ||
+			   hasplain(exist.o, "set"))
+				return 0;
+			if(hasplain(exist.o, "writable") &&
+			   !truthy(getplain(exist.o, "writable")))
+				return 0;
+		}else
+			full = 1;
+		if(full != 0){
+			setplain(dsc, "writable", mkbool(1));
+			setplain(dsc, "enumerable", mkbool(1));
+			setplain(dsc, "configurable", mkbool(1));
+			setplain(dobj, "writable", mkbool(1));
+			setplain(dobj, "enumerable", mkbool(1));
+			setplain(dobj, "configurable", mkbool(1));
+		}
+		defok = 1;
+		{
+			proxy_define(rcv, name, dsc, mkobj(dobj));
+		} exception ex {
+		"js: throw" =>
+			return 0;
+		* =>
+			raise ex;
+		}
+		return defok;
+	}
+	if(tv.tag == JsRead->VOBJ &&
+	   rcv.tag == JsRead->VOBJ && tv.o == rcv.o){
+		setprop(tv, name, val);
+		return setok;
+	}
+	if(tv.tag == JsRead->VFUNC &&
+	   rcv.tag == JsRead->VFUNC && tv.f == rcv.f){
+		setprop(tv, name, val);
+		return setok;
+	}
+	if(rcv.tag == JsRead->VOBJ){
+		if(rcv.o.nkind == OK_LIST && rcv.o.takind == 0 &&
+		   arrayname(name) >= 0){
+			ai := arrayname(name);
+			if(ai < rcv.o.nelem ||
+			   hasplain(rcv.o, elemkey(ai))){
+				setprop(rcv, name, val);
+				return setok;
+			}
+		}
+		if(hasplain(rcv.o, name)){
+			rawr := getplain(rcv.o, name);
+			flr := pfget(rcv.o, name);
+			if(rawr.tag == JsRead->VOBJ &&
+			   rawr.o.nkind == OK_ACCESSOR)
+				return 0;
+			if((flr & P_NONWRITE) != 0)
+				return 0;
+			setplain(rcv.o, name, val);
+			return 1;
+		}
+	}
+	setprop(rcv, name, val);
+	return setok;
 }
 
 # OrdinarySet(target, P, V, Receiver=proxy) when the set trap is absent
@@ -47235,8 +48067,10 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			JsRead->VFUNC or VNATIVE =>
 				ts = "function";
 			JsRead->VOBJ =>
-				if(o.o.nkind == OK_BOUND ||
-				   o.o.nkind == OK_PROXY ||
+				if(o.o.nkind == OK_PROXY){
+					if(callable(o) != 0)
+						ts = "function";
+				}else if(o.o.nkind == OK_BOUND ||
 				   o.o.nkind == OK_ASYNC)
 					ts = "function";
 				else if(o.o.nkind == OK_SYMBOL)
