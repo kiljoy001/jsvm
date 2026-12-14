@@ -113,7 +113,7 @@ N_TA_SUBARRAY, N_TA_SET, N_TA_SLICE, N_TA_TAG,
 N_ITER_CTOR, N_ITER_FROM, N_ITER_CONCAT, N_ITER_MAP, N_ITER_FILTER,
 N_ITER_TAKE, N_ITER_DROP, N_ITER_FLATMAP, N_ITER_REDUCE, N_ITER_TOARRAY,
 N_ITER_FOREACH, N_ITER_SOME, N_ITER_EVERY, N_ITER_FIND,
-N_BIGINT_CTOR, N_BIGINT_ASINT, N_BIGINT_ASUINT,
+N_BIGINT_CTOR, N_BIGINT_ASINT, N_BIGINT_ASUINT, N_BIGINT_VALUEOF,
 N_TYPEDARRAY_CTOR, N_TA_FROM, N_TA_OF,
 N_ARR_SHIFT, N_ARR_UNSHIFT,
 N_DATE_SETYEAR, N_DATE_SETFULL, N_DATE_SETMONTH, N_DATE_SETDATE,
@@ -12521,6 +12521,152 @@ wbdivmod(a: ref JsRead->Big, b: ref JsRead->Big): (ref JsRead->Big, ref JsRead->
 	return (q, rem);
 }
 
+# ---- bit-level wide operations (base 2^32 words) ----
+WBW: con 5;
+
+# magnitude + sign -> 160-bit two's complement words
+wbwords(g: ref JsRead->Big): array of big
+{
+	w := array[WBW] of big;
+	for(i := 0; i < WBW; i++)
+		w[i] = big 0;
+	v := wbmk(0, g.limbs[0], g.limbs[1]);
+	for(k := 0; k < WBW; k++){
+		x := big 0;
+		for(b := 0; b < 32; b++){
+			bit := v.limbs[0] % big 2;
+			x = x | (bit << b);
+			v = wbdiv2(v);
+		}
+		w[k] = x;
+	}
+	if(g.neg != 0){
+		carry := big 1;
+		for(k = 0; k < WBW; k++){
+			x9 := (big 4294967295 - w[k]) + carry;
+			if(x9 > big 4294967295){
+				x9 = x9 - big 4294967296;
+				carry = big 1;
+			}else
+				carry = big 0;
+			w[k] = x9;
+		}
+	}
+	return w;
+}
+
+wbfromwords(w: array of big, neg: int): ref JsRead->Big
+{
+	r := wbmk(0, big 0, big 0);
+	one := wbmk(0, big 1, big 0);
+	for(k := WBW - 1; k >= 0; k--){
+		for(b := 31; b >= 0; b--){
+			r = wbmul2(r);
+			if(((w[k] >> b) & big 1) != big 0)
+				r = wbadd(r, one, 0);
+		}
+	}
+	r.neg = neg;
+	return wbnorm(r);
+}
+
+# op: 0 and, 1 or, 2 xor
+wbbitop(a: ref JsRead->Big, b: ref JsRead->Big,
+        op: int): ref JsRead->Big
+{
+	wa := wbwords(a);
+	wb := wbwords(b);
+	w := array[WBW] of big;
+	for(k := 0; k < WBW; k++){
+		if(op == 0)
+			w[k] = wa[k] & wb[k];
+		else if(op == 1)
+			w[k] = wa[k] | wb[k];
+		else
+			w[k] = wa[k] ^ wb[k];
+	}
+	neg := 0;
+	if((w[WBW - 1] & big 2147483648) != big 0){
+		neg = 1;
+		carry := big 1;
+		for(k = 0; k < WBW; k++){
+			x9 := (big 4294967295 - w[k]) + carry;
+			if(x9 > big 4294967295){
+				x9 = x9 - big 4294967296;
+				carry = big 1;
+			}else
+				carry = big 0;
+			w[k] = x9;
+		}
+	}
+	return wbfromwords(w, neg);
+}
+
+# shift by n bits (n >= 0); left when left != 0, arithmetic otherwise
+wbshift(a: ref JsRead->Big, n: int, left: int): ref JsRead->Big
+{
+	if(n == 0)
+		return a;
+	if(n > 159){
+		if(left != 0)
+			return wbmk(0, big 0, big 0);
+		if(a.neg != 0)
+			return wbmk(1, big 1, big 0);
+		return wbmk(0, big 0, big 0);
+	}
+	wa := wbwords(a);
+	w := array[WBW] of big;
+	for(k := 0; k < WBW; k++)
+		w[k] = big 0;
+	word := n / 32;
+	bits := n % 32;
+	if(left != 0){
+		for(k := WBW - 1; k >= 0; k--){
+			src := k - word;
+			if(src < 0)
+				continue;
+			x9 := wa[src] << bits;
+			if(bits > 0 && src - 1 >= 0)
+				x9 = x9 | (wa[src - 1] >> (32 - bits));
+			w[k] = x9 & big 4294967295;
+		}
+	}else{
+		fill := big 0;
+		if(a.neg != 0)
+			fill = big 4294967295;
+		for(k := 0; k < WBW; k++){
+			src := k + word;
+			if(src >= WBW){
+				w[k] = fill;
+				continue;
+			}
+			x9 := wa[src] >> bits;
+			if(bits > 0){
+				if(src + 1 < WBW)
+					x9 = x9 | (wa[src + 1] << (32 - bits));
+				else
+					x9 = x9 | (fill << (32 - bits));
+			}
+			w[k] = x9 & big 4294967295;
+		}
+	}
+	neg := 0;
+	if((w[WBW - 1] & big 2147483648) != big 0){
+		neg = 1;
+		carry := big 1;
+		for(k = 0; k < WBW; k++){
+			x9 := (big 4294967295 - w[k]) + carry;
+			if(x9 > big 4294967295){
+				x9 = x9 - big 4294967296;
+				carry = big 1;
+			}else
+				carry = big 0;
+			w[k] = x9;
+		}
+	}
+	return wbfromwords(w, neg);
+}
+
 wbv(g: ref JsRead->Big): JsRead->V
 {
 	v: JsRead->V;
@@ -23777,6 +23923,14 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(x.tag == JsRead->VINT || x.tag == JsRead->VBOOL)
 			return mkbig(tobig(x));
 		typethrow("Cannot convert to BigInt");
+	}
+	if(id == N_BIGINT_VALUEOF){
+		if(recv.tag == JsRead->VBIG)
+			return recv;
+		if(recv.tag == JsRead->VOBJ && recv.o.nkind == OK_BOX &&
+		   recv.o.pval.tag == JsRead->VBIG)
+			return recv.o.pval;
+		typethrow("not a BigInt");
 	}
 	if(id == N_BIGINT_ASINT || id == N_BIGINT_ASUINT){
 		# ToIndex(bits): ToNumber, truncate, reject non-finite/negative
@@ -37404,6 +37558,39 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 					typethrow("Cannot mix BigInt and other types");
 				if(kind[op] == K_SHR)
 					typethrow("BigInts have no unsigned right shift");
+				aw2 := av.g != nil && av.g.w != 0;
+				bw2 := bv.g != nil && bv.g.w != 0;
+				if(aw2 || bw2){
+					ag2 := av.g;
+					if(ag2 == nil || ag2.w == 0)
+						ag2 = wbfrombig(av.bigv);
+					bg2 := bv.g;
+					if(bg2 == nil || bg2.w == 0)
+						bg2 = wbfrombig(bv.bigv);
+					if(kind[op] == K_AND){
+						pushv(fr, wbv(wbbitop(ag2, bg2, 0)));
+						continue;
+					}
+					if(kind[op] == K_OR){
+						pushv(fr, wbv(wbbitop(ag2, bg2, 1)));
+						continue;
+					}
+					if(kind[op] == K_XOR){
+						pushv(fr, wbv(wbbitop(ag2, bg2, 2)));
+						continue;
+					}
+					shb := tobig(bv);
+					left := kind[op] == K_SHL;
+					if(shb < big 0){
+						left = left == 0;
+						shb = -shb;
+					}
+					if(shb > big 1000)
+						shb = big 1000;
+					pushv(fr, wbv(wbshift(ag2,
+						int shb, left)));
+					continue;
+				}
 				xb := tobig(av);
 				yb := tobig(bv);
 				if(kind[op] == K_AND)
@@ -37452,9 +37639,13 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			ov := popv(fr);
 			if(ov.tag == JsRead->VOBJ || ov.tag == JsRead->VFUNC)
 				ov = toprim(g, rr, ov, "number");
-			if(ov.tag == JsRead->VBIG)
-				pushv(fr, mkbig(-tobig(ov) - big 1));
-			else
+			if(ov.tag == JsRead->VBIG){
+				if(ov.g != nil && ov.g.w != 0)
+					pushv(fr, wbv(wbbitop(ov.g,
+						wbmk(1, big 1, big 0), 2)));
+				else
+					pushv(fr, mkbig(-tobig(ov) - big 1));
+			}else
 				pushv(fr, mkint(~int numval(ov)));
 		K_DEFINE_ARRAY_EL =>
 			val := fr.stk[fr.sp-1];
@@ -39397,10 +39588,10 @@ if(root.tag != JsRead->VFUNC){
 	bigproto.nkind = OK_PLAIN;
 	setplain(bigproto, "constructor", mkn(N_BIGINT_CTOR, "BigInt"));
 	setplain(bigproto, "toString", mkn(N_BIGINT_TOSTRING, "toString"));
-	setplain(bigproto, "valueOf", mkn(N_VALUEOF, "valueOf"));
-	pfset(bigproto, "constructor", P_NONENUM | P_NONWRITE, 1);
-	pfset(bigproto, "toString", P_NONENUM | P_NONWRITE, 1);
-	pfset(bigproto, "valueOf", P_NONENUM | P_NONWRITE, 1);
+	setplain(bigproto, "valueOf", mkn(N_BIGINT_VALUEOF, "valueOf"));
+	pfset(bigproto, "constructor", P_NONENUM, 1);
+	pfset(bigproto, "toString", P_NONENUM, 1);
+	pfset(bigproto, "valueOf", P_NONENUM, 1);
 	setplain(bigproto, "@@toStringTag", mkstr("BigInt"));
 	pfset(bigproto, "@@toStringTag", P_NONENUM | P_NONWRITE, 1);
 	setplain(bigp, "prototype", mkobj(bigproto));
