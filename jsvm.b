@@ -10868,7 +10868,9 @@ getsubst1(matched: string, str: string, position: int,
 			out += str[0:position];
 			i += 2;
 		}else if(c == '\''){
-			out += str[position+len matched:];
+			tp := position + len matched;
+			if(tp < len str)
+				out += str[tp:];
 			i += 2;
 		}else if(c == '<'){
 			out += "$<";
@@ -10894,12 +10896,9 @@ indexoffrom(s: string, sub: string, from: int): int
 	if(from < 0)
 		from = 0;
 	if(from > len s)
-		return -1;
-	if(sub == ""){
-		if(from <= len s)
-			return from;
-		return -1;
-	}
+		from = len s;
+	if(sub == "")
+		return from;
 	for(i := from; i + len sub <= len s; i++)
 		if(s[i:i+len sub] == sub)
 			return i;
@@ -22720,6 +22719,7 @@ rxparse_seq(pat: string): int
 		i = ni;
 		rxmin[rxn-1] = mn;
 		rxmax[rxn-1] = mx;
+		rxlazy[rxn-1] = lz;
 	}
 	return 1;
 }
@@ -23597,7 +23597,9 @@ rxsubstv(rep: string, s: string, pos: int, matched: string,
 			continue;
 		}
 		if(d == '\''){
-			out += s[pos+len matched:];
+			tp2 := pos + len matched;
+			if(tp2 < len s)
+				out += s[tp2:];
 			i += 2;
 			continue;
 		}
@@ -37953,6 +37955,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		return mkbool(0);
 	}
 	if(id == N_OBJ_ISPROTO){
+		if(recv.tag == JsRead->VUNDEF || recv.tag == JsRead->VNULL)
+			typethrow("cannot convert undefined or null to object");
 		av := argat(argv, 0);
 		if(av.tag == JsRead->VOBJ &&
 		   av.o.nkind == OK_SYMBOL)
@@ -37960,8 +37964,6 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(av.tag != JsRead->VOBJ && av.tag != JsRead->VFUNC &&
 		   av.tag != VNATIVE)
 			return mkbool(0);
-		if(recv.tag == JsRead->VUNDEF || recv.tag == JsRead->VNULL)
-			typethrow("cannot convert undefined or null to object");
 		cur := av;
 		for(di := 0; di < 64; di++){
 			cur = getprotoofv(cur);
