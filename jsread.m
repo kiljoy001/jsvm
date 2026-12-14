@@ -105,6 +105,9 @@ Obj: adt {
 	cell:	ref Obj;	# live-binding cell for module exports
 	isbind:	int;		# namespace property is a live binding
 	isns:	int;		# module namespace exotic object
+	hkeys:	array of int;	# weak collection hash table
+	hvals:	array of int;
+	wid:	int;		# weak collection key identity
 };
 
 Func: adt {
@@ -127,6 +130,7 @@ Func: adt {
 	props:	array of Prop;
 	nprop:	int;
 	rr:	ref R;		# atom/object table this code was decoded from
+	wid:	int;		# weak collection key identity
 };
 
 V: adt {

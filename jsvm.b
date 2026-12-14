@@ -32234,6 +32234,157 @@ rxstrnext(g: ref G, rr: ref JsRead->R, o: ref JsRead->Obj): JsRead->V
 	return mkresult(res, 0);
 }
 
+wkeyid(k: JsRead->V): int
+{
+	if(k.tag == JsRead->VOBJ && k.o != nil){
+		if(k.o.wid == 0){
+			nextwid++;
+			k.o.wid = nextwid;
+		}
+		return k.o.wid;
+	}
+	if(k.tag == JsRead->VFUNC && k.f != nil){
+		if(k.f.wid == 0){
+			nextwid++;
+			k.f.wid = nextwid;
+		}
+		return k.f.wid;
+	}
+	return 0;
+}
+
+whash(id: int, cap: int): int
+{
+	b := big id * big 2654435761;
+	return int (b % big cap);
+}
+
+wmapfind(o: ref JsRead->Obj, k: JsRead->V): int
+{
+	id: int;
+	cap: int;
+	pos: int;
+	hk: int;
+	ei: int;
+	id = wkeyid(k);
+	if(id == 0)
+		return -1;
+	cap = len o.hkeys;
+	if(cap == 0){
+		for(i := 0; i < o.nelem; i++)
+			if(samezero(o.elems[i], k))
+				return i;
+		return -1;
+	}
+	pos = whash(id, cap);
+	for(st := 0; st < cap; st++){
+		hk = o.hkeys[pos];
+		if(hk == 0)
+			return -1;
+		if(hk == id){
+			ei = o.hvals[pos];
+			if(ei >= 0 && ei < o.nelem &&
+			   samezero(o.elems[ei], k))
+				return ei;
+		}
+		pos++;
+		if(pos >= cap)
+			pos = 0;
+	}
+	return -1;
+}
+
+wmapadd(o: ref JsRead->Obj, k: JsRead->V)
+{
+	id: int;
+	need: int;
+	cap: int;
+	nc: int;
+	hk: array of int;
+	hv: array of int;
+	ki: int;
+	ps: int;
+	pos: int;
+	ft: int;
+	hv0: int;
+	id = wkeyid(k);
+	if(id == 0)
+		return;
+	need = o.nelem;
+	cap = len o.hkeys;
+	if(cap == 0 || need * 4 >= cap * 3){
+		nc = 16;
+		if(cap > 0)
+			nc = cap * 2;
+		while(need * 4 >= nc * 3)
+			nc = nc * 2;
+		hk = array[nc] of int;
+		hv = array[nc] of int;
+		for(i := 0; i < o.nelem; i++){
+			ki = wkeyid(o.elems[i]);
+			if(ki == 0)
+				continue;
+			ps = whash(ki, nc);
+			while(hk[ps] != 0){
+				ps++;
+				if(ps >= nc)
+					ps = 0;
+			}
+			hk[ps] = ki;
+			hv[ps] = i;
+		}
+		o.hkeys = hk;
+		o.hvals = hv;
+		return;
+	}
+	pos = whash(id, cap);
+	ft = -1;
+	for(;;){
+		hv0 = o.hkeys[pos];
+		if(hv0 == 0){
+			if(ft >= 0)
+				pos = ft;
+			o.hkeys[pos] = id;
+			o.hvals[pos] = o.nelem - 1;
+			return;
+		}
+		if(hv0 == -1 && ft < 0)
+			ft = pos;
+		pos++;
+		if(pos >= cap)
+			pos = 0;
+	}
+}
+
+wmaphashrebuild(o: ref JsRead->Obj)
+{
+	cap: int;
+	hk: array of int;
+	hv: array of int;
+	ki: int;
+	ps: int;
+	cap = len o.hkeys;
+	if(cap == 0)
+		return;
+	hk = array[cap] of int;
+	hv = array[cap] of int;
+	for(i := 0; i < o.nelem; i++){
+		ki = wkeyid(o.elems[i]);
+		if(ki == 0)
+			continue;
+		ps = whash(ki, cap);
+		while(hk[ps] != 0){
+			ps++;
+			if(ps >= cap)
+				ps = 0;
+		}
+		hk[ps] = ki;
+		hv[ps] = i;
+	}
+	o.hkeys = hk;
+	o.hvals = hv;
+}
+
 native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsRead->V): JsRead->V
 {
 	# one-shot: true only when this very native invocation is a [[Construct]]
@@ -41864,12 +42015,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			ismap := 0;
 			if(o.nkind == OK_MAP)
 				ismap = 1;
-			if(o.refkind == 0){
-				adder = getprop(setv, "add");
-				if(ismap != 0)
-					adder = getprop(setv, "set");
-			}
-			if(o.refkind == 0 && !callable(adder))
+			adder = getprop(setv, "add");
+			if(ismap != 0)
+				adder = getprop(setv, "set");
+			if(!callable(adder))
 				typethrow("add is not callable");
 			iv := getprop(src, "@@iterator");
 			if(callable(iv) == 0)
@@ -41888,26 +42037,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				if(truthy(getprop(nextres, "done")))
 					break;
 				item := getprop(nextres, "value");
-				if(o.refkind == 1){
-					if(o.nkind == OK_SET){
-						if(item.tag != JsRead->VOBJ &&
-						   item.tag != JsRead->VFUNC)
-							typethrow("WeakSet value is not an object");
-						if(!setloc_has(o, item))
-							listpush(o, item);
-					}else{
-						if(item.tag != JsRead->VOBJ &&
-						   item.tag != JsRead->VFUNC &&
-						   item.tag != VNATIVE)
-							typethrow("iterator value is not an entry object");
-						kv0 := getprop(item, "0");
-						vv0 := getprop(item, "1");
-						if(!setloc_has(o, kv0)){
-							listpush(o, kv0);
-							listpush(o.pval.o, vv0);
-						}
-					}
-				}else if(ismap == 0){
+				if(ismap == 0){
 					onea := array[1] of JsRead->V;
 					onea[0] = item;
 					{
@@ -42043,10 +42173,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(!callable(cbv))
 				typethrow("callbackfn is not a function");
 		}
-		at := -1;
-		for(i := 0; i < o.nelem; i++)
-			if(samezero(o.elems[i], k))
-				at = i;
+		at := wmapfind(o, k);
 		if(at >= 0)
 			return vs.elems[at];
 		v: JsRead->V;
@@ -42057,13 +42184,11 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			ca[0] = k;
 			v = callv(g, rr, cbv, mkundef(), ca);
 		}
-		at = -1;
-		for(i = 0; i < o.nelem; i++)
-			if(samezero(o.elems[i], k))
-				at = i;
+		at = wmapfind(o, k);
 		if(at < 0){
 			listpush(o, k);
 			listpush(vs, v);
+			wmapadd(o, k);
 		}else
 			vs.elems[at] = v;
 		return v;
@@ -42077,10 +42202,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			typethrow("not a weak collection");
 		o := recv.o;
 		k := argat(argv, 0);
-		at := -1;
-		for(i := 0; i < o.nelem; i++)
-			if(samezero(o.elems[i], k))
-				at = i;
+		at: int;
 		if(ism){
 			vs := o.pval.o;
 			if(id == N_WMAP_SET){
@@ -42091,13 +42213,16 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				   k.o.nkind == OK_SYMBOL &&
 				   canholdweak(k) == 0)
 					typethrow("invalid weak key");
+				at = wmapfind(o, k);
 				if(at < 0){
 					listpush(o, k);
 					listpush(vs, argat(argv, 1));
+					wmapadd(o, k);
 				}else
 					vs.elems[at] = argat(argv, 1);
 				return recv;
 			}
+			at = wmapfind(o, k);
 			if(id == N_WMAP_GET){
 				if(at < 0)
 					return mkundef();
@@ -42113,6 +42238,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			}
 			o.nelem--;
 			vs.nelem--;
+			wmaphashrebuild(o);
 			return mkbool(1);
 		}
 		if(id == N_WSET_ADD){
@@ -42123,10 +42249,14 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			   k.o.nkind == OK_SYMBOL &&
 			   canholdweak(k) == 0)
 				typethrow("invalid weak key");
-			if(at < 0)
+			at = wmapfind(o, k);
+			if(at < 0){
 				listpush(o, k);
+				wmapadd(o, k);
+			}
 			return recv;
 		}
+		at = wmapfind(o, k);
 		if(id == N_WSET_HAS)
 			return mkbool(at >= 0);
 		if(at < 0)
@@ -42134,6 +42264,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		for(j := at; j + 1 < o.nelem; j++)
 			o.elems[j] = o.elems[j+1];
 		o.nelem--;
+		wmaphashrebuild(o);
 		return mkbool(1);
 	}
 	if(id >= N_MAP_SET && id <= N_MAP_GETORINSERTCOMPUTED){
@@ -49538,6 +49669,7 @@ Frame: adt {
 
 curfr: ref Frame;
 callDepth: int;
+nextwid: int;
 framepool: array of ref Frame;
 nframepool: int;
 evalparent: ref Frame;
@@ -50034,7 +50166,10 @@ arrayname(name: string): int
 listpush(o: ref JsRead->Obj, v: JsRead->V)
 {
 	if(o.nelem >= len o.elems){
-		ne := array[len o.elems + 8] of JsRead->V;
+		nc := len o.elems * 2;
+		if(nc < 8)
+			nc = 8;
+		ne := array[nc] of JsRead->V;
 		for(i := 0; i < o.nelem; i++)
 			ne[i] = o.elems[i];
 		o.elems = ne;
