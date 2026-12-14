@@ -21323,6 +21323,32 @@ rxqlen(pat: string, i: int): int
 	return 0;
 }
 
+rxmodend(body: string, i: int): int
+{
+	if(i + 1 >= len body || body[i+1] != '?')
+		return -1;
+	j := i + 2;
+	seen := 0;
+	on := 1;
+	while(j < len body){
+		c := int body[j];
+		if(c == 'i' || c == 'm' || c == 's'){
+			seen = 1;
+			j++;
+			continue;
+		}
+		if(c == '-' && on != 0){
+			on = 0;
+			j++;
+			continue;
+		}
+		if(c == ':' && seen != 0)
+			return j + 1;
+		return -1;
+	}
+	return -1;
+}
+
 rxncaps(pat: string): int
 {
 	n := 0;
@@ -21346,7 +21372,9 @@ rxncaps(pat: string): int
 			continue;
 		}
 		if(c == '('){
-			if(i + 1 < len pat && pat[i+1] == '?'){
+			if(rxmodend(pat, i) >= 0)
+				;
+			else if(i + 1 < len pat && pat[i+1] == '?'){
 				if(i + 2 < len pat && pat[i+2] == '<' &&
 				   i + 3 < len pat &&
 				   pat[i+3] != '=' && pat[i+3] != '!')
@@ -22189,7 +22217,9 @@ rxcountgroups(body: string): int
 		}
 		if(c == '('){
 			isg := 1;
-			if(i + 2 < len body && body[i+1] == '?'){
+			if(rxmodend(body, i) >= 0)
+				isg = 0;
+			else if(i + 2 < len body && body[i+1] == '?'){
 				if(body[i+2] == ':' || body[i+2] == '=' ||
 				   body[i+2] == '!')
 					isg = 0;
@@ -22247,7 +22277,9 @@ rxprebody(body: string): int
 		if(c == '('){
 			nm := "";
 			isg := 1;
-			if(i + 2 < len body && body[i+1] == '?'){
+			if(rxmodend(body, i) >= 0)
+				isg = 0;
+			else if(i + 2 < len body && body[i+1] == '?'){
 				if(body[i+2] == ':' || body[i+2] == '=' ||
 				   body[i+2] == '!')
 					isg = 0;
@@ -22531,13 +22563,24 @@ rxparse_seq(pat: string): int
 					if((addm & delm) != 0)
 						errthrow(E_SYNTAX,
 							"invalid regexp modifier");
-					oldf := rxflags;
-					rxflags = newf;
-					if(rxgsn < 64){
-						rxgstack[rxgsn] = -(oldf + 2);
-						rxgsn++;
-					}
-					i = i + 1 + mi + 1;
+					mbody := inner[mi+1:];
+					bsm := rxprebody(mbody);
+					rxadd(8, 0, 0, mbody, 1, 1);
+					rxoff[rxn-1] = bsm;
+					rxaflags[rxn-1] = newf;
+					qm := 0;
+					if(end < len pat)
+						qm = int pat[end];
+					if(qm == '*' || qm == '+' ||
+					   qm == '?' || qm == '{'){
+						(mnm, mxm, nim, lzm) :=
+							rxquant2(pat, end);
+						i = nim;
+						rxmin[rxn-1] = mnm;
+						rxmax[rxn-1] = mxm;
+						rxlazy[rxn-1] = lzm;
+					}else
+						i = end;
 					continue;
 				}
 			}
@@ -23036,7 +23079,10 @@ rxmatchat(text: string, pos: int, ai: int): int
 				saveG9 := rxnogroup;
 				rxnogroup = nogrp8;
 				rxng = abase8[ai9];
+				orf9 := rxflags;
+				rxflags = rxaflags[ai];
 				rxparse_seq(alts8[ai9]);
+				rxflags = orf9;
 				rxng = saveN8g;
 				rxnogroup = saveG9;
 				aen9 := rxn;
@@ -23088,7 +23134,10 @@ rxmatchat(text: string, pos: int, ai: int): int
 				saveG8 := rxnogroup;
 				rxnogroup = nogrp8;
 				rxng = abase8[ai8];
+				orf8 := rxflags;
+				rxflags = rxaflags[ai];
 				rxparse_seq(alts8[ai8]);
+				rxflags = orf8;
 				rxng = saveN8g;
 				rxnogroup = saveG8;
 				aen8 := rxn;
