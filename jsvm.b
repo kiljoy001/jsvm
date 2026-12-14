@@ -14716,6 +14716,12 @@ tdcodeof(cal: string, y: int, v: JsRead->V): int
 	if(reg <= 0)
 		return -1;
 	isl := tdmonthcode_isL(v);
+	return tdcodenum(cal, y, reg, isl);
+}
+
+# month number for a parsed (monthCode month, isLeap) on a calendar
+tdcodenum(cal: string, y: int, reg: int, isl: int): int
+{
 	r := tchnumof(cal, y, reg, isl);
 	if(r == 0){
 		if(tdreject != 0)
@@ -21182,7 +21188,6 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(id == N_TD_PYM_WITH){
 			if(recv.tag != JsRead->VOBJ || recv.o.cls != TD_PYM)
 				typethrow("not a PlainYearMonth");
-			tdsetoverflow(argat(argv, 1));
 			x := argat(argv, 0);
 			tdpartialobj(x);
 			if(getprop(x, "calendar").tag != JsRead->VUNDEF ||
@@ -21205,47 +21210,79 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			   calp == "dangi")
 				(oregp, oislp) = tchregof(calp, y, mo);
 			foundp := 0;
+			mphave := 0;
+			mpnum := 0;
+			mcphave := 0;
+			mcpstr := "";
+			epv2: JsRead->V;
+			epv2 = mkundef();
+			epy2: JsRead->V;
+			epy2 = mkundef();
 			if(x.tag == JsRead->VOBJ){
-				v := getprop(x, "year");
-				if(v.tag != JsRead->VUNDEF){ y = tdint(v); foundp = 1; }
-				epv := getprop(x, "era");
-				epy := getprop(x, "eraYear");
-				if(epv.tag != JsRead->VUNDEF ||
-				   epy.tag != JsRead->VUNDEF)
+				# PrepareTemporalFields: month, monthCode, year
+				v3 := getprop(x, "month");
+				if(v3.tag != JsRead->VUNDEF){
+					mpnum = tdint(v3);
+					mphave = 1;
+				}
+				mc3 := getprop(x, "monthCode");
+				if(mc3.tag != JsRead->VUNDEF){
+					mcpstr = tdmcodestr(mc3);
+					mcphave = 1;
+				}
+				y3 := getprop(x, "year");
+				if(y3.tag != JsRead->VUNDEF){
+					y = tdint(y3);
 					foundp = 1;
-				if((epv.tag != JsRead->VUNDEF) !=
-				   (epy.tag != JsRead->VUNDEF))
-					typethrow("era and eraYear must be provided together");
-				if((calp == "chinese" || calp == "dangi") &&
-				   (epv.tag != JsRead->VUNDEF ||
-				    epy.tag != JsRead->VUNDEF))
-					typethrow("calendar does not support eras");
-				if(epv.tag == JsRead->VSTR && epy.tag != JsRead->VUNDEF)
-					y = tderatocal(epv.s, tdint(epy), calp);
-				v = getprop(x, "month");
-				if(v.tag != JsRead->VUNDEF){ mo = tdint(v); foundp = 1; }
-				else if(tdmonthcode(x) > 0) mo = tdcodeof(calp, y, x);
-				if(v.tag != JsRead->VUNDEF && tdmonthcode(x) > 0 &&
-				   tdcodeof(calp, y, x) != mo)
-					errthrow(E_RANGE, "month and monthCode conflict");
-				if(v.tag == JsRead->VUNDEF &&
-				   tdmonthcode(x) <= 0 && y != oyp &&
-				   (calp == "hebrew" || calp == "chinese" ||
-				    calp == "dangi")){
-					nmp := tchnumof(calp, y, oregp,
-						oislp);
-					if(nmp == 0){
-						if(tdreject != 0)
-							errthrow(E_RANGE,
-							"leap month does not exist");
-						nmp = tdmissmonth(calp,
-							y, oregp);
-					}
-					mo = nmp;
+				}
+				if(tdhascaleras(calp) != 0 || calp == "chinese" ||
+				   calp == "dangi"){
+					epv2 = getprop(x, "era");
+					epy2 = getprop(x, "eraYear");
+					if(epv2.tag != JsRead->VUNDEF ||
+					   epy2.tag != JsRead->VUNDEF)
+						foundp = 1;
 				}
 			}
-			if(foundp == 0 && tdmonthcode(x) <= 0)
+			tdsetoverflow(argat(argv, 1));
+			if(foundp == 0 && mcphave == 0 && mphave == 0)
 				typethrow("no recognised field for PlainYearMonth");
+			if(epv2.tag != JsRead->VUNDEF ||
+			   epy2.tag != JsRead->VUNDEF){
+				if((epv2.tag != JsRead->VUNDEF) !=
+				   (epy2.tag != JsRead->VUNDEF))
+					typethrow("era and eraYear must be provided together");
+				if(calp == "chinese" || calp == "dangi")
+					typethrow("calendar does not support eras");
+				if(epv2.tag == JsRead->VSTR &&
+				   epy2.tag != JsRead->VUNDEF)
+					y = tderatocal(epv2.s, tdint(epy2), calp);
+			}
+			mcpp := 0;
+			mcleapp := 0;
+			if(mcphave != 0)
+				(mcpp, mcleapp) = tdmcodeparse(mcpstr);
+			if(mphave != 0){
+				mo = mpnum;
+				foundp = 1;
+			}
+			if(mphave != 0 && mcphave != 0 &&
+			   tdcodenum(calp, y, mcpp, mcleapp) != mo)
+				errthrow(E_RANGE, "month and monthCode conflict");
+			if(mphave == 0 && mcphave != 0)
+				mo = tdcodenum(calp, y, mcpp, mcleapp);
+			if(mphave == 0 && mcphave == 0 && y != oyp &&
+			   (calp == "hebrew" || calp == "chinese" ||
+			    calp == "dangi")){
+				nmp := tchnumof(calp, y, oregp, oislp);
+				if(nmp == 0){
+					if(tdreject != 0)
+						errthrow(E_RANGE,
+						"leap month does not exist");
+					nmp = tdmissmonth(calp, y, oregp);
+				}
+				mo = nmp;
+			}
 			if(tdcalreal(calp) == 1){
 				(iy, im, id) := tdc2i(calp, y, mo, refd);
 				y = iy; mo = im; refd = id;
