@@ -225,6 +225,7 @@ N_BOOL_TOSTRING, N_BOOL_VALUEOF, N_FINWRAP, N_FINTHUNK,
 N_THENJOB, N_PROMISE_TRY, N_PROMISE_WITH_RESOLVERS, N_PROMISE_ALLKEYED,
 N_PROMISE_ALLSETTLEDKEYED,
 N_DATE_LOCALEDATE, N_DATE_LOCALETIME,
+N_DATE_TOSTRING,
 N_SAB_BYTELEN: con iota;
 
 # Temporal instance classes (Obj.cls for OK_PLAIN instances)
@@ -4750,7 +4751,7 @@ datefmt(o: ref JsRead->Obj): string
 	days := array[7] of {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
 	months := array[12] of {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
 		"Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
-	return sys->sprint("%s %s %02d %s %02d:%02d:%02d GMT",
+	return sys->sprint("%s %s %02d %s %02d:%02d:%02d GMT+0000 (Coordinated Universal Time)",
 		days[wd], months[mo - 1], d, dyear(y), h, mi, sec);
 }
 
@@ -5957,16 +5958,20 @@ getprop(v: JsRead->V, name: string): JsRead->V
 			return pv;
 		}
 		if(name == "byteLength" || name == "byteOffset"){
+			efflen := o.nelem;
 			if(o.pval.tag == JsRead->VOBJ &&
 			   o.pval.o.nkind == OK_ABUF){
 				if(o.pval.o.tstr == "detached")
 					typethrow("ArrayBuffer is detached");
-				# a view that no longer fits is out of bounds
-				if(o.off + o.nelem > o.pval.o.off)
+				if(o.etype == 1){
+					if(o.off > o.pval.o.off)
+						typethrow("DataView is out of bounds");
+					efflen = o.pval.o.off - o.off;
+				}else if(o.off + o.nelem > o.pval.o.off)
 					typethrow("DataView is out of bounds");
 			}
 			if(name == "byteLength")
-				return mkint(o.nelem);
+				return mkint(efflen);
 			return mkint(o.off);
 		}
 		if(name == "buffer")
@@ -6807,6 +6812,12 @@ setprop(v: JsRead->V, name: string, val: JsRead->V)
 		return;
 	}
 	o := v.o;
+	if(o.nkind == OK_SYMBOL){
+		setok = 0;
+		if(curstrict != 0)
+			typethrow("cannot set property on a primitive value");
+		return;
+	}
 	if(o.nkind == OK_BOX){
 		if(o.pval.tag == JsRead->VSTR){
 			bi := arrayname(name);
@@ -7585,6 +7596,22 @@ dclip(ms: real): real
 	return r;
 }
 
+dflr(x: real): real
+{
+	if(mt != nil)
+		return mt->floor(x);
+	if(x >= 0.0)
+		return real (int x);
+	return real (int x - 1);
+}
+
+dtruncr(x: real): real
+{
+	if(x >= 0.0)
+		return dflr(x);
+	return -dflr(-x);
+}
+
 # ToIntegerOrInfinity, clamped so MakeDay/MakeTime cannot overflow int
 dtint(r: real): int
 {
@@ -7592,7 +7619,7 @@ dtint(r: real): int
 		return 1000000000;
 	if(r < -1000000000.0)
 		return -1000000000;
-	return int r;
+	return truncr(r);
 }
 
 # MakeDay(year, monthIndex, day) -> epoch day number
@@ -7602,15 +7629,17 @@ dmakeDay(y: real, m0: real, d: real): real
 	if(isnanx(y) || isnanx(m0) || isnanx(d) || isinfx(y) ||
 	   isinfx(m0) || isinfx(d))
 		return nx;
-	yi := dtint(y);
-	mi := dtint(m0);
-	mn := mi % 12;
-	if(mn < 0)
-		mn += 12;
-	ym := yi + (mi - mn) / 12;
-	if(ym < -300000 || ym > 300000)
+	yr := dtruncr(y);
+	mr := dtruncr(m0);
+	dr := dtruncr(d);
+	q := dflr(mr / 12.0);
+	mnr := mr - q * 12.0;
+	ymr := yr + q;
+	if(ymr < -300000.0 || ymr > 300000.0)
 		return 1.0e300;
-	return real daysfrom(ym, mn + 1, 1) + real dtint(d) - 1.0;
+	yi := truncr(ymr);
+	mi := truncr(mnr);
+	return real daysfrom(yi, mi + 1, 1) + dr - 1.0;
 }
 
 # MakeTime(hours, minutes, seconds, milliseconds) -> milliseconds in day
@@ -7620,8 +7649,8 @@ dmakeTime(h: real, mi: real, s: real, ms: real): real
 	if(isnanx(h) || isnanx(mi) || isnanx(s) || isnanx(ms) ||
 	   isinfx(h) || isinfx(mi) || isinfx(s) || isinfx(ms))
 		return nx;
-	return real dtint(h) * 3600000.0 + real dtint(mi) * 60000.0 +
-		real dtint(s) * 1000.0 + real dtint(ms);
+	return dtruncr(h) * 3600000.0 + dtruncr(mi) * 60000.0 +
+		dtruncr(s) * 1000.0 + dtruncr(ms);
 }
 
 # "YYYY-MM-DD" or "YYYY-MM-DDTHH:MM:SS[.mmm]Z"
@@ -7650,6 +7679,8 @@ parseiso(s: string): real
 			return nx;
 		y = y * 10 + int ch - '0';
 	}
+	if(ng != 0 && y == 0)
+		return nx;
 	if(ng)
 		y = -y;
 	i += ylen;
@@ -7759,6 +7790,149 @@ parseiso(s: string): real
 		big ((h * 3600 + mi * 60 + se) * 1000 + msec) -
 		big off * big 1000;
 	return dclip(real msb);
+}
+
+dmonthnum(ms: string): int
+{
+	if(ms == "Jan") return 1;
+	if(ms == "Feb") return 2;
+	if(ms == "Mar") return 3;
+	if(ms == "Apr") return 4;
+	if(ms == "May") return 5;
+	if(ms == "Jun") return 6;
+	if(ms == "Jul") return 7;
+	if(ms == "Aug") return 8;
+	if(ms == "Sep") return 9;
+	if(ms == "Oct") return 10;
+	if(ms == "Nov") return 11;
+	if(ms == "Dec") return 12;
+	return 0;
+}
+
+# fallback for Date.prototype.toString / toUTCString style strings
+parsedatestr(s: string): real
+{
+	nx := infval() - infval();
+	v := parseiso(s);
+	if(!isnanx(v))
+		return v;
+	t := trim(s);
+	n := len t;
+	i := 0;
+	while(i < n && ((t[i] >= 'A' && t[i] <= 'Z') ||
+	    (t[i] >= 'a' && t[i] <= 'z')))
+		i++;
+	while(i < n && (t[i] == ' ' || t[i] == ','))
+		i++;
+	if(i >= n)
+		return nx;
+	day := 0;
+	mon := 0;
+	if(t[i] >= '0' && t[i] <= '9'){
+		while(i < n && t[i] >= '0' && t[i] <= '9'){
+			day = day * 10 + int t[i] - '0';
+			i++;
+		}
+		while(i < n && t[i] == ' ')
+			i++;
+		if(i + 3 > n)
+			return nx;
+		mon = dmonthnum(t[i:i+3]);
+		if(mon == 0)
+			return nx;
+		i += 3;
+	}else{
+		if(i + 3 > n)
+			return nx;
+		mon = dmonthnum(t[i:i+3]);
+		if(mon == 0)
+			return nx;
+		i += 3;
+		while(i < n && t[i] == ' ')
+			i++;
+		if(i >= n || t[i] < '0' || t[i] > '9')
+			return nx;
+		while(i < n && t[i] >= '0' && t[i] <= '9'){
+			day = day * 10 + int t[i] - '0';
+			i++;
+		}
+	}
+	while(i < n && t[i] == ' ')
+		i++;
+	sg := 1;
+	if(i < n && (t[i] == '+' || t[i] == '-')){
+		if(t[i] == '-')
+			sg = -1;
+		i++;
+	}
+	st := i;
+	while(i < n && t[i] >= '0' && t[i] <= '9')
+		i++;
+	if(i - st < 4)
+		return nx;
+	yv := 0;
+	for(j := st; j < i; j++)
+		yv = yv * 10 + int t[j] - '0';
+	if(sg < 0)
+		yv = -yv;
+	while(i < n && t[i] == ' ')
+		i++;
+	hh := 0; mi := 0; se := 0;
+	if(i < n && t[i] >= '0' && t[i] <= '9'){
+		hh = 0;
+		while(i < n && t[i] >= '0' && t[i] <= '9')
+			hh = hh * 10 + int t[i++] - '0';
+		if(i >= n || t[i] != ':')
+			return nx;
+		i++;
+		if(i + 2 > n)
+			return nx;
+		mi = (int t[i] - '0') * 10 + int t[i+1] - '0';
+		i += 2;
+		if(i >= n || t[i] != ':')
+			return nx;
+		i++;
+		if(i + 2 > n)
+			return nx;
+		se = (int t[i] - '0') * 10 + int t[i+1] - '0';
+		i += 2;
+	}
+	while(i < n && t[i] == ' ')
+		i++;
+	off := 0;
+	if(i + 3 <= n && t[i:i+3] == "GMT"){
+		i += 3;
+		if(i < n && (t[i] == '+' || t[i] == '-')){
+			osg := 1;
+			if(t[i] == '-')
+				osg = -1;
+			i++;
+			oh := 0;
+			om := 0;
+			cnt := 0;
+			while(i < n && t[i] >= '0' && t[i] <= '9'){
+				if(cnt < 2)
+					oh = oh * 10 + int t[i] - '0';
+				else if(cnt < 4)
+					om = om * 10 + int t[i] - '0';
+				cnt++;
+				i++;
+			}
+			if(cnt >= 4)
+				off = osg * (oh * 3600 + om * 60);
+		}
+	}else if(i + 3 <= n && t[i:i+3] == "UTC"){
+		i += 3;
+	}
+	if(day < 1 || day > 31 || yv < -271821 || yv > 275760)
+		return nx;
+	if(mon < 1 || mon > 12 || day > tddim(yv, mon))
+		return nx;
+	d := daysfrom(yv, mon, day);
+	msv := real d * 86400000.0 + real hh * 3600000.0 +
+		real mi * 60000.0 + real se * 1000.0 -
+		real off * 1000.0;
+	return dclip(msv);
 }
 
 strcmp2(a: string, b: string): int
@@ -7994,8 +8168,6 @@ getindex(v: JsRead->V, key: JsRead->V): JsRead->V
 	if(v.tag == JsRead->VNULL)
 		typethrow("null has no properties");
 	kd := key;
-	if(kd.tag == JsRead->VOBJ && kd.o.nkind == OK_BOX)
-		kd = kd.o.pval;
 	if(kd.tag == JsRead->VOBJ && kd.o.nkind == OK_SYMBOL){
 		v: JsRead->V;
 		v.tag = JsRead->VSTR;
@@ -8427,14 +8599,15 @@ f16enc(x: real): int
 		e--;
 	}
 	if(e < -14){
-		mf := x * p2r(e + 24) * 1024.0;
+		mf := x * p2r(e + 24);
 		m := int mf;
 		if(real m > mf)
 			m--;
-		if(mf - real m >= 0.5)
+		rem := mf - real m;
+		if(rem > 0.5 || (rem == 0.5 && (m & 1) != 0))
 			m++;
-		if(m > 1023)
-			m = 1023;
+		if(m >= 1024)
+			return sign | 16r0400;
 		return sign | m;
 	}
 	frac := x - 1.0;
@@ -8442,7 +8615,8 @@ f16enc(x: real): int
 	m := int mf2;
 	if(real m > mf2)
 		m--;
-	if(mf2 - real m >= 0.5)
+	rem := mf2 - real m;
+	if(rem > 0.5 || (rem == 0.5 && (m & 1) != 0))
 		m++;
 	if(m >= 1024){
 		m = 0;
@@ -9292,15 +9466,45 @@ toindex(v: JsRead->V, def: int): int
 	p := toprim(curg, currr, v, "number");
 	if(p.tag == JsRead->VBIG)
 		typethrow("Cannot convert a BigInt to a number");
+	if(p.tag == JsRead->VOBJ && p.o.nkind == OK_SYMBOL)
+		typethrow("Cannot convert a Symbol to a number");
 	x := numval(p);
-	if(isinfx(x))
-		errthrow(E_RANGE, "index out of range");
 	if(isnanx(x))
 		return 0;
-	iv := truncr(x);
-	if(real iv < -0.0 || iv < 0)
+	if(isinfx(x) || x > 9007199254740991.0 ||
+	   x < -9007199254740991.0)
 		errthrow(E_RANGE, "index out of range");
-	return iv;
+	if(x < 0.0){
+		if(x > -1.0)
+			return 0;
+		errthrow(E_RANGE, "index out of range");
+	}
+	if(x > 2147483647.0)
+		errthrow(E_RANGE, "index out of range");
+	return truncr(x);
+}
+
+toindexreal(v: JsRead->V): real
+{
+	p := toprim(curg, currr, v, "number");
+	if(p.tag == JsRead->VBIG)
+		typethrow("Cannot convert a BigInt to a number");
+	if(p.tag == JsRead->VOBJ && p.o.nkind == OK_SYMBOL)
+		typethrow("Cannot convert a Symbol to a number");
+	x := numval(p);
+	if(isnanx(x) || x == 0.0)
+		return 0.0;
+	if(isinfx(x) || x > 9007199254740991.0 ||
+	   x < -9007199254740991.0)
+		errthrow(E_RANGE, "index out of range");
+	if(x < 0.0){
+		if(x > -1.0)
+			return 0.0;
+		errthrow(E_RANGE, "index out of range");
+	}
+	if(mt != nil)
+		return mt->floor(x);
+	return real (int x);
 }
 
 # ToString that rejects Symbols (string method arguments)
@@ -28479,7 +28683,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 	if(id == N_DATE_NOW)
 		return mkreal(nowms());
 	if(id == N_DATE_PARSE)
-		return mkreal(parseiso(strval(argat(argv, 0))));
+		return mkreal(parsedatestr(symstr(argat(argv, 0))));
 	if(id == N_DATE_UTC){
 		argc := 0;
 		if(argv != nil)
@@ -28495,8 +28699,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		for(k = 0; k < 7; k++)
 			if(isnanx(nv[k]) || isinfx(nv[k]))
 				return mkreal(dclip(infval() - infval()));
-		if(dtint(nv[0]) >= 0 && dtint(nv[0]) <= 99)
-			nv[0] = 1900.0 + real dtint(nv[0]);
+		yr := dtruncr(nv[0]);
+		if(yr >= 0.0 && yr <= 99.0)
+			nv[0] = 1900.0 + yr;
 		dy := dmakeDay(nv[0], nv[1], nv[2]);
 		tm := dmakeTime(nv[3], nv[4], nv[5], nv[6]);
 		return mkreal(dclip(dy * 86400000.0 + tm));
@@ -28515,8 +28720,11 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		(y, mo, d, h, mi, sec, msec, wd) := dateparts(ms);
 		case id {
 		N_DATE_ISO =>
-			return mkstr(sys->sprint("%04d-%02d-%02dT%02d:%02d:%02d.%03dZ",
-				y, mo, d, h, mi, sec, msec));
+			return mkstr(tdyearstr(y) + "-" +
+				tdpad(mo, 2) + "-" + tdpad(d, 2) +
+				"T" + tdpad(h, 2) + ":" +
+				tdpad(mi, 2) + ":" + tdpad(sec, 2) +
+				"." + tdpad(msec, 3) + "Z");
 		N_DATE_YEAR => return mkint(y);
 		N_DATE_MONTH => return mkint(mo - 1);
 		N_DATE_DAY => return mkint(d);
@@ -34029,29 +34237,42 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 	}
 	if(id == N_SYM_FOR || id == N_SYM_KEYFOR){
 		av := argat(argv, 0);
-		k := strval(av);
-		if(av.tag == JsRead->VOBJ && av.o.nkind == OK_SYMBOL)
-			k = av.o.boxed;
 		if(id == N_SYM_KEYFOR){
+			if(av.tag != JsRead->VOBJ ||
+			   av.o.nkind != OK_SYMBOL)
+				typethrow("Symbol.keyFor requires a symbol");
+			k := av.o.boxed;
 			if(len k > 8 && k[0:8] == "@@sym:f:")
 				return mkstr(k[8:]);
 			return mkundef();
 		}
+		k := symstr(av);
 		o := ref JsRead->Obj;
 		o.nkind = OK_SYMBOL;
 		o.boxed = "@@sym:f:" + k;
+		if(symproto != nil)
+			o.proto = symproto;
 		return mkobj(o);
 	}
 	if(id == N_SYMBOL){
 		# Symbol has [[Construct]] but throws for any NewTarget
 		if(wasctor)
 			typethrow("Symbol is not a constructor");
+		hasdesc := 0;
+		desc := "";
+		if(argv != nil && len argv >= 1 &&
+		   argv[0].tag != JsRead->VUNDEF){
+			desc = symstr(argv[0]);
+			hasdesc = 1;
+		}
 		symcount++;
 		o := ref JsRead->Obj;
 		o.nkind = OK_SYMBOL;
 		o.boxed = "@@sym:u:" + sys->sprint("%d", symcount);
-		if(argv != nil && len argv >= 1 && argv[0].tag != JsRead->VUNDEF)
-			o.boxed += ":" + strval(argv[0]);
+		if(hasdesc != 0)
+			o.boxed += ":" + desc;
+		if(symproto != nil)
+			o.proto = symproto;
 		return mkobj(o);
 	}
 	if(id == N_ARR_FINDLAST || id == N_ARR_FINDLASTIDX){
@@ -34864,16 +35085,17 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			hasplain(v.o, "@@err"));
 	}
 	if(id == N_ERR_TOSTRING){
-		if(recv.tag != JsRead->VOBJ)
+		if(recv.tag != JsRead->VOBJ ||
+		   recv.o.nkind == OK_SYMBOL)
 			typethrow("this is not an object");
 		nv := getprop(recv, "name");
 		nm := "Error";
 		if(nv.tag != JsRead->VUNDEF)
-			nm = strval(nv);
+			nm = symstr(nv);
 		mv := getprop(recv, "message");
 		ms := "";
 		if(mv.tag != JsRead->VUNDEF)
-			ms = strval(mv);
+			ms = symstr(mv);
 		if(nm == "")
 			return mkstr(ms);
 		if(ms == "")
@@ -35960,24 +36182,37 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(bv.o.tstr == "detached")
 				typethrow("ArrayBuffer is detached");
 			size := bv.o.off;
+			autolen := 1;
 			ln := size - at;
-			if(argv != nil && len argv >= 3)
+			if(argv != nil && len argv >= 3 &&
+			   argv[2].tag != JsRead->VUNDEF){
+				autolen = 0;
 				ln = toindex(argv[2], ln);
+			}
 			if(at < 0 || ln < 0 || at + ln > size)
 				errthrow(E_RANGE, "Invalid DataView range");
 			# the prototype getter may detach or resize the buffer
 			spv0 := subproto();
 			if(bv.o.tstr == "detached")
 				typethrow("ArrayBuffer is detached");
-			if(at + ln > bv.o.off)
-				typethrow("DataView is out of bounds");
+			curblen := bv.o.off;
+			if(at > curblen)
+				errthrow(E_RANGE, "Invalid DataView range");
+			if(autolen != 0)
+				ln = curblen - at;
+			else if(at + ln > curblen)
+				errthrow(E_RANGE, "Invalid DataView range");
 			o := ref JsRead->Obj;
 			o.nkind = OK_DVIEW;
 			o.pval = bv;
 			o.off = at;
 			o.nelem = ln;
+			if(autolen != 0)
+				o.etype = 1;
 			if(spv0 != nil)
 				o.proto = spv0;
+			else if(dvproto != nil)
+				o.proto = dvproto;
 			tabytesof(bv.o);
 			o.elems = array[ln] of JsRead->V;
 			for(i := 0; i < ln; i++)
@@ -35991,15 +36226,22 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		   id == N_DV_GETBYTEOFFV){
 			if(id == N_DV_GETBUFV)
 				return o.pval;
+			efflen := o.nelem;
 			if(o.pval.tag == JsRead->VOBJ &&
 			   o.pval.o.nkind == OK_ABUF){
 				if(o.pval.o.tstr == "detached")
 					typethrow("ArrayBuffer is detached");
-				if(o.off + o.nelem > o.pval.o.off)
-					typethrow("DataView is out of bounds");
+				if(o.etype == 1){
+					if(o.off > o.pval.o.off)
+						typethrow("DataView is out of bounds");
+					efflen = o.pval.o.off - o.off;
+				}else{
+					if(o.off + o.nelem > o.pval.o.off)
+						typethrow("DataView is out of bounds");
+				}
 			}
 			if(id == N_DV_GETBYTELENV)
-				return mkint(o.nelem);
+				return mkint(efflen);
 			return mkint(o.off);
 		}
 		wantset9 := id == N_DV_SET8 || id == N_DV_SETB8 ||
@@ -36056,11 +36298,17 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		   o.pval.o.nkind == OK_ABUF){
 			if(o.pval.o.tstr == "detached")
 				typethrow("ArrayBuffer is detached");
-			if(o.off + o.nelem > o.pval.o.off)
-				typethrow("DataView is out of bounds");
-			avail := o.pval.o.off - o.off;
-			if(avail < blim)
-				blim = avail;
+			if(o.etype == 1){
+				if(o.off > o.pval.o.off)
+					typethrow("DataView is out of bounds");
+				blim = o.pval.o.off - o.off;
+			}else{
+				if(o.off + o.nelem > o.pval.o.off)
+					typethrow("DataView is out of bounds");
+				avail := o.pval.o.off - o.off;
+				if(avail < blim)
+					blim = avail;
+			}
 		}
 		if(at < 0 || at + width > blim)
 			errthrow(E_RANGE, "Offset is outside the bounds of the DataView");
@@ -36497,7 +36745,11 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 	   id == N_ABUF_MAXLEN || id == N_ABUF_RESIZABLE || id == N_ABUF_DETACHED){
 		if(id == N_ABUF_ISVIEW){
 			av := argat(argv, 0);
-			return mkbool(av.tag == JsRead->VOBJ && av.o.nkind == OK_LIST &&
+			if(av.tag != JsRead->VOBJ)
+				return mkbool(0);
+			if(av.o.nkind == OK_DVIEW)
+				return mkbool(1);
+			return mkbool(av.o.nkind == OK_LIST &&
 				av.o.takind != 0);
 		}
 		if(id == N_ABUF_MAXLEN || id == N_ABUF_RESIZABLE ||
@@ -36677,28 +36929,33 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				spec.o.elems[i7] = recv.o.elems[lo + i7];
 			return spec;
 		}
-		n := int numval(toprim(g, rr, argat(argv, 0), "number"));
-		if(n < 0)
-			n = 0;
-		if(n > 67108864)
-			errthrow(E_RANGE, "invalid ArrayBuffer length");
-		max := n;
+		if(!constructing)
+			typethrow("Constructor ArrayBuffer requires new");
+		nr := toindexreal(argat(argv, 0));
+		maxr := nr;
 		isres := 0;
-		if(argv != nil && len argv >= 2 && argv[1].tag == JsRead->VOBJ){
+		if(argv != nil && len argv >= 2 &&
+		   argv[1].tag != JsRead->VUNDEF &&
+		   (argv[1].tag == JsRead->VOBJ ||
+		    argv[1].tag == JsRead->VFUNC)){
 			mv := getprop(argv[1], "maxByteLength");
 			if(mv.tag != JsRead->VUNDEF){
-				max = int numval(toprim(g, rr, mv, "number"));
-				if(max < n || max > 67108864)
+				maxr = toindexreal(mv);
+				if(maxr < nr)
 					errthrow(E_RANGE, "invalid maxByteLength");
 				isres = 1;
 			}
 		}
+		spa2 := subproto();
+		if(nr > 67108864.0 || maxr > 67108864.0)
+			errthrow(E_RANGE, "invalid ArrayBuffer length");
+		n := truncr(nr);
+		max := truncr(maxr);
 		o := ref JsRead->Obj;
 		o.nkind = OK_ABUF;
 		o.off = n;
 		o.nelem = max;
 		o.refkind = isres;
-		spa2 := subproto();
 		if(spa2 != nil)
 			o.proto = spa2;
 		else if(abufproto != nil)
@@ -38959,31 +39216,42 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		typethrow("not a symbol");
 	}
 	if(id == N_DATE_TOPRIM){
-		if(recv.tag != JsRead->VOBJ)
+		if((recv.tag != JsRead->VOBJ &&
+		    recv.tag != JsRead->VFUNC &&
+		    recv.tag != VNATIVE) ||
+		   (recv.tag == JsRead->VOBJ &&
+		    recv.o.nkind == OK_SYMBOL))
 			typethrow("Date.prototype[Symbol.toPrimitive] called on non-object");
-		h := symstr(argat(argv, 0));
+		if(argv == nil || len argv < 1 ||
+		   argv[0].tag != JsRead->VSTR)
+			typethrow("invalid hint");
+		h := argv[0].s;
 		if(h != "string" && h != "number" && h != "default")
 			typethrow("invalid hint");
+		m1 := "valueOf";
+		m2 := "toString";
 		if(h == "string" || h == "default"){
-			tf := getprop(recv, "toString");
-			if(tf.tag == JsRead->VFUNC || tf.tag == VNATIVE){
-				rv := callv(g, rr, tf, recv, nil);
-				if(rv.tag != JsRead->VOBJ &&
-				   rv.tag != JsRead->VFUNC)
-					return rv;
-			}
-			vf := getprop(recv, "valueOf");
-			if(vf.tag == JsRead->VFUNC || vf.tag == VNATIVE){
-				rv2 := callv(g, rr, vf, recv, nil);
-				if(rv2.tag != JsRead->VOBJ &&
-				   rv2.tag != JsRead->VFUNC)
-					return rv2;
-			}
-			typethrow("Cannot convert object to primitive value");
+			m1 = "toString";
+			m2 = "valueOf";
 		}
-		if(recv.o.nkind != OK_DATE)
+		f1 := getprop(recv, m1);
+		if(f1.tag == JsRead->VFUNC || f1.tag == VNATIVE){
+			rv := callv(g, rr, f1, recv, nil);
+			if(isprimv(rv) != 0)
+				return rv;
+		}
+		f2 := getprop(recv, m2);
+		if(f2.tag == JsRead->VFUNC || f2.tag == VNATIVE){
+			rv2 := callv(g, rr, f2, recv, nil);
+			if(isprimv(rv2) != 0)
+				return rv2;
+		}
+		typethrow("Cannot convert object to primitive value");
+	}
+	if(id == N_DATE_TOSTRING){
+		if(recv.tag != JsRead->VOBJ || recv.o.nkind != OK_DATE)
 			typethrow("this is not a Date object");
-		return mkreal(recv.o.dval);
+		return mkstr(datefmt(recv.o));
 	}
 	if(id == N_DATE_LOCALEDATE || id == N_DATE_LOCALETIME){
 		if(recv.tag != JsRead->VOBJ || recv.o.nkind != OK_DATE)
@@ -39831,6 +40099,20 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				return mknull();
 			if(o.proto != nil)
 				return mkobj(o.proto);
+			if(o.nkind == OK_SYMBOL && symproto != nil)
+				return mkobj(symproto);
+			if(o.nkind == OK_MAP && mapproto != nil)
+				return mkobj(mapproto);
+			if(o.nkind == OK_SET && setproto != nil)
+				return mkobj(setproto);
+			if(o.nkind == OK_REGEX && regexproto != nil)
+				return mkobj(regexproto);
+			if(o.nkind == OK_DATE && dateproto != nil)
+				return mkobj(dateproto);
+			if(o.nkind == OK_PROMISE && promiseproto != nil)
+				return mkobj(promiseproto);
+			if(o.nkind == OK_ITER && iterproto != nil)
+				return mkobj(iterproto);
 			return mkobj(objproto);
 		}
 		if(id == N_OBJ_OWNNAMES){
@@ -41345,15 +41627,26 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			argv[0].tag != JsRead->VUNDEF;
 		msg := "";
 		if(hasMsg)
-			msg = strval(argv[0]);
+			msg = symstr(argv[0]);
 		ev := mkerr(cls, msg);
 		if(!hasMsg && ev.tag == JsRead->VOBJ)
 			delprop(ev, mkstr("message"));
-		if(argv != nil && len argv >= 2 &&
-		   argv[1].tag == JsRead->VOBJ &&
-		   hasplain(argv[1].o, "cause"))
-			setplain(ev.o, "cause",
-				getplain(argv[1].o, "cause"));
+		if(argv != nil && len argv >= 2){
+			opt := argv[1];
+			if(opt.tag == JsRead->VFUNC ||
+			   opt.tag == VNATIVE ||
+			   (opt.tag == JsRead->VOBJ &&
+			    opt.o.nkind != OK_SYMBOL)){
+				if(hasprop(opt, "cause", 0) != 0){
+					cv := getprop(opt, "cause");
+					if(ev.tag == JsRead->VOBJ){
+						setplain(ev.o, "cause", cv);
+						pfset(ev.o, "cause",
+							P_NONENUM, 1);
+					}
+				}
+			}
+		}
 		spe := subproto();
 		if(spe != nil && ev.tag == JsRead->VOBJ)
 			ev.o.proto = spe;
@@ -45707,9 +46000,13 @@ enc64(x: real): big
 		e++;
 	}
 	if(e < -1022){
-		# subnormal: shift the mantissa down
-		m = m >> (-1022 - e);
-		return sign | m;
+		# subnormal: shift the normalized (implicit-bit) mantissa down
+		full := (big 1 << 52) | m;
+		sh := -1022 - e;
+		if(sh > 53)
+			return sign;
+		full = full >> sh;
+		return sign | full;
 	}
 	return sign | (big (e + 1023) << 52) | m;
 }
@@ -45754,8 +46051,12 @@ enc32(x: real): big
 		e++;
 	}
 	if(e < -126){
-		m = m >> (-126 - e);
-		return sign | big m;
+		full := (big 1 << 23) | big m;
+		sh := -126 - e;
+		if(sh > 24)
+			return sign;
+		full = full >> sh;
+		return sign | full;
 	}
 	return sign | (big (e + 127) << 23) | big m;
 }
@@ -48537,25 +48838,23 @@ toprim(g: ref G, rr: ref JsRead->R, v: JsRead->V, hint: string): JsRead->V
 			return mkstr(datefmt(v.o));
 		return mkreal(v.o.dval);
 	}
+	m1 := "valueOf";
+	m2 := "toString";
 	if(hint == "string"){
-		tv0 := getprop(v, "toString");
-		if(tv0.tag == JsRead->VFUNC || tv0.tag == VNATIVE){
-			r := callv(g, rr, tv0, v, nil);
-			if(isprimv(r))
-				return r;
-		}
+		m1 = "toString";
+		m2 = "valueOf";
 	}
-	fv := getprop(v, "valueOf");
-	if(fv.tag == JsRead->VFUNC || fv.tag == VNATIVE){
-		r := callv(g, rr, fv, v, nil);
-		if(isprimv(r))
+	f1 := getprop(v, m1);
+	if(f1.tag == JsRead->VFUNC || f1.tag == VNATIVE){
+		r := callv(g, rr, f1, v, nil);
+		if(isprimv(r) != 0)
 			return r;
 	}
-	tv := getprop(v, "toString");
-	if(tv.tag == JsRead->VFUNC || tv.tag == VNATIVE){
-		r := callv(g, rr, tv, v, nil);
-		if(isprimv(r))
-			return r;
+	f2 := getprop(v, m2);
+	if(f2.tag == JsRead->VFUNC || f2.tag == VNATIVE){
+		r2 := callv(g, rr, f2, v, nil);
+		if(isprimv(r2) != 0)
+			return r2;
 	}
 	typethrow("cannot convert object to primitive value");
 	return mkundef();
@@ -48569,7 +48868,12 @@ isnumtag(v: JsRead->V): int
 # The Abstract Equality Comparison Algorithm (==)
 abseq(g: ref G, rr: ref JsRead->R, a: JsRead->V, b: JsRead->V): int
 {
-	if(a.tag == b.tag)
+	if(a.tag == JsRead->VOBJ && a.o.nkind == OK_SYMBOL &&
+	   b.tag == JsRead->VOBJ && b.o.nkind == OK_SYMBOL)
+		return veq(a, b);
+	if(a.tag == b.tag && !(a.tag == JsRead->VOBJ &&
+	   a.o.nkind == OK_SYMBOL) &&
+	   !(b.tag == JsRead->VOBJ && b.o.nkind == OK_SYMBOL))
 		return veq(a, b);
 	if((a.tag == JsRead->VUNDEF && b.tag == JsRead->VNULL) ||
 	   (a.tag == JsRead->VNULL && b.tag == JsRead->VUNDEF))
@@ -48578,19 +48882,21 @@ abseq(g: ref G, rr: ref JsRead->R, a: JsRead->V, b: JsRead->V): int
 	   (b.tag == JsRead->VNULL || b.tag == JsRead->VUNDEF))
 		return 1;
 	if(isdda(b) != 0 &&
-	   (a.tag == JsRead->VNULL || a.tag == JsRead->VUNDEF))
+	   (a.tag == JsRead->VNULL || b.tag == JsRead->VUNDEF))
 		return 1;
 	if((a.tag == JsRead->VOBJ && a.o.nkind == OK_SYMBOL) ||
 	   (b.tag == JsRead->VOBJ && b.o.nkind == OK_SYMBOL)){
 		# a Symbol equals only the same Symbol; objects are coerced
 		if(a.tag == JsRead->VOBJ && a.o.nkind == OK_SYMBOL){
-			if(b.tag == JsRead->VOBJ &&
-			   b.o.nkind != OK_SYMBOL)
+			if((b.tag == JsRead->VOBJ ||
+			    b.tag == JsRead->VFUNC) &&
+			   !(b.tag == JsRead->VOBJ &&
+			     b.o.nkind == OK_SYMBOL))
 				return abseq(g, rr, a,
 					toprim(g, rr, b, "default"));
 			return 0;
 		}
-		if(a.tag == JsRead->VOBJ && a.o.nkind != OK_SYMBOL)
+		if(a.tag == JsRead->VOBJ || a.tag == JsRead->VFUNC)
 			return abseq(g, rr,
 				toprim(g, rr, a, "default"), b);
 		return 0;
@@ -49802,10 +50108,12 @@ runframe(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 	"*" =>
 		curstrict = old;
 		curfr = oldfr;
+		newtargetv = fr.newt;
 		raise e;
 	}
 	curstrict = old;
 	curfr = oldfr;
+	newtargetv = fr.newt;
 	return rv;
 }
 
@@ -54077,7 +54385,7 @@ if(root.tag != JsRead->VFUNC){
 	setplain(dateproto, "getTimezoneOffset", mkn(N_DATE_TZOFF, "getTimezoneOffset"));
 	setplain(dateproto, "getYear", mkn(N_DATE_GETYEAR, "getYear"));
 	setplain(dateproto, "setTime", mkn(N_DATE_SETTIME, "setTime"));
-	setplain(dateproto, "toString", mkn(N_TOSTRING, "toString"));
+	setplain(dateproto, "toString", mkn(N_DATE_TOSTRING, "toString"));
 	setplain(dateproto, "toISOString", mkn(N_DATE_ISO, "toISOString"));
 	setplain(dateproto, "toTemporalInstant",
 		mkn(N_DATE_TOTEMPORALINSTANT, "toTemporalInstant"));
@@ -54116,6 +54424,8 @@ if(root.tag != JsRead->VFUNC){
 	setplain(dateproto, "toLocaleTimeString", mkn(N_DATE_LOCALETIME, "toLocaleTimeString"));
 	setplain(dateproto, "@@toPrimitive",
 		mkn(N_DATE_TOPRIM, "[Symbol.toPrimitive]"));
+	pfset(dateproto, "@@toPrimitive",
+		P_NONENUM | P_NONWRITE, 1);
 	setplain(dateproto, "constructor", mkn(N_DATE_CTOR, "constructor"));
 	setplain(dateproto, "hasOwnProperty", mkn(N_HASOWN, "hasOwnProperty"));
 	funcproto = ref JsRead->Obj;
@@ -54217,6 +54527,11 @@ if(root.tag != JsRead->VFUNC){
 	sad.boxed = "@@asyncDispose";
 	setplain(sad, "@@symdesc", mkstr("Symbol.asyncDispose"));
 	symadispose = mkobj(sad);
+	symnp := getnatprop(N_SYMBOL);
+	setplain(symnp, "dispose", symdispose);
+	pfset(symnp, "dispose", P_NONENUM | P_NONWRITE | P_NONCONF, 1);
+	setplain(symnp, "asyncDispose", symadispose);
+	pfset(symnp, "asyncDispose", P_NONENUM | P_NONWRITE | P_NONCONF, 1);
 
 	superrproto = ref JsRead->Obj;
 	superrproto.nkind = OK_PLAIN;
