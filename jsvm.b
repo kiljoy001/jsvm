@@ -48628,6 +48628,103 @@ strbigv(s: string): JsRead->V
 	return v;
 }
 
+strbigvalid(s: string): int
+{
+	t := trim(s);
+	if(t == "")
+		return 1;
+	i := 0;
+	if(t[0] == '-' || t[0] == '+'){
+		i = 1;
+	}
+	base := 10;
+	if(i + 1 < len t && t[i] == '0'){
+		c1 := t[i+1];
+		if(c1 == 'x' || c1 == 'X'){
+			base = 16;
+			i += 2;
+		}else if(c1 == 'o' || c1 == 'O'){
+			base = 8;
+			i += 2;
+		}else if(c1 == 'b' || c1 == 'B'){
+			base = 2;
+			i += 2;
+		}
+	}
+	if(i >= len t)
+		return 0;
+	for(; i < len t; i++){
+		c := int t[i];
+		d := -1;
+		if(c >= '0' && c <= '9')
+			d = c - '0';
+		else if(c >= 'a' && c <= 'f')
+			d = c - 'a' + 10;
+		else if(c >= 'A' && c <= 'F')
+			d = c - 'A' + 10;
+		if(d < 0 || d >= base)
+			return 0;
+	}
+	return 1;
+}
+
+bigvnorm(v: JsRead->V): ref JsRead->Big
+{
+	if(v.tag == JsRead->VBIG){
+		if(v.g != nil && v.g.w != 0)
+			return v.g;
+		return wbfrombig(v.bigv);
+	}
+	if(v.tag == JsRead->VSTR){
+		r := strbigv(v.s);
+		if(r.g != nil && r.g.w != 0)
+			return r.g;
+		return wbfrombig(r.bigv);
+	}
+	if(v.tag == JsRead->VINT)
+		return wbfrombig(big v.b);
+	if(v.tag == JsRead->VBOOL)
+		return wbfrombig(big v.b);
+	if(v.tag == JsRead->VNULL)
+		return wbfrombig(big 0);
+	return wbfrombig(big 0);
+}
+
+bigvnumcmp(bv: JsRead->V, x: real): int
+{
+	if(isnanx(x))
+		return 2;
+	if(isinfx(x)){
+		if(x > 0.0)
+			return -1;
+		return 1;
+	}
+	if(x >= 9223372036854775807.0)
+		return -1;
+	if(x <= -9223372036854775808.0)
+		return 1;
+	ag := bigvnorm(bv);
+	fx: real;
+	fx = x;
+	if(mt != nil)
+		fx = mt->floor(x);
+	else if(x < 0.0){
+		n0 := int x;
+		fx = real n0;
+		if(fx > x)
+			fx = fx - 1.0;
+	}else
+		fx = real int x;
+	k := real2big(fx);
+	bg := wbfrombig(k);
+	c := wbcmp(ag, bg);
+	if(fx == x)
+		return c;
+	if(c > 0)
+		return 1;
+	return -1;
+}
+
 strbig(s: string): big
 {
 	t := trim(s);
@@ -55458,14 +55555,27 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				d = 1;
 				dr = 1.0;
 			}
+			if(ov.tag == JsRead->VOBJ ||
+			   ov.tag == JsRead->VFUNC)
+				ov = toprim(g, rr, ov, "number");
+			if(ov.tag == JsRead->VOBJ &&
+			   ov.o.nkind == OK_SYMBOL)
+				typethrow("Cannot convert a Symbol to a number");
 			if(ov.tag == JsRead->VINT)
 				pushv(fr, mkint(ov.b + d));
-			else if(ov.tag == JsRead->VBIG)
-				pushv(fr, mkbig(ov.bigv + big d));
-			else
+			else if(ov.tag == JsRead->VBIG){
+				if(ov.g != nil && ov.g.w != 0){
+					ag := ov.g;
+					bg := wbfrombig(big d);
+					pushv(fr, wbv(wbnorm(
+						wbadd(ag, bg, 0))));
+				}else
+					pushv(fr, mkbig(ov.bigv + big d));
+			}else
 				pushv(fr, mkreal(numval(ov) + dr));
 		K_POST_INC or K_POST_DEC =>
 			ov := popv(fr);
+			ovv: JsRead->V;
 			nv: JsRead->V;
 			d := -1;
 			dr := -1.0;
@@ -55473,17 +55583,47 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				d = 1;
 				dr = 1.0;
 			}
-			if(ov.tag == JsRead->VINT)
+			if(ov.tag == JsRead->VOBJ ||
+			   ov.tag == JsRead->VFUNC)
+				ov = toprim(g, rr, ov, "number");
+			if(ov.tag == JsRead->VOBJ &&
+			   ov.o.nkind == OK_SYMBOL)
+				typethrow("Cannot convert a Symbol to a number");
+			if(ov.tag == JsRead->VINT){
+				ovv = ov;
 				nv = mkint(ov.b + d);
-			else if(ov.tag == JsRead->VBIG)
-				nv = mkbig(ov.bigv + big d);
-			else
+			}else if(ov.tag == JsRead->VBIG){
+				ovv = ov;
+				if(ov.g != nil && ov.g.w != 0){
+					ag := ov.g;
+					bg := wbfrombig(big d);
+					nv = wbv(wbnorm(wbadd(ag, bg, 0)));
+				}else
+					nv = mkbig(ov.bigv + big d);
+			}else{
+				ovv = mkreal(numval(ov));
 				nv = mkreal(numval(ov) + dr);
-			pushv(fr, ov);
+			}
+			pushv(fr, ovv);
 			pushv(fr, nv);
 		K_MOD =>
 			bv := popv(fr);
 			av := popv(fr);
+			if(av.tag == JsRead->VOBJ ||
+			   av.tag == JsRead->VFUNC)
+				av = toprim(g, rr, av, "number");
+			if(av.tag == JsRead->VOBJ &&
+			   av.o.nkind == OK_SYMBOL)
+				typethrow("Cannot convert a Symbol to a number");
+			if(bv.tag == JsRead->VOBJ ||
+			   bv.tag == JsRead->VFUNC)
+				bv = toprim(g, rr, bv, "number");
+			if(bv.tag == JsRead->VOBJ &&
+			   bv.o.nkind == OK_SYMBOL)
+				typethrow("Cannot convert a Symbol to a number");
+			if((av.tag == JsRead->VBIG) !=
+			   (bv.tag == JsRead->VBIG))
+				typethrow("Cannot mix BigInt and other types");
 			if(av.tag == JsRead->VBIG || bv.tag == JsRead->VBIG){
 				ag := av.g;
 				bg := bv.g;
@@ -55521,6 +55661,9 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 		K_DELETE =>
 			kv := popv(fr);
 			ov := popv(fr);
+			if(ov.tag == JsRead->VUNDEF ||
+			   ov.tag == JsRead->VNULL)
+				typethrow("cannot delete property");
 			if(ov.tag == JsRead->VSTR ||
 			   ov.tag == JsRead->VINT ||
 			   ov.tag == JsRead->VREAL ||
@@ -56587,8 +56730,20 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				x = x << (y & 31);
 			else if(kind[op] == K_SAR)
 				x = x >> (y & 31);
-			else
-				x = (x >> (y & 31)) & ~(-1 << (32 - (y & 31)));
+			else{
+				sh := y & 31;
+				if(sh == 0){
+					if(x < 0){
+						pushv(fr, mkreal(real x +
+							4294967296.0));
+						continue;
+					}
+					pushv(fr, mkint(x));
+					continue;
+				}
+				x = (x >> sh) &
+					((1 << (32 - sh)) - 1);
+			}
 			pushv(fr, mkint(x));
 		K_NOT =>
 			ov := popv(fr);
@@ -57142,6 +57297,12 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			bv := popv(fr);
 			av := popv(fr);
 			res := 0;
+			if(av.tag == JsRead->VOBJ ||
+			   av.tag == JsRead->VFUNC)
+				av = toprim(g, rr, av, "number");
+			if(bv.tag == JsRead->VOBJ ||
+			   bv.tag == JsRead->VFUNC)
+				bv = toprim(g, rr, bv, "number");
 			if(av.tag == JsRead->VSTR && bv.tag == JsRead->VSTR){
 				c := strcmp2(av.s, bv.s);
 				case kind[op] {
@@ -57151,18 +57312,10 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				K_GTE => res = c >= 0;
 				}
 			}else if(av.tag == JsRead->VBIG || bv.tag == JsRead->VBIG){
-				aw := av.tag == JsRead->VBIG &&
-					av.g != nil && av.g.w != 0;
-				bw := bv.tag == JsRead->VBIG &&
-					bv.g != nil && bv.g.w != 0;
-				if(aw || bw){
-					ag := av.g;
-					bg := bv.g;
-					if(!aw)
-						ag = wbfrombig(tobig(av));
-					if(!bw)
-						bg = wbfrombig(tobig(bv));
-					c := wbcmp(ag, bg);
+				if(av.tag == JsRead->VBIG &&
+				   bv.tag == JsRead->VBIG){
+					c := wbcmp(bigvnorm(av),
+						bigvnorm(bv));
 					case kind[op] {
 					K_LT => res = c < 0;
 					K_LTE => res = c <= 0;
@@ -57170,18 +57323,63 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 					K_GTE => res = c >= 0;
 					}
 				}else{
-					x := tobig(av);
-					y := tobig(bv);
-					case kind[op] {
-					K_LT => res = x < y;
-					K_LTE => res = x <= y;
-					K_GT => res = x > y;
-					K_GTE => res = x >= y;
+					bigside: JsRead->V;
+					oth: JsRead->V;
+					swap := 0;
+					if(av.tag == JsRead->VBIG){
+						bigside = av;
+						oth = bv;
+					}else{
+						bigside = bv;
+						oth = av;
+						swap = 1;
+					}
+					valid := 1;
+					c := 0;
+					if(oth.tag == JsRead->VSTR){
+						if(strbigvalid(oth.s) == 0)
+							valid = 0;
+						else
+							c = wbcmp(bigvnorm(bigside),
+								bigvnorm(oth));
+					}else if(oth.tag == JsRead->VINT ||
+					   oth.tag == JsRead->VREAL ||
+					   oth.tag == JsRead->VBOOL ||
+					   oth.tag == JsRead->VNULL ||
+					   oth.tag == JsRead->VUNDEF){
+						x: real;
+						if(oth.tag == JsRead->VUNDEF)
+							x = nanval();
+						else
+							x = numval(oth);
+						if(isnanx(x))
+							valid = 0;
+						else
+							c = bigvnumcmp(bigside,
+								x);
+					}else if(oth.tag == JsRead->VOBJ &&
+					   oth.o.nkind == OK_SYMBOL)
+						typethrow("Cannot compare a BigInt and a Symbol");
+					else
+						valid = 0;
+					if(valid != 0){
+						if(c == 2)
+							valid = 0;
+						else{
+							if(swap != 0)
+								c = -c;
+							case kind[op] {
+							K_LT => res = c < 0;
+							K_LTE => res = c <= 0;
+							K_GT => res = c > 0;
+							K_GTE => res = c >= 0;
+							}
+						}
 					}
 				}
 			}else{
-				x := numval(toprim(g, rr, av, "number"));
-				y := numval(toprim(g, rr, bv, "number"));
+				x := numval(av);
+				y := numval(bv);
 				if(!isnanx(x) && !isnanx(y)){
 					case kind[op] {
 					K_LT => res = x < y;

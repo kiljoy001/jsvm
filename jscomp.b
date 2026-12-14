@@ -1581,7 +1581,7 @@ parseFor(): ref Node
 			if(punc("[") || punc("{")){
 				pat := parseBindingPattern();
 				if(perr != "") return n;
-				pns := patNames(nil, pat);
+				pns := patAllNames(nil, pat);
 				for(pi := 0; pi < len pns; pi++){
 					if(k != "var" &&
 					   namein(seenfor, len seenfor,
@@ -4848,6 +4848,15 @@ genUnary(c: ref CC, n: ref Node)
 			else
 				emitop(c, "push_false");
 			patchto(c, pos, c.ncode);
+			return;
+		}
+		if(n.a != nil && n.a.k == NK_IDENT){
+			(kd, idxd) := resolve(c, n.a.s);
+			if(kd == 0 || kd == 4)
+				emitopatom(c, "delete_var",
+					atomid(rc, n.a.s));
+			else
+				emitop(c, "push_false");
 			return;
 		}
 		genExpr(c, n.a);
