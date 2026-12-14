@@ -62,6 +62,7 @@ OF_METHOD: con 2;
 OF_GET: con 4;
 OF_SET: con 8;
 OF_KINDMASK: con 12;
+OF_COLON: con 16;
 
 mknode(k: int): ref Node
 {
@@ -2682,6 +2683,7 @@ parsePrimary(): ref Node
 		n := mknode(NK_OBJECT);
 		n.kids = nil;
 		n.n = 0;
+		hasproto := 0;
 		while(perr == "" && tp < ntok && !punc("}")){
 			propstart := toks[tp].p0;
 			computed := 0;
@@ -2773,9 +2775,16 @@ parsePrimary(): ref Node
 					}
 					p.a = parseAssign();
 					p.c = kexpr;
-				}else if(eatp(":"))
+				}else if(eatp(":")){
+					p.iv = p.iv | OF_COLON;
+					if(key == "__proto__" &&
+					   computed == 0){
+						if(hasproto != 0)
+							perr = "SyntaxError: duplicate __proto__ property";
+						hasproto = 1;
+					}
 					p.a = parseAssign();
-				else{
+				}else{
 					if(keyk != TK_ID)
 						perr = "SyntaxError: invalid shorthand property";
 					else if(kwd(key))
@@ -4650,7 +4659,8 @@ genExpr(c: ref CC, n: ref Node)
 				genExpr(c, p.a);
 				emitop(c, "define_method_computed");
 				emitb(c, 12);
-			}else if(p.s == "__proto__"){
+			}else if(p.s == "__proto__" &&
+			   (p.iv & OF_COLON) != 0){
 				genExpr(c, p.a);
 				emitop(c, "set_proto");
 			}else{
