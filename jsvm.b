@@ -226,7 +226,7 @@ N_THENJOB, N_PROMISE_TRY, N_PROMISE_WITH_RESOLVERS, N_PROMISE_ALLKEYED,
 N_PROMISE_ALLSETTLEDKEYED,
 N_DATE_LOCALEDATE, N_DATE_LOCALETIME,
 N_DATE_TOSTRING,
-N_SAB_BYTELEN: con iota;
+N_SAB_BYTELEN, N_AGEN_NEXT, N_AGEN_RETURN, N_AGEN_THROW: con iota;
 
 # Temporal instance classes (Obj.cls for OK_PLAIN instances)
 TD_NONE, TD_PDATE, TD_PTIME, TD_DATETIME, TD_DURATION, TD_INSTANT,
@@ -4360,6 +4360,26 @@ defpropobj(o: ref JsRead->Obj, key: string, desc: ref JsRead->Obj): int
 			o.props[i].flags = flags;
 			break;
 		}
+	if(o.nkind == OK_LIST && o.takind == 0){
+		av := arrayindexval(key);
+		if(av >= 0.0){
+			cur := real o.nelem;
+			if(hasplain(o, "@@alen"))
+				cur = numval(getplain(o, "@@alen"));
+			if(av + 1.0 > cur){
+				nl := av + 1.0;
+				if(nl > 1000000.0)
+					setplain(o, "@@alen", mkreal(nl));
+				else{
+					addhole(o, o.nelem, truncr(nl));
+					ensure_len(o, truncr(nl));
+					if(hasplain(o, "@@alen"))
+						delprop(mkobj(o),
+							mkstr("@@alen"));
+				}
+			}
+		}
+	}
 	return 1;
 }
 
@@ -8180,11 +8200,15 @@ getindex(v: JsRead->V, key: JsRead->V): JsRead->V
 		if(v.o.takind != 0)
 			tasync(v.o);
 		i := -1;
-		if(kd.tag == JsRead->VINT)
-			i = kd.b;
-		else if(kd.tag == JsRead->VREAL)
-			i = int kd.r;
-		else if(kd.tag == JsRead->VSTR)
+		if(kd.tag == JsRead->VINT){
+			if(kd.b >= 0 && kd.b <= 1000000)
+				i = kd.b;
+		}else if(kd.tag == JsRead->VREAL){
+			if(!isnanx(kd.r) && !isinfx(kd.r) &&
+			   kd.r >= 0.0 && kd.r <= 1000000.0 &&
+			   real (int kd.r) == kd.r)
+				i = int kd.r;
+		}else if(kd.tag == JsRead->VSTR)
 			i = arrayname(kd.s);
 		if(v.o.takind != 0){
 			# integer-indexed exotic [[Get]]: a canonical numeric key
@@ -9673,20 +9697,28 @@ arraylenval(v: JsRead->V): real
 	return u;
 }
 
-arrayindexge(s: string, lim: real): int
+arrayindexval(s: string): real
 {
 	if(s == "" || len s > 10)
-		return 0;
+		return -1.0;
 	if(s[0] == '0' && len s > 1)
-		return 0;
+		return -1.0;
 	v := 0.0;
 	for(i := 0; i < len s; i++){
 		c := int s[i];
 		if(c < '0' || c > '9')
-			return 0;
+			return -1.0;
 		v = v * 10.0 + real (c - '0');
 	}
 	if(v >= 4294967295.0)
+		return -1.0;
+	return v;
+}
+
+arrayindexge(s: string, lim: real): int
+{
+	v := arrayindexval(s);
+	if(v < 0.0)
 		return 0;
 	if(v >= lim)
 		return 1;
@@ -28735,12 +28767,33 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		N_DATE_MS => return mkint(msec);
 		}
 	}
-	if(id == N_GEN_NEXT || id == N_GEN_RETURN || id == N_GEN_THROW){
+	if(id == N_GEN_NEXT || id == N_GEN_RETURN || id == N_GEN_THROW ||
+	   id == N_AGEN_NEXT || id == N_AGEN_RETURN ||
+	   id == N_AGEN_THROW){
 		magic := 0;
-		if(id == N_GEN_RETURN)
+		agenreq := 0;
+		if(id == N_GEN_RETURN || id == N_AGEN_RETURN)
 			magic = 1;
-		else if(id == N_GEN_THROW)
+		else if(id == N_GEN_THROW || id == N_AGEN_THROW)
 			magic = 2;
+		if(id == N_AGEN_NEXT || id == N_AGEN_RETURN ||
+		   id == N_AGEN_THROW)
+			agenreq = 1;
+		if(agenreq != 0){
+			if(recv.tag != JsRead->VOBJ ||
+			   recv.o.nkind != OK_GEN ||
+			   !(recv.o.tstr == "async" ||
+			     (recv.o.off >= 0 &&
+			      recv.o.off < len gens &&
+			      gens[recv.o.off] != nil &&
+			      isasync(gens[recv.o.off].f)))){
+				p := newpromise();
+				rejectp(p, mkerr(E_TYPE,
+					"not an async generator"));
+				return p;
+			}
+			return agennext(g, rr, recv, argv, magic);
+		}
 		if(recv.tag != JsRead->VOBJ || recv.o.nkind != OK_GEN)
 			typethrow("not a generator");
 		if(recv.tag == JsRead->VOBJ && recv.o.nkind == OK_GEN){
@@ -34126,6 +34179,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				return mkbool(0);
 			if(nm == "name" || nm == "length")
 				return mkbool(1);
+			if(nm == "caller" || nm == "arguments")
+				return mkbool(0);
 			if(nm == "prototype")
 				return mkbool(recv.b != N_PROXY_CTOR &&
 					(intlcidx(recv.b) >= 0 ||
@@ -34146,8 +34201,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					return mkbool(!(o.tstr == "@@args" &&
 						hasplain(o, "@@gone_length")));
 				if(o.tstr == "@@args" && nm == "callee")
-					return mkbool(o.etype == 1 &&
-						o.pval.tag == JsRead->VFUNC);
+					return mkbool(
+						(o.etype == 1 &&
+						 o.pval.tag == JsRead->VFUNC) ||
+						hasplain(o, "callee"));
 				i := arrayname(nm);
 				if(i >= 0){
 					if(hasplain(o, holekey(i)))
@@ -34210,6 +34267,17 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(!hasplain(recv.o, nm))
 				return mkbool(0);
 			return mkbool((propflags(recv.o, nm) & 1) == 0);
+		}
+		if(recv.tag == JsRead->VOBJ && recv.o.nkind == OK_BOX &&
+		   recv.o.pval.tag == JsRead->VSTR){
+			if(nm == "length")
+				return mkbool(0);
+			i := arrayname(nm);
+			if(i >= 0 && i < len recv.o.pval.s)
+				return mkbool(1);
+			if(!hasplain(recv.o, nm))
+				return mkbool(0);
+			return mkbool((pfget(recv.o, nm) & P_NONENUM) == 0);
 		}
 		return mkbool(0);
 	}
@@ -35980,6 +36048,16 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				* =>
 					raise ex;
 				}
+			}else if(ov.tag == VNATIVE){
+				{
+					return mkbool(defpropobj(
+						getnatprop(ov.b), kn, dsc));
+				} exception ex {
+				"js: throw" =>
+					return mkbool(0);
+				* =>
+					raise ex;
+				}
 			}
 			return mkbool(1);
 		}
@@ -37498,6 +37576,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 	if(id == N_MAP_CTOR || id == N_SET_CTOR ||
 	   id == N_WEAKMAP_CTOR || id == N_WEAKSET_CTOR){
 		i: int;
+		if(!constructing)
+			typethrow("Constructor Map/Set requires new");
 		o := ref JsRead->Obj;
 		if(id == N_MAP_CTOR || id == N_WEAKMAP_CTOR){
 			o.nkind = OK_MAP;
@@ -37610,8 +37690,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		vals := newlist();
 		i: int;
 		iv := getprop(items, "@@iterator");
-		if(iv.tag != JsRead->VFUNC && iv.tag != VNATIVE &&
-		   !(iv.tag == JsRead->VOBJ && iv.o.nkind == OK_BOUND))
+		if(callable(iv) == 0)
 			typethrow("value is not iterable");
 		it := callv(g, rr, iv, items, nil);
 		vals = itercollect(it, 1000000);
@@ -37642,14 +37721,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		vals: ref JsRead->Obj;
 		vals = newlist();
 		iv := getprop(items, "@@iterator");
-		if(iv.tag == JsRead->VFUNC || iv.tag == VNATIVE){
-			it := callv(g, rr, iv, items, nil);
-			vals = itercollect(it, 1000000);
-		}else{
-			n0 := alenv(items);
-			for(i := 0; i < n0; i++)
-				listpush(vals, getindex(items, mkint(i)));
-		}
+		if(callable(iv) == 0)
+			typethrow("value is not iterable");
+		it := callv(g, rr, iv, items, nil);
+		vals = itercollect(it, 1000000);
 		mo := ref JsRead->Obj;
 		mo.nkind = OK_MAP;
 		mo.proto = mapproto;
@@ -38041,10 +38116,20 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		k := 0;
 		if(argv != nil)
 			for(i := 0; i < len argv; i++){
-				c := int numval(toprim(g, rr,
-					argat(argv, i), "number"));
-				if(c < 0 || c > 16r10FFFF)
-					errthrow(E_RANGE, "Invalid code point");
+				p := toprim(g, rr, argat(argv, i),
+					"number");
+				if(p.tag == JsRead->VBIG)
+					typethrow("Cannot convert a BigInt to a number");
+				if(p.tag == JsRead->VOBJ &&
+				   p.o.nkind == OK_SYMBOL)
+					typethrow("Cannot convert a Symbol to a number");
+				xv := numval(p);
+				if(isnanx(xv) || isinfx(xv) ||
+				   xv < 0.0 || xv > 1114111.0 ||
+				   xv != dflr(xv))
+					errthrow(E_RANGE,
+						"Invalid code point");
+				c := int xv;
 				if(c < 128)
 					buf[k++] = byte c;
 				else if(c < 16r800){
@@ -38065,14 +38150,42 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 	}
 	if(id == N_STR_RAW){
 		tpl := argat(argv, 0);
+		if(tpl.tag == JsRead->VUNDEF ||
+		   tpl.tag == JsRead->VNULL)
+			typethrow("String.raw template is null or undefined");
 		raw := getprop(tpl, "raw");
+		if(raw.tag == JsRead->VUNDEF ||
+		   raw.tag == JsRead->VNULL)
+			typethrow("String.raw raw is null or undefined");
+		rawobj := raw;
+		if(!((rawobj.tag == JsRead->VOBJ &&
+		      rawobj.o.nkind != OK_SYMBOL) ||
+		     rawobj.tag == JsRead->VFUNC ||
+		     rawobj.tag == VNATIVE))
+			rawobj = mkboxprim(rawobj);
+		lv := getprop(rawobj, "length");
+		lp := toprim(g, rr, lv, "number");
+		if(lp.tag == JsRead->VBIG)
+			typethrow("Cannot convert a BigInt to a number");
+		if(lp.tag == JsRead->VOBJ &&
+		   lp.o.nkind == OK_SYMBOL)
+			typethrow("Cannot convert a Symbol to a number");
+		lx := numval(lp);
+		if(isnanx(lx) || lx <= 0.0)
+			return mkstr("");
+		if(isinfx(lx) || lx > 1000000.0)
+			lx = 1000000.0;
+		nseg := truncr(lx);
 		out := "";
-		if(raw.tag == JsRead->VOBJ && raw.o.nkind == OK_LIST)
-			for(i := 0; i < raw.o.nelem; i++){
-				out += strval(raw.o.elems[i]);
-				if(argv != nil && i + 1 < len argv)
-					out += strval(argv[i+1]);
-			}
+		for(i := 0; i < nseg; i++){
+			segv := getprop(rawobj,
+				sys->sprint("%d", i));
+			out += symstr(segv);
+			if(i + 1 == nseg)
+				break;
+			if(argv != nil && i + 1 < len argv)
+				out += symstr(argv[i+1]);
+		}
 		return mkstr(out);
 	}
 	if(id == N_ARR_SHIFT || id == N_ARR_UNSHIFT){
@@ -39927,29 +40040,30 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				if(ov.tag == JsRead->VFUNC || ov.tag == VNATIVE){
 					if(ov.tag == VNATIVE && nativeprops != nil &&
 					   ov.b >= 0 && ov.b < len nativeprops &&
-					   nativeprops[ov.b] != nil){
+					   nativeprops[ov.b] != nil &&
+					   hasplain(nativeprops[ov.b], kn)){
 						nv := getplain(nativeprops[ov.b], kn);
+						fln := propflags(
+							nativeprops[ov.b], kn);
 						dd := ref JsRead->Obj;
 						dd.nkind = OK_PLAIN;
 						if(nv.tag == JsRead->VOBJ && nv.o.nkind == OK_ACCESSOR){
 							setplain(dd, "get", nv.o.gfn);
 							setplain(dd, "set", nv.o.sfn);
-							setplain(dd, "enumerable", mkbool(0));
-							setplain(dd, "configurable", mkbool(1));
+							setplain(dd, "enumerable", mkbool(
+								(fln & P_NONENUM) == 0));
+							setplain(dd, "configurable", mkbool(
+								(fln & P_NONCONF) == 0));
 							return mkobj(dd);
 						}
-						if(nv.tag != JsRead->VUNDEF){
-							setplain(dd, "value", nv);
-							setplain(dd, "writable", mkbool(
-								callable(nv)));
-							setplain(dd, "enumerable", mkbool(0));
-							setplain(dd, "configurable",
-								mkbool(kn != "prototype" &&
-								(propflags(
-								nativeprops[ov.b], kn) &
-								P_NONCONF) == 0));
-							return mkobj(dd);
-						}
+						setplain(dd, "value", nv);
+						setplain(dd, "writable", mkbool(
+							(fln & P_NONWRITE) == 0));
+						setplain(dd, "enumerable", mkbool(
+							(fln & P_NONENUM) == 0));
+						setplain(dd, "configurable", mkbool(
+							(fln & P_NONCONF) == 0));
+						return mkobj(dd);
 					}
 					if(ov.tag == VNATIVE && kn != "name" &&
 					   kn != "length" && kn != "prototype" &&
@@ -40354,7 +40468,11 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(ov.tag == VNATIVE && (objproto == nil ||
 			   !hasplain(objproto, kn)) && getprop(ov, kn).tag !=
 			   JsRead->VUNDEF && kn != "name" && kn != "length" &&
-			   kn != "prototype"){
+			   kn != "prototype" &&
+			   !(nativeprops != nil && ov.b >= 0 &&
+			     ov.b < len nativeprops &&
+			     nativeprops[ov.b] != nil &&
+			     hasplain(nativeprops[ov.b], kn))){
 				setplain(d, "value", getprop(ov, kn));
 				setplain(d, "writable",
 					mkbool(callable(getprop(ov, kn))));
@@ -40373,12 +40491,16 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					setplain(d, "configurable", mkbool(1));
 					return mkobj(d);
 				}
-				if(pv.tag != JsRead->VUNDEF){
+				if(hasplain(nativeprops[ov.b], kn)){
+					fln := propflags(
+						nativeprops[ov.b], kn);
 					setplain(d, "value", pv);
-					setplain(d, "writable",
-						mkbool(callable(pv)));
-					setplain(d, "enumerable", mkbool(0));
-					setplain(d, "configurable", mkbool(kn != "prototype"));
+					setplain(d, "writable", mkbool(
+						(fln & P_NONWRITE) == 0));
+					setplain(d, "enumerable", mkbool(
+						(fln & P_NONENUM) == 0));
+					setplain(d, "configurable", mkbool(
+						(fln & P_NONCONF) == 0));
 					return mkobj(d);
 				}
 			}
@@ -40723,6 +40845,18 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		typethrow("Object.defineProperty called on non-object");
 	}
 	if(id == N_OBJECT_CTOR){
+		if(constructing &&
+		   !(newtargetv.tag == VNATIVE &&
+		     newtargetv.b == N_OBJECT_CTOR)){
+			o := ref JsRead->Obj;
+			o.nkind = OK_PLAIN;
+			spoo := subproto();
+			if(spoo != nil)
+				o.proto = spoo;
+			else if(objproto != nil)
+				o.proto = objproto;
+			return mkobj(o);
+		}
 		if(argv != nil && len argv >= 1){
 			if(argv[0].tag == JsRead->VOBJ &&
 			   argv[0].o.nkind == OK_SYMBOL)
@@ -49638,11 +49772,15 @@ gennext(g: ref G, rr: ref JsRead->R, gen: JsRead->V,
         argv: array of JsRead->V, magic: int): JsRead->V
 {
 	o := gen.o;
+	if(o.refkind == 1)
+		typethrow("cannot invoke a running generator");
 	if(o.refkind == 3){
 		if(magic == 1 && argv != nil && len argv >= 1)
 			return mkresult(argv[0], 1);
-		if(magic == 2)
-			typethrow("generator is closed");
+		if(magic == 2){
+			throwval = argat(argv, 0);
+			raise "js: throw";
+		}
 		return mkresult(mkundef(), 1);
 	}
 	fr := gens[o.off];
@@ -49650,8 +49788,13 @@ gennext(g: ref G, rr: ref JsRead->R, gen: JsRead->V,
 	if(argv != nil && len argv >= 1)
 		sent = argv[0];
 	if(o.refkind == 2){
-		pushv(fr, sent);
-		pushv(fr, mkint(magic));
+		if(magic == 2){
+			fr.pending = sent;
+			fr.pendingbad = 1;
+		}else{
+			pushv(fr, sent);
+			pushv(fr, mkint(magic));
+		}
 	}else if(magic != 0){
 		o.refkind = 3;
 		gens[o.off] = nil;
@@ -49662,6 +49805,7 @@ gennext(g: ref G, rr: ref JsRead->R, gen: JsRead->V,
 		return mkresult(sent, 1);
 	}
 	{
+		o.refkind = 1;
 		rv := runframe(g, rr, fr);
 		o.refkind = 3;
 		gens[o.off] = nil;
@@ -49874,10 +50018,15 @@ agstep(g: ref G, rr: ref JsRead->R, gen: JsRead->V, rk: int): int
 				return 0;
 			}
 			if(o.refkind == 2){
-				if(magic == 1 && fr.gresume == 1)
-					fr.gresume = 0;
-				pushv(fr, sent);
-				pushv(fr, mkint(magic));
+				if(magic == 2){
+					fr.pending = sent;
+					fr.pendingbad = 1;
+				}else{
+					if(magic == 1 && fr.gresume == 1)
+						fr.gresume = 0;
+					pushv(fr, sent);
+					pushv(fr, mkint(magic));
+				}
 			}else{
 				if(magic == 2){
 					o.refkind = 3;
@@ -50582,7 +50731,8 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				}
 				if(objproto != nil)
 					o.proto = objproto;
-				if((fr.f.jsmode & 1) == 0){
+				if((fr.f.jsmode & 1) == 0 && so == 1 &&
+				   fr.f.ndef >= fr.f.nargs){
 					cv: JsRead->V;
 					cv.tag = JsRead->VFUNC;
 					cv.f = fr.f;
@@ -53697,6 +53847,9 @@ if(root.tag != JsRead->VFUNC){
 	setplain(genproto, "next", mkn(N_GEN_NEXT, "next"));
 	setplain(genproto, "return", mkn(N_GEN_RETURN, "return"));
 	setplain(genproto, "throw", mkn(N_GEN_THROW, "throw"));
+	pfset(genproto, "next", P_NONENUM, 1);
+	pfset(genproto, "return", P_NONENUM, 1);
+	pfset(genproto, "throw", P_NONENUM, 1);
 	setplain(genproto, "@@iterator", mknative(N_VALUEOF));
 	setplain(genproto, "@@toStringTag", mkstr("Generator"));
 	pfset(genproto, "@@toStringTag", P_NONENUM | P_NONWRITE, 1);
@@ -53712,9 +53865,12 @@ if(root.tag != JsRead->VFUNC){
 	setplain(getnatprop(N_GENF_CTOR), "prototype", mkobj(genfnproto));
 	setplain(genfnproto, "prototype", mkobj(genproto));
 	setplain(genfnproto, "constructor", genctor);
-	setplain(genproto, "constructor", genfp);
+	setplain(genproto, "constructor", mkobj(genfnproto));
+	pfset(genproto, "constructor", P_NONENUM | P_NONWRITE, 1);
 	setplain(genfnproto, "@@toStringTag", mkstr("GeneratorFunction"));
 	pfset(genfnproto, "@@toStringTag", P_NONENUM | P_NONWRITE, 1);
+	pfset(genfnproto, "prototype", P_NONENUM | P_NONWRITE, 1);
+	pfset(genfnproto, "constructor", P_NONENUM | P_NONWRITE, 1);
 	asyncfnproto = ref JsRead->Obj;
 	asyncfnproto.nkind = OK_PLAIN;
 	if(funcproto != nil)
@@ -54479,9 +54635,9 @@ if(root.tag != JsRead->VFUNC){
 	pfset(agfproto, "prototype", P_NONENUM | P_NONWRITE, 1);
 	pfset(agfproto, "constructor", P_NONENUM | P_NONWRITE, 1);
 	pfset(agfproto, "@@toStringTag", P_NONENUM | P_NONWRITE, 1);
-	setplain(agenproto, "next", mkn(N_GEN_NEXT, "next"));
-	setplain(agenproto, "return", mkn(N_GEN_RETURN, "return"));
-	setplain(agenproto, "throw", mkn(N_GEN_THROW, "throw"));
+	setplain(agenproto, "next", mkn(N_AGEN_NEXT, "next"));
+	setplain(agenproto, "return", mkn(N_AGEN_RETURN, "return"));
+	setplain(agenproto, "throw", mkn(N_AGEN_THROW, "throw"));
 	setplain(agenproto, "constructor", mkobj(agfproto));
 	setplain(agenproto, "@@toStringTag", mkstr("AsyncGenerator"));
 	pfset(agenproto, "next", P_NONENUM, 1);
