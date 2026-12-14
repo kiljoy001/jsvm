@@ -868,6 +868,43 @@ numvaltxt(txt: string, ishex: int): (int, real)
 	return (iv, rv);
 }
 
+numkey(t: Tok): string
+{
+	s := t.s;
+	if(len s >= 2 && s[0] == '0'){
+		c := s[1];
+		if(c == 'x' || c == 'X' || c == 'b' || c == 'B' ||
+		   c == 'o' || c == 'O'){
+			bv := big 0;
+			base := 10;
+			if(c == 'x' || c == 'X')
+				base = 16;
+			else if(c == 'b' || c == 'B')
+				base = 2;
+			else
+				base = 8;
+			for(i := 2; i < len s; i++){
+				h := hexval(s[i]);
+				if(h < 0 || h >= base)
+					break;
+				bv = bv * big base + big h;
+			}
+			return sys->sprint("%bd", bv);
+		}
+	}
+	rv := t.rv;
+	if(rv > 1.0e308)
+		return "Infinity";
+	if(rv < -1.0e308)
+		return "-Infinity";
+	bv := big rv;
+	if(real bv == rv && rv < 1.0e21 && rv >= -1.0e21)
+		return sys->sprint("%bd", bv);
+	if(len s > 0 && s[0] == '.')
+		return "0" + s;
+	return s;
+}
+
 # ---------------- parser ----------------
 
 cur(): Tok
@@ -1335,8 +1372,11 @@ parseBindingPattern(): ref Node
 			keyk := 0;
 			if(cur().k == TK_ID || cur().k == TK_STR ||
 			   cur().k == TK_NUM){
-				key = cur().s;
 				keyk = cur().k;
+				if(keyk == TK_NUM)
+					key = numkey(cur());
+				else
+					key = cur().s;
 				tp++;
 			}else{
 				perr = "expected property name";
@@ -1558,7 +1598,10 @@ parseClassElement(): ref Node
 	}else{
 		t := cur();
 		if(t.k == TK_ID || t.k == TK_STR || t.k == TK_NUM){
-			e.s = t.s;
+			if(t.k == TK_NUM)
+				e.s = numkey(t);
+			else
+				e.s = t.s;
 			tp++;
 		}else{
 			perr = "expected class element name";
@@ -2150,6 +2193,9 @@ parseBinary(minp: int): ref Node
 		if(op == "in" && noin != 0) break;
 		p := prec(op);
 		if(p < minp || p == 0) break;
+		if(op == "**" && left.paren == 0 &&
+		   (left.k == NK_UN || left.k == NK_AWAIT))
+			perr = "SyntaxError: unary operand in exponentiation";
 		tp++;
 		right: ref Node;
 		if(op == "**")
@@ -2719,8 +2765,11 @@ parsePrimary(): ref Node
 				expectp("]");
 			}else if(cur().k == TK_ID || cur().k == TK_STR ||
 			   cur().k == TK_NUM){
-				key = cur().s;
 				keyk = cur().k;
+				if(keyk == TK_NUM)
+					key = numkey(cur());
+				else
+					key = cur().s;
 				tp++;
 			}else{
 				perr = "expected property name";
