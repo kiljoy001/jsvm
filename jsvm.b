@@ -7387,6 +7387,8 @@ setprop(v: JsRead->V, name: string, val: JsRead->V)
 	}
 	o := v.o;
 	if(o.nkind == OK_SYMBOL){
+		if(plainsetproto(o, v, name, val) != 0)
+			return;
 		setok = 0;
 		if(curstrict != 0)
 			typethrow("cannot set property on a primitive value");
@@ -41688,10 +41690,15 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(find(g, nm) >= 0 &&
 		   (nm == "NaN" || nm == "Infinity" || nm == "undefined"))
 			typethrow("Cannot define global function");
-		if(curgobj != nil && hasplain(curgobj, nm) &&
-		   (pfget(curgobj, nm) & (P_NONCONF | P_NONWRITE)) ==
-		    (P_NONCONF | P_NONWRITE))
-			typethrow("Cannot define global function");
+		if(curgobj != nil && hasplain(curgobj, nm)){
+			flg := pfget(curgobj, nm);
+			pg := getplain(curgobj, nm);
+			isacc := pg.tag == JsRead->VOBJ &&
+				pg.o.nkind == OK_ACCESSOR;
+			if((flg & P_NONCONF) != 0 &&
+			   (isacc || (flg & (P_NONWRITE | P_NONENUM)) != 0))
+				typethrow("Cannot define global function");
+		}
 		return mkundef();
 	}
 	if(id == N_DYNTYPEOF){
@@ -42463,6 +42470,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			cls = E_EVAL;
 		if(id == N_URIERROR)
 			cls = E_URI;
+		spe := subproto();
 		hasMsg := argv != nil && len argv >= 1 &&
 			argv[0].tag != JsRead->VUNDEF;
 		msg := "";
@@ -42487,7 +42495,6 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				}
 			}
 		}
-		spe := subproto();
 		if(spe != nil && ev.tag == JsRead->VOBJ)
 			ev.o.proto = spe;
 		return ev;
@@ -45544,6 +45551,7 @@ Frame: adt {
 	cells:	array of ref JsRead->Obj;
 	args:	array of JsRead->V;
 	argc:	int;
+	argslots:	int;
 	argcells:	array of ref JsRead->Obj;
 	ncatch:	int;
 	pending:	JsRead->V;
@@ -45564,6 +45572,8 @@ Frame: adt {
 };
 
 curfr: ref Frame;
+framepool: array of ref Frame;
+nframepool: int;
 evalparent: ref Frame;
 dynstrict: int;
 rootfunc: ref JsRead->Func;
@@ -50118,7 +50128,7 @@ abseq(g: ref G, rr: ref JsRead->R, a: JsRead->V, b: JsRead->V): int
 	   (b.tag == JsRead->VNULL || b.tag == JsRead->VUNDEF))
 		return 1;
 	if(isdda(b) != 0 &&
-	   (a.tag == JsRead->VNULL || b.tag == JsRead->VUNDEF))
+	   (a.tag == JsRead->VNULL || a.tag == JsRead->VUNDEF))
 		return 1;
 	if((a.tag == JsRead->VOBJ && a.o.nkind == OK_SYMBOL) ||
 	   (b.tag == JsRead->VOBJ && b.o.nkind == OK_SYMBOL)){
@@ -50379,18 +50389,20 @@ locset(fr: ref Frame, i: int, v: JsRead->V)
 
 argget(fr: ref Frame, i: int): JsRead->V
 {
-	if(i < 0 || i >= len fr.args)
+	if(i < 0 || i >= fr.argslots)
 		return mkundef();
-	if(fr.argcells[i] != nil)
+	if(fr.argcells != nil && i < len fr.argcells &&
+	   fr.argcells[i] != nil)
 		return fr.argcells[i].pval;
 	return fr.args[i];
 }
 
 argset(fr: ref Frame, i: int, v: JsRead->V)
 {
-	if(i < 0 || i >= len fr.args)
+	if(i < 0 || i >= fr.argslots)
 		return;
-	if(fr.argcells[i] != nil)
+	if(fr.argcells != nil && i < len fr.argcells &&
+	   fr.argcells[i] != nil)
 		fr.argcells[i].pval = v;
 	else
 		fr.args[i] = v;
@@ -50444,10 +50456,10 @@ isasync(f: ref JsRead->Func): int
 	return (f.flags & (1 << 5)) != 0;
 }
 
-mkframe(f: ref JsRead->Func, args: array of JsRead->V, recv: JsRead->V,
-        env: array of ref JsRead->Obj): ref Frame
+frameinit(fr: ref Frame, f: ref JsRead->Func,
+          args: array of JsRead->V, recv: JsRead->V,
+          env: array of ref JsRead->Obj)
 {
-	fr := ref Frame;
 	fr.f = f;
 	fr.rr = f.rr;
 	fr.newt = newtargetv;
@@ -50456,30 +50468,96 @@ mkframe(f: ref JsRead->Func, args: array of JsRead->V, recv: JsRead->V,
 	fr.env = env;
 	fr.pc = 0;
 	fr.sp = 0;
-	fr.stk = array[f.nstack + 16] of JsRead->V;
-	fr.loc = array[len f.locals] of JsRead->V;
-	fr.cells = array[len f.locals] of ref JsRead->Obj;
-	fr.catchsp = array[32] of int;
-	fr.catchpc = array[32] of int;
-	fr.gqv = array[8] of JsRead->V;
-	fr.gqm = array[8] of int;
-	fr.gqp = array[8] of JsRead->V;
-	for(i := 0; i < len fr.loc; i++)
-		fr.loc[i].tag = JsRead->VUNDEF;
+	ns := f.nstack + 16;
+	if(len fr.stk < ns)
+		fr.stk = array[ns] of JsRead->V;
+	else
+		for(i := 0; i < ns; i++)
+			fr.stk[i].tag = JsRead->VUNDEF;
+	nl := len f.locals;
+	if(len fr.loc < nl)
+		fr.loc = array[nl] of JsRead->V;
+	else
+		for(i = 0; i < nl; i++)
+			fr.loc[i].tag = JsRead->VUNDEF;
+	fr.cells = nil;
+	fr.ncatch = 0;
+	fr.pending = mkundef();
+	fr.pendingbad = 0;
+	fr.ayitsync = 0;
+	fr.aystar = 0;
+	fr.gqn = 0;
+	fr.gresume = 0;
+	fr.gval = mkundef();
+	fr.genv = mkundef();
+	fr.gqv = nil;
+	fr.gqm = nil;
+	fr.gqp = nil;
+	fr.catchsp = nil;
+	fr.catchpc = nil;
+	fr.chkvar = 0;
+	fr.dynenv = nil;
 	fr.argc = 0;
 	if(args != nil)
 		fr.argc = len args;
 	na := f.nargs;
 	if(args != nil && len args > na)
 		na = len args;
-	fr.args = array[na] of JsRead->V;
-	fr.argcells = array[na] of ref JsRead->Obj;
+	if(len fr.args < na)
+		fr.args = array[na] of JsRead->V;
 	for(i = 0; i < na; i++){
-		fr.args[i].tag = JsRead->VUNDEF;
 		if(args != nil && i < len args)
 			fr.args[i] = args[i];
+		else
+			fr.args[i].tag = JsRead->VUNDEF;
 	}
+	fr.argslots = na;
+	fr.argcells = nil;
+}
+
+mkframe(f: ref JsRead->Func, args: array of JsRead->V, recv: JsRead->V,
+        env: array of ref JsRead->Obj): ref Frame
+{
+	fr := ref Frame;
+	frameinit(fr, f, args, recv, env);
 	return fr;
+}
+
+acquireframe(f: ref JsRead->Func, args: array of JsRead->V,
+             recv: JsRead->V, env: array of ref JsRead->Obj): ref Frame
+{
+	fr: ref Frame;
+	if(nframepool > 0){
+		nframepool--;
+		fr = framepool[nframepool];
+		framepool[nframepool] = nil;
+	}else
+		fr = ref Frame;
+	frameinit(fr, f, args, recv, env);
+	return fr;
+}
+
+releaseframe(fr: ref Frame)
+{
+	fr.f = nil;
+	fr.rr = nil;
+	fr.env = nil;
+	fr.cells = nil;
+	fr.argcells = nil;
+	fr.dynenv = nil;
+	fr.gqv = nil;
+	fr.gqm = nil;
+	fr.gqp = nil;
+	fr.catchsp = nil;
+	fr.catchpc = nil;
+	if(nframepool >= len framepool){
+		na := array[len framepool + 32] of ref Frame;
+		for(i := 0; i < len framepool; i++)
+			na[i] = framepool[i];
+		framepool = na;
+	}
+	framepool[nframepool] = fr;
+	nframepool++;
 }
 
 # description and presence for a symbol object
@@ -50799,7 +50877,16 @@ run(g: ref G, rr: ref JsRead->R, f: ref JsRead->Func, args: array of JsRead->V,
 		return mkgen(g, rr, f, args, recv, env);
 	if(isasync(f))
 		return asynccall(g, rr, f, args, recv, env);
-	return runframe(g, rr, mkframe(f, args, recv, env));
+	fr := acquireframe(f, args, recv, env);
+	{
+		rv := runframe(g, rr, fr);
+		releaseframe(fr);
+		return rv;
+	} exception e {
+	* =>
+		releaseframe(fr);
+		raise e;
+	}
 }
 
 mkgen(g: ref G, rr: ref JsRead->R, f: ref JsRead->Func,
@@ -50897,7 +50984,7 @@ gennext(g: ref G, rr: ref JsRead->R, gen: JsRead->V,
 	if(argv != nil && len argv >= 1)
 		sent = argv[0];
 	if(o.refkind == 2){
-		if(magic == 2){
+		if(magic == 2 && fr.aystar == 0){
 			fr.pending = sent;
 			fr.pendingbad = 1;
 		}else{
@@ -51127,7 +51214,7 @@ agstep(g: ref G, rr: ref JsRead->R, gen: JsRead->V, rk: int): int
 				return 0;
 			}
 			if(o.refkind == 2){
-				if(magic == 2){
+				if(magic == 2 && fr.aystar == 0){
 					fr.pending = sent;
 					fr.pendingbad = 1;
 				}else{
@@ -51191,6 +51278,17 @@ agstep(g: ref G, rr: ref JsRead->R, gen: JsRead->V, rk: int): int
 			agqdrop(fr);
 			resolvep(p, mkresult(yieldval, 0));
 			continue;
+		"g:ystarsync" =>
+			o.refkind = 2;
+			fr.aystar = 1;
+			ap3 := newpromise();
+			resolvep(ap3, yieldval);
+			cr3 := mkasyncp(idx, p, 8);
+			cr3.o.gfn = gen;
+			er3 := mkasyncp(idx, p, 9);
+			er3.o.gfn = gen;
+			attach(ap3, cr3, er3, mkundef());
+			return 0;
 		"js: throw" =>
 			o.refkind = 3;
 			agqdrop(fr);
@@ -51254,33 +51352,28 @@ reenter(fr: ref Frame, fv: JsRead->V, argv: array of JsRead->V, recv: JsRead->V)
 		for(i := 0; i < len fr.stk; i++)
 			fr.stk[i].tag = JsRead->VUNDEF;
 	nl := len nf.locals;
-	if(len fr.loc < nl){
+	if(len fr.loc < nl)
 		fr.loc = array[nl] of JsRead->V;
-		fr.cells = array[nl] of ref JsRead->Obj;
-	}else{
-		for(i = 0; i < len fr.loc; i++){
+	else
+		for(i = 0; i < nl; i++)
 			fr.loc[i].tag = JsRead->VUNDEF;
-			fr.cells[i] = nil;
-		}
-	}
+	fr.cells = nil;
 	fr.argc = 0;
 	if(argv != nil)
 		fr.argc = len argv;
 	na := nf.nargs;
 	if(argv != nil && len argv > na)
 		na = len argv;
-	if(len fr.args < na){
+	if(len fr.args < na)
 		fr.args = array[na] of JsRead->V;
-		fr.argcells = array[na] of ref JsRead->Obj;
-	}else{
-		for(i = 0; i < len fr.args; i++){
-			fr.args[i].tag = JsRead->VUNDEF;
-			fr.argcells[i] = nil;
-		}
-	}
-	for(i = 0; i < na; i++)
+	for(i = 0; i < na; i++){
 		if(argv != nil && i < len argv)
 			fr.args[i] = argv[i];
+		else
+			fr.args[i].tag = JsRead->VUNDEF;
+	}
+	fr.argslots = na;
+	fr.argcells = nil;
 	fr.env = fv.env;
 	fr.thisv = recv;
 	return 1;
@@ -51321,6 +51414,10 @@ closurize(fr: ref Frame, fv: JsRead->V): JsRead->V
 {
 	if(fv.tag != JsRead->VFUNC || fv.f.nclose <= 0)
 		return fv;
+	if(fr.cells == nil)
+		fr.cells = array[len fr.loc] of ref JsRead->Obj;
+	if(fr.argcells == nil)
+		fr.argcells = array[len fr.args] of ref JsRead->Obj;
 	ce := array[fv.f.nclose] of ref JsRead->Obj;
 	for(i := 0; i < fv.f.nclose; i++){
 		cd := fv.f.closures[i];
@@ -51480,19 +51577,34 @@ superset(base: JsRead->V, name: string, val: JsRead->V, recv: JsRead->V)
 # push the enumerator slot for a for-of/for-await loop: an internal value
 # that makes an exception unwinding past this point close the iterator
 # with a throw completion (7.4.6 IteratorClose)
+ensurecatch(fr: ref Frame)
+{
+	if(fr.catchsp == nil || fr.ncatch >= len fr.catchsp){
+		nn := len fr.catchsp * 2;
+		if(nn < 32)
+			nn = 32;
+		na := array[nn] of int;
+		nb := array[nn] of int;
+		for(i := 0; i < fr.ncatch; i++){
+			na[i] = fr.catchsp[i];
+			nb[i] = fr.catchpc[i];
+		}
+		fr.catchsp = na;
+		fr.catchpc = nb;
+	}
+}
+
 forofpush(g: ref G, fr: ref Frame)
 {
-	if(fr.ncatch < len fr.catchsp){
-		co := ref JsRead->Obj;
-		co.nkind = OK_CATCH;
-		co.off = -1;
-		co.refkind = 1;
-		pushv(fr, mkobj(co));
-		fr.catchpc[fr.ncatch] = -1;
-		fr.catchsp[fr.ncatch] = fr.sp;
-		fr.ncatch++;
-	}else
-		pushv(fr, mkundef());
+	ensurecatch(fr);
+	co := ref JsRead->Obj;
+	co.nkind = OK_CATCH;
+	co.off = -1;
+	co.refkind = 1;
+	pushv(fr, mkobj(co));
+	fr.catchpc[fr.ncatch] = -1;
+	fr.catchsp[fr.ncatch] = fr.sp;
+	fr.ncatch++;
 }
 
 runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
@@ -52478,16 +52590,20 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			vrefset(fr, kind[op] - K_SET_VAR_REF0, topv(fr));
 		K_YIELD =>
 			yieldval = popv(fr);
+			fr.aystar = 0;
 			raise "g:yield";
 		K_YIELD_STAR =>
 			# top of stack is the inner iterator's result object
 			res := popv(fr);
 			yieldval = getprop(res, "value");
+			fr.aystar = 1;
 			raise "g:ystar";
 		K_ASYNC_YIELD_STAR =>
 			yieldval = popv(fr);
-			if(fr.ayitsync != 0)
-				raise "g:yield";
+			if(fr.ayitsync != 0){
+				fr.aystar = 1;
+				raise "g:ystarsync";
+			}
 			raise "g:ystar";
 		K_INITIAL_YIELD =>
 			raise "g:initial";
@@ -53587,15 +53703,14 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			opos := fr.pc;
 			diff := op32(fr.f.code, fr.pc);
 			fr.pc += 4;
-			if(fr.ncatch < len fr.catchsp){
-				co := ref JsRead->Obj;
-				co.nkind = OK_CATCH;
-				co.off = opos + diff;
-				pushv(fr, mkobj(co));
-				fr.catchpc[fr.ncatch] = opos + diff;
-				fr.catchsp[fr.ncatch] = fr.sp;
-				fr.ncatch++;
-			}
+			ensurecatch(fr);
+			co := ref JsRead->Obj;
+			co.nkind = OK_CATCH;
+			co.off = opos + diff;
+			pushv(fr, mkobj(co));
+			fr.catchpc[fr.ncatch] = opos + diff;
+			fr.catchsp[fr.ncatch] = fr.sp;
+			fr.ncatch++;
 		K_NIP_CATCH =>
 			# catch_offset ... ret_val -> ret_eval: keep the top
 			# value, drop everything down to the nearest catch offset
@@ -56168,6 +56283,16 @@ if(root.tag != JsRead->VFUNC){
 		if(g.vals[gi].tag == JsRead->VOBJ &&
 		   g.vals[gi].o.nkind == OK_PLAIN)
 			hideall(g.vals[gi].o);
+	for(hpj := 0; hpj < len nativeprops; hpj++){
+		npo := nativeprops[hpj];
+		if(npo == nil)
+			continue;
+		hideall(npo);
+		for(hpk := 0; hpk < npo.nprop; hpk++)
+			if(npo.props[hpk].name == "prototype")
+				npo.props[hpk].flags = npo.props[hpk].flags |
+					P_NONENUM | P_NONWRITE | P_NONCONF;
+	}
 	timerch = chan[8] of ref Task;
 	evch = chan[8] of ref Task;
 	fetchch = chan[8] of ref Task;
