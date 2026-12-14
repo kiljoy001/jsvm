@@ -21069,6 +21069,25 @@ rxesc(s: string, i: int): (int, int)
 	return (e, nx);
 }
 
+rxwsrange(): (int, int)
+{
+	off := rxbn;
+	ws := array[] of {
+		16r0009, 16r000D, 16r0020, 16r0020,
+		16r00A0, 16r00A0, 16r1680, 16r1680,
+		16r2000, 16r200A, 16r2028, 16r2029,
+		16r202F, 16r202F, 16r205F, 16r205F,
+		16r3000, 16r3000, 16rFEFF, 16rFEFF,
+	};
+	nr := 0;
+	for(k := 0; k + 1 < len ws; k += 2){
+		rxbounds[rxbn++] = ws[k];
+		rxbounds[rxbn++] = ws[k+1];
+		nr++;
+	}
+	return (off, nr);
+}
+
 rxclass(s: string, i: int): (string, int)
 {
 	k: int;
@@ -21137,6 +21156,10 @@ rxclass(s: string, i: int): (string, int)
 			}else if(e == 's' || e == 'S'){
 				set[' '] = '1'; set['\t'] = '1'; set['\n'] = '1';
 				set['\r'] = '1'; set['\f'] = '1'; set['\v'] = '1';
+				(woff, wcnt) := rxwsrange();
+				if(coff < 0)
+					coff = woff;
+				ccnt += wcnt;
 				if(e == 'S') neg = !neg;
 			}else{
 				if(e == 'n') e = '\n';
@@ -21188,6 +21211,10 @@ rxclass(s: string, i: int): (string, int)
 						set['\r'] = '1';
 						set['\f'] = '1';
 						set['\v'] = '1';
+						(woff, wcnt) := rxwsrange();
+						if(coff < 0)
+							coff = woff;
+						ccnt += wcnt;
 						if(hc == 'S')
 							neg = !neg;
 					}
@@ -22500,22 +22527,30 @@ rxparse_seq(pat: string): int
 				continue;
 			}
 			if(e == 'd' || e == 'D' || e == 'w' || e == 'W' || e == 's' || e == 'S'){
+				if(e == 's' || e == 'S'){
+					(woff, wcnt) := rxwsrange();
+					i++;
+					rxadd(7, 0, (e == 'S'), "", 1, 1);
+					rxoff[rxn-1] = woff;
+					rxcnt[rxn-1] = wcnt;
+					(mn, mx, ni, lz) := rxquant2(pat, i);
+					i = ni;
+					rxmin[rxn-1] = mn;
+					rxmax[rxn-1] = mx;
+					rxlazy[rxn-1] = lz;
+					continue;
+				}
 				set := "";
 				for(ci := 0; ci < 128; ci++)
 					set += "0";
 				if(e == 'd' || e == 'D')
 					for(ci = '0'; ci <= '9'; ci++)
 						set[ci] = '1';
-				else if(e == 'w' || e == 'W'){
+				else{
 					for(ci = 'a'; ci <= 'z'; ci++) set[ci] = '1';
 					for(ci = 'A'; ci <= 'Z'; ci++) set[ci] = '1';
 					for(ci = '0'; ci <= '9'; ci++) set[ci] = '1';
 					set['_'] = '1';
-				}else{
-					set[' '] = '1'; set['	'] = '1'; set['
-'] = '1';
-					set['
-'] = '1'; set[''] = '1'; set[''] = '1';
 				}
 				neg := 0;
 				if(e == 'D' || e == 'W' || e == 'S')
@@ -33468,11 +33503,26 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					return pat;
 			}
 		}
+		presrc := "";
+		prefl := "";
+		gotpre := 0;
+		if(argv != nil && len argv >= 1 &&
+		   argv[0].tag == JsRead->VOBJ &&
+		   argv[0].o.nkind == OK_REGEX &&
+		   (len argv < 2 || argv[1].tag == JsRead->VUNDEF)){
+			presrc = argv[0].o.boxed;
+			prefl = rxflagsstr(argv[0].o.off);
+			gotpre = 1;
+		}
+		sp := subproto();
 		if(argv != nil && len argv >= 1 &&
 		   rxisregexpv(argv[0]) != 0){
 			# a RegExp pattern contributes its source; its flags
 			# only when no flags argument was given
-			if(argv[0].tag == JsRead->VOBJ &&
+			if(gotpre != 0){
+				src = presrc;
+				fl = prefl;
+			}else if(argv[0].tag == JsRead->VOBJ &&
 			   argv[0].o.nkind == OK_REGEX){
 				src = argv[0].o.boxed;
 				if(argv != nil && len argv >= 2 &&
@@ -33503,9 +33553,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				fl = symstr(argv[1]);
 		}
 		rv := mkregex(src, fl);
-		spr := subproto();
-		if(spr != nil && rv.tag == JsRead->VOBJ)
-			rv.o.proto = spr;
+		if(sp != nil && rv.tag == JsRead->VOBJ)
+			rv.o.proto = sp;
 		return rv;
 	}
 	if(id == N_REGEX_ESCAPE){
