@@ -7088,6 +7088,19 @@ getprop(v: JsRead->V, name: string): JsRead->V
 			return getproprecv(setproto, v, name);
 		return mkundef();
 	OK_DATE =>
+		if(dateproto != nil && hasplain(dateproto, name)){
+			pvd := getplain(dateproto, name);
+			if(pvd.tag == JsRead->VOBJ &&
+			   pvd.o.nkind == OK_ACCESSOR){
+				gvd := pvd.o.gfn;
+				if(gvd.tag == JsRead->VFUNC ||
+				   gvd.tag == VNATIVE)
+					return callv(curg, currr,
+						gvd, v, nil);
+				return mkundef();
+			}
+			return pvd;
+		}
 		if(name == "getTime" || name == "valueOf")
 			return nat(name, N_DATE_GETTIME);
 		if(name == "toISOString")
@@ -8441,11 +8454,16 @@ nowms(): real
 
 dateparts(ms: real): (int, int, int, int, int, int, int, int)
 {
-	msb := big ms;
-	days := int (msb / big 86400000);
-	if(msb < big 0 && msb % big 86400000 != big 0)
+	days := int dflr(ms / 86400000.0);
+	remf := ms - real days * 86400000.0;
+	if(remf < 0.0){
 		days--;
-	rem := int (msb - big days * big 86400000);
+		remf += 86400000.0;
+	}else if(remf >= 86400000.0){
+		days++;
+		remf -= 86400000.0;
+	}
+	rem := int dtruncr(remf);
 	(y, mo, d) := civilfrom(days);
 	wd := (days % 7 + 11) % 7;	# 1970-01-01 was Thursday (4)
 	h := rem / 3600000;
@@ -8643,16 +8661,16 @@ parseiso(s: string): real
 				oh := (int t[i] - '0') * 10 + int t[i+1] - '0';
 				i += 2;
 				om := 0;
-				if(i < n && t[i] == ':'){
-					i++;
-					if(n - i < 2 ||
-					   t[i] < '0' || t[i] > '9' ||
-					   t[i+1] < '0' || t[i+1] > '9')
-						return nx;
-					om = (int t[i] - '0') * 10 +
-						int t[i+1] - '0';
-					i += 2;
-				}
+				if(i >= n || t[i] != ':')
+					return nx;
+				i++;
+				if(n - i < 2 ||
+				   t[i] < '0' || t[i] > '9' ||
+				   t[i+1] < '0' || t[i+1] > '9')
+					return nx;
+				om = (int t[i] - '0') * 10 +
+					int t[i+1] - '0';
+				i += 2;
 				if(oh > 23 || om > 59)
 					return nx;
 				off = sg * (oh * 3600 + om * 60);
@@ -8687,10 +8705,143 @@ dmonthnum(ms: string): int
 }
 
 # fallback for Date.prototype.toString / toUTCString style strings
+parsew3cdate(s: string): real
+{
+	nx := infval() - infval();
+	t := trim(s);
+	n := len t;
+	i := 0;
+	ng := 0;
+	ylen := 4;
+	if(i < n && (t[i] == '+' || t[i] == '-')){
+		if(t[i] == '-')
+			ng = 1;
+		ylen = 6;
+		i++;
+	}
+	if(i + ylen >= n)
+		return nx;
+	yv := 0;
+	for(j := 0; j < ylen; j++){
+		if(t[i+j] < '0' || t[i+j] > '9')
+			return nx;
+		yv = yv * 10 + int t[i+j] - '0';
+	}
+	i += ylen;
+	if(ng != 0)
+		yv = -yv;
+	if(i >= n || t[i] != '-')
+		return nx;
+	i++;
+	mo := 0;
+	cnt := 0;
+	while(i < n && t[i] >= '0' && t[i] <= '9' && cnt < 2){
+		mo = mo * 10 + int t[i] - '0';
+		i++; cnt++;
+	}
+	if(cnt == 0 || mo < 1 || mo > 12)
+		return nx;
+	if(i >= n || t[i] != '-')
+		return nx;
+	i++;
+	d := 0;
+	cnt = 0;
+	while(i < n && t[i] >= '0' && t[i] <= '9' && cnt < 2){
+		d = d * 10 + int t[i] - '0';
+		i++; cnt++;
+	}
+	if(cnt == 0 || d < 1 || d > 31)
+		return nx;
+	# only the space-separated relaxed form is accepted here
+	if(i >= n || t[i] != ' ')
+		return nx;
+	i++;
+	hh := 0;
+	cnt = 0;
+	while(i < n && t[i] >= '0' && t[i] <= '9' && cnt < 2){
+		hh = hh * 10 + int t[i] - '0';
+		i++; cnt++;
+	}
+	if(cnt == 0 || i >= n || t[i] != ':')
+		return nx;
+	i++;
+	mi := 0;
+	cnt = 0;
+	while(i < n && t[i] >= '0' && t[i] <= '9' && cnt < 2){
+		mi = mi * 10 + int t[i] - '0';
+		i++; cnt++;
+	}
+	if(cnt == 0)
+		return nx;
+	se := 0;
+	ms := 0;
+	if(i < n && t[i] == ':'){
+		i++;
+		cnt = 0;
+		while(i < n && t[i] >= '0' && t[i] <= '9' && cnt < 2){
+			se = se * 10 + int t[i] - '0';
+			i++; cnt++;
+		}
+		if(cnt == 0)
+			return nx;
+		if(i < n && t[i] == '.'){
+			i++;
+			cnt = 0;
+			base := 100;
+			while(i < n && t[i] >= '0' && t[i] <= '9'){
+				if(base > 0){
+					ms += (int t[i] - '0') * base;
+					base /= 10;
+				}
+				i++; cnt++;
+			}
+			if(cnt == 0)
+				return nx;
+		}
+	}
+	off := 0;
+	if(i < n && (t[i] == '+' || t[i] == '-')){
+		osg := 1;
+		if(t[i] == '-')
+			osg = -1;
+		i++;
+		st := i;
+		cnt = 0;
+		while(i < n && t[i] >= '0' && t[i] <= '9'){
+			i++; cnt++;
+		}
+		if(cnt != 2 && cnt != 4)
+			return nx;
+		oh := 0;
+		om := 0;
+		if(cnt == 2)
+			oh = (int t[st] - '0') * 10 + int t[st+1] - '0';
+		else{
+			oh = (int t[st] - '0') * 10 + int t[st+1] - '0';
+			om = (int t[st+2] - '0') * 10 +
+				int t[st+3] - '0';
+		}
+		off = osg * (oh * 3600 + om * 60);
+	}
+	if(i != n || se > 59 || mi > 59 || hh > 24)
+		return nx;
+	if(d > tddim(yv, mo))
+		return nx;
+	dayn := daysfrom(yv, mo, d);
+	msv := real dayn * 86400000.0 +
+		real hh * 3600000.0 + real mi * 60000.0 +
+		real se * 1000.0 + real ms -
+		real off * 1000.0;
+	return dclip(msv);
+}
+
 parsedatestr(s: string): real
 {
 	nx := infval() - infval();
 	v := parseiso(s);
+	if(!isnanx(v))
+		return v;
+	v = parsew3cdate(s);
 	if(!isnanx(v))
 		return v;
 	t := trim(s);
@@ -29734,7 +29885,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			else if(a.tag == JsRead->VREAL)
 				ms = a.r;
 			else if(a.tag == JsRead->VSTR)
-				ms = parseiso(a.s);
+				ms = parsedatestr(a.s);
 			else if(a.tag == JsRead->VOBJ &&
 			   a.o.nkind == OK_DATE)
 				ms = a.o.dval;
