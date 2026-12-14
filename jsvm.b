@@ -27166,8 +27166,16 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(recv.tag != JsRead->VOBJ || recv.o.nkind != OK_LIST ||
 		   recv.o.takind == 0)
 			typethrow("not a typed array");
-		tavalidate_force(recv);
+		if(id == N_TA_SET || id == N_TA_SLICE)
+			tavalidate_force(recv);
 		o := recv.o;
+		if(id == N_TA_SUBARRAY){
+			tasync(o);
+			if(o.pval.tag == JsRead->VOBJ &&
+			   o.pval.o.nkind == OK_ABUF &&
+			   o.pval.o.tstr == "detached")
+				typethrow("ArrayBuffer is detached");
+		}
 		if(id == N_TA_SET){
 			src := argat(argv, 0);
 			at := tointarg(argat(argv, 1), 0);
