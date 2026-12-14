@@ -36746,6 +36746,53 @@ runframe(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 	return rv;
 }
 
+# OrdinarySet for a super property reference: the property is read from the
+# super base's prototype chain, but a write lands on the receiver
+superset(base: JsRead->V, name: string, val: JsRead->V, recv: JsRead->V)
+{
+	if(base.tag == JsRead->VFUNC || base.tag == VNATIVE){
+		setprop(base, name, val);
+		return;
+	}
+	if(base.tag != JsRead->VOBJ)
+		typethrow("cannot set property on a primitive value");
+	q := base.o;
+	for(d := 0; d < 32 && q != nil; d++){
+		if(hasplain(q, name)){
+			raw := getplain(q, name);
+			if(raw.tag == JsRead->VOBJ &&
+			   raw.o.nkind == OK_ACCESSOR){
+				if(raw.o.sfn.tag == JsRead->VFUNC ||
+				   raw.o.sfn.tag == VNATIVE){
+					one := array[1] of JsRead->V;
+					one[0] = val;
+					callv(curg, currr, raw.o.sfn,
+						recv, one);
+					return;
+				}
+				if(curstrict != 0)
+					typethrow("property has no setter");
+				return;
+			}
+			if((pfget(q, name) & P_NONWRITE) != 0){
+				if(curstrict != 0)
+					typethrow("attempt to set a readonly property");
+				return;
+			}
+			break;
+		}
+		if(q.proto != nil)
+			q = q.proto;
+		else if(q.nullproto == 0 && q != objproto)
+			q = objproto;
+		else
+			q = nil;
+	}
+	if(recv.tag != JsRead->VOBJ && recv.tag != JsRead->VFUNC)
+		typethrow("cannot set property on a primitive value");
+	setprop(recv, name, val);
+}
+
 # push the enumerator slot for a for-of/for-await loop: an internal value
 # that makes an exception unwinding past this point close the iterator
 # with a throw completion (7.4.6 IteratorClose)
@@ -37348,8 +37395,12 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 					pushv(fr, hv.o.pval);
 				else if(hv.o.proto != nil)
 					pushv(fr, mkobj(hv.o.proto));
-				else
+				else if(hv.o.nullproto != 0)
 					pushv(fr, mknull());
+				else
+					# an ordinary object's implicit prototype
+					# is %Object.prototype%
+					pushv(fr, mkobj(objproto));
 			}else if(hv.tag == JsRead->VFUNC){
 				pv := getfprop(hv.f, "@@super");
 				if(pv.tag != JsRead->VUNDEF)
@@ -37407,7 +37458,10 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				pv := getprop(parent, "prototype");
 				if(pv.tag == JsRead->VOBJ)
 					po.proto = pv.o;
-			}
+			}else if(parent.tag == JsRead->VNULL)
+				po.nullproto = 1;
+			else if(objproto != nil)
+				po.proto = objproto;
 			if(ct.tag == JsRead->VFUNC)
 				setfprop(ct.f, "@@super", parent);
 			if(ct.tag == JsRead->VFUNC){
@@ -37446,7 +37500,10 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				pv := getprop(parent, "prototype");
 				if(pv.tag == JsRead->VOBJ)
 					po.proto = pv.o;
-			}
+			}else if(parent.tag == JsRead->VNULL)
+				po.nullproto = 1;
+			else if(objproto != nil)
+				po.proto = objproto;
 			if(ct.tag == JsRead->VFUNC){
 				setfprop(ct.f, "@@super", parent);
 				setfprop(ct.f, "@@home", mkobj(po));
@@ -38314,8 +38371,8 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			val := popv(fr);
 			kv := popv(fr);
 			ov6 := popv(fr);
-			popv(fr);
-			setprop(ov6, propekey(kv), val);
+			rv6 := popv(fr);
+			superset(ov6, propekey(kv), val, rv6);
 		K_APPLY =>
 			mg := op16(fr.f.code, fr.pc);
 			fr.pc += 2;
