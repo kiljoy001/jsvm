@@ -136,6 +136,7 @@ blkHidden: array of string;
 blkStart: array of int;
 blkN: array of int;
 classdepth: int;
+asyncparse: int;
 noin: int;
 evalhomev: JsRead->V;
 evalsuperv: JsRead->V;
@@ -296,7 +297,7 @@ regexallowed(): int
 		   lt.s == "delete" || lt.s == "void" || lt.s == "typeof" ||
 		   lt.s == "new" || lt.s == "in" || lt.s == "instanceof" ||
 		   lt.s == "yield" || lt.s == "await" || lt.s == "else" ||
-		   lt.s == "do" || lt.s == "of")
+		   lt.s == "do")
 			return 1;
 		return 0;
 	}
@@ -381,9 +382,14 @@ lex(src: string): string
 			ok := 0;
 			while(i < n){
 				ch := src[i];
-				if(ch == '\n' || ch == '\r')
+				if(ch == '\n' || ch == '\r' ||
+				   ch == 16r2028 || ch == 16r2029)
 					return "SyntaxError: unterminated regexp";
 				if(ch == '\\' && i + 1 < n){
+					nc := src[i+1];
+					if(nc == '\n' || nc == '\r' ||
+					   nc == 16r2028 || nc == 16r2029)
+						return "SyntaxError: unterminated regexp";
 					body += src[i:i+2];
 					i += 2;
 					continue;
@@ -828,6 +834,14 @@ parseStatement(): ref Node
 			return parseVar(t.s);
 		if(t.s == "function")
 			return parseFunctionDecl();
+		if(t.s == "async" && tp + 1 < ntok &&
+		   toks[tp+1].s == "function"){
+			tp++;
+			ad := parseFunctionDecl();
+			if(ad != nil && ad.a != nil)
+				ad.a.iv = ad.a.iv | F_ASYNC;
+			return ad;
+		}
 		if(t.s == "if")
 			return parseIf();
 		if(t.s == "while")
@@ -936,7 +950,13 @@ parseFunctionExpr(asyncf: int): ref Node
 	}
 	expectp("(");
 	(nil2, params) := parseParams();
+	oldasp := asyncparse;
+	if(asyncf != 0)
+		asyncparse = 1;
+	else
+		asyncparse = 0;
 	body := parseBlock();
+	asyncparse = oldasp;
 	n := mknode(NK_FUNC);
 	n.s = name;
 	n.kids = params;
@@ -1283,7 +1303,13 @@ parseClassElement(): ref Node
 		(nil3, params) := parseParams();
 		oldce := evallow;
 		evallow = evallow | 16r40 | 16r80 | 16r100;
+		oldaspc := asyncparse;
+		if(asyncf != 0)
+			asyncparse = 1;
+		else
+			asyncparse = 0;
 		body := parseBlock();
+		asyncparse = oldaspc;
 		evallow = oldce;
 		mfn := mknode(NK_FUNC);
 		mfn.s = e.s;
@@ -1296,7 +1322,10 @@ parseClassElement(): ref Node
 		if(eatp("=")){
 			oldcf := evallow;
 			evallow = evallow | 16r40 | 16r100;
+			oldaspf := asyncparse;
+			asyncparse = 0;
 			e.b = parseAssign();
+			asyncparse = oldaspf;
 			evallow = oldcf;
 		}
 		semi();
@@ -2065,6 +2094,10 @@ parsePrimary(): ref Node
 		}
 	}
 	if(t.k == TK_ID){
+		if(t.s == "await" && asyncparse > 0){
+			perr = "SyntaxError: await is not allowed";
+			return mkid(t.s);
+		}
 		if(t.s == "this"){ tp++; return mknode(NK_THIS); }
 		if(t.s == "null"){ tp++; return mknode(NK_NULL); }
 		if(t.s == "true"){ tp++; return mknode(NK_TRUE); }
@@ -2127,11 +2160,14 @@ parsePrimary(): ref Node
 						tp++;
 						aexpr := 1;
 						abody: ref Node;
+						oldasp2 := asyncparse;
+						asyncparse = 1;
 						if(punc("{")){
 							aexpr = 0;
 							abody = parseBlock();
 						}else
 							abody = parseAssign();
+						asyncparse = oldasp2;
 						ar := mkarrow(aparams, anp,
 							abody, aexpr);
 						ar.iv = ar.iv | F_ASYNC;
@@ -2144,11 +2180,14 @@ parsePrimary(): ref Node
 				tp += 2;
 				aexpr2 := 1;
 				abody2: ref Node;
+				oldasp3 := asyncparse;
+				asyncparse = 1;
 				if(punc("{")){
 					aexpr2 = 0;
 					abody2 = parseBlock();
 				}else
 					abody2 = parseAssign();
+				asyncparse = oldasp3;
 				ar2 := mkarrow(aparams2, 1, abody2,
 					aexpr2);
 				ar2.iv = ar2.iv | F_ASYNC;
@@ -2292,8 +2331,12 @@ parsePrimary(): ref Node
 				}
 				expectp("(");
 				(nilp2, params) := parseParams();
+				badset := kind == OF_SET &&
+					(len params != 1 ||
+					 (len params == 1 &&
+					  (params[0].iv & 1) != 0));
 				if((kind == OF_GET && len params != 0) ||
-				   (kind == OF_SET && len params != 1)){
+				   badset){
 					perr = "SyntaxError: invalid accessor";
 					break;
 				}
@@ -3841,12 +3884,16 @@ genExpr(c: ref CC, n: ref Node)
 		emit32(c, cp);
 	NK_REGEX =>
 		pushstr(c, n.s);
-		raw0 := n.iv & 255;
-		raw1 := (n.iv >> 8) & 255;
-		if(raw0 == 0 && raw1 == 0)
-			pushstr(c, "");
-		else
-			pushstr(c, sys->sprint("%c%c", raw0, raw1));
+		fls := "";
+		if((n.iv & 1) != 0) fls += "g";
+		if((n.iv & 2) != 0) fls += "i";
+		if((n.iv & 4) != 0) fls += "m";
+		if((n.iv & 8) != 0) fls += "s";
+		if((n.iv & 16) != 0) fls += "u";
+		if((n.iv & 32) != 0) fls += "y";
+		if((n.iv & 64) != 0) fls += "d";
+		if((n.iv & 256) != 0) fls += "v";
+		pushstr(c, fls);
 		emitop(c, "regexp");
 	NK_NULL => emitop(c, "null");
 	NK_TRUE => emitop(c, "push_true");

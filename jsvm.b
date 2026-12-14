@@ -7564,6 +7564,13 @@ setprop(v: JsRead->V, name: string, val: JsRead->V)
 				typethrow("attempt to set a readonly property");
 			return;
 		}
+		if(!hasfprop(v.f, name) && name == "prototype" &&
+		   ((v.f.flags & 1) != 0 || isgen(v.f))){
+			setfprop(v.f, name, val);
+			fsetflagsf(v.f, "prototype",
+				P_NONENUM | P_NONCONF);
+			return;
+		}
 		if(!hasfprop(v.f, name)){
 			pq := vprotoof(v);
 			for(pd := 0; pd < 512 && pq != nil; pd++){
@@ -21122,6 +21129,26 @@ rxchecksyntax(pat: string, flags: int)
 			cdepth := 0;
 			while(j < len pat){
 				if(pat[j] == '\\'){
+					if((flags & (16 | 128)) != 0 &&
+					   j + 1 < len pat){
+						e := int pat[j+1];
+						cesc := e == 'd' || e == 'D' ||
+							e == 's' || e == 'S' ||
+							e == 'w' || e == 'W' ||
+							e == 'p' || e == 'P';
+						if(cesc){
+							if(j + 2 < len pat &&
+							   pat[j+2] == '-' &&
+							   j + 3 < len pat &&
+							   pat[j+3] != ']')
+								errthrow(E_SYNTAX,
+								  "invalid class range");
+							if(j > i + 1 &&
+							   pat[j-1] == '-')
+								errthrow(E_SYNTAX,
+								  "invalid class range");
+						}
+					}
 					prevch = -1;
 					j += 2;
 					continue;
@@ -21177,8 +21204,14 @@ rxchecksyntax(pat: string, flags: int)
 					   pat[i] == '!')){
 						i++;
 					}else{
-						while(i < len pat && pat[i] != '>')
+						while(i < len pat && pat[i] != '>'){
+							gc := int pat[i];
+							if(gc >= 16rD800 &&
+							   gc <= 16rDFFF)
+								errthrow(E_SYNTAX,
+								  "invalid capture group name");
 							i++;
+						}
 						if(i < len pat)
 							i++;
 					}
@@ -29202,7 +29235,7 @@ checkparsyntax(rr: ref JsRead->R, ptxt: string): string
 	if(jc == nil)
 		return "SyntaxError: eval compiler is not available";
 	(nilf, err) := jc->compile(rr,
-		"(function anonymous(" + ptxt + "){})", 0, nil);
+		"(function anonymous(" + ptxt + "\n){})", 0, nil);
 	return err;
 }
 
@@ -49406,6 +49439,14 @@ hasprop(v: JsRead->V, name: string, depth: int): int
 	if(v.tag == JsRead->VOBJ){
 		if(v.o.nkind == OK_GLOBAL && find(curg, name) >= 0)
 			return 1;
+		if(v.o.nkind == OK_BOUND){
+			if(hasplain(v.o, name))
+				return 1;
+			if(funcproto != nil &&
+			   hasprop(mkobj(funcproto), name, depth + 1))
+				return 1;
+			return 0;
+		}
 		if(v.o.nkind == OK_LIST){
 			if(name == "length" &&
 			   !(v.o.tstr == "@@args" &&
@@ -53093,20 +53134,56 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			fl := popv(fr);
 			pt := popv(fr);
 			rawl := 0;
-			if(fl.tag == JsRead->VSTR && len fl.s >= 2)
-				rawl = (int fl.s[0]) | ((int fl.s[1]) << 8);
+			textfl := 0;
+			if(fl.tag == JsRead->VSTR && len fl.s > 0){
+				textfl = 1;
+				for(fi := 0; fi < len fl.s; fi++){
+					fc := int fl.s[fi];
+					if(fc != 'g' && fc != 'i' && fc != 'm' &&
+					   fc != 's' && fc != 'u' && fc != 'y' &&
+					   fc != 'd' && fc != 'v')
+						textfl = 0;
+				}
+			}
 			bits := 0;
-			if((rawl & 1) != 0) bits = bits | 1;
-			if((rawl & 2) != 0) bits = bits | 2;
-			if((rawl & 4) != 0) bits = bits | 4;
-			if((rawl & 8) != 0) bits = bits | 8;
-			if((rawl & 16) != 0) bits = bits | 16;
-			if((rawl & 32) != 0) bits = bits | 32;
-			if((rawl & 64) != 0) bits = bits | 64;
-			if((rawl & 256) != 0) bits = bits | 128;
+			if(textfl != 0){
+				for(fi2 := 0; fi2 < len fl.s; fi2++){
+					fc2 := int fl.s[fi2];
+					fb2 := 0;
+					if(fc2 == 'g') fb2 = 1;
+					else if(fc2 == 'i') fb2 = 2;
+					else if(fc2 == 'm') fb2 = 4;
+					else if(fc2 == 's') fb2 = 8;
+					else if(fc2 == 'u') fb2 = 16;
+					else if(fc2 == 'y') fb2 = 32;
+					else if(fc2 == 'd') fb2 = 64;
+					else if(fc2 == 'v') fb2 = 128;
+					if((bits & fb2) != 0)
+						errthrow(E_SYNTAX,
+						  "duplicate regexp flag");
+					bits = bits | fb2;
+				}
+				if((bits & 16) != 0 && (bits & 128) != 0)
+					errthrow(E_SYNTAX,
+					  "invalid regexp flags");
+			}else{
+				if(fl.tag == JsRead->VSTR && len fl.s >= 2)
+					rawl = (int fl.s[0]) |
+						((int fl.s[1]) << 8);
+				if((rawl & 1) != 0) bits = bits | 1;
+				if((rawl & 2) != 0) bits = bits | 2;
+				if((rawl & 4) != 0) bits = bits | 4;
+				if((rawl & 8) != 0) bits = bits | 8;
+				if((rawl & 16) != 0) bits = bits | 16;
+				if((rawl & 32) != 0) bits = bits | 32;
+				if((rawl & 64) != 0) bits = bits | 64;
+				if((rawl & 256) != 0) bits = bits | 128;
+			}
+			ptv := strval(pt);
+			rxparse(ptv, bits);
 			o := ref JsRead->Obj;
 			o.nkind = OK_REGEX;
-			o.boxed = strval(pt);
+			o.boxed = ptv;
 			o.off = bits;
 			o.proto = regexproto;
 			o.nelem = 0;
@@ -53346,7 +53423,10 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				constructing = 1;
 				if(sv.tag == VNATIVE)
 					natctor = 1;
-				rv2 := callv(g, rr, sv, thv, fr.args);
+				ar2 := array[fr.argc] of JsRead->V;
+				for(ai2 := 0; ai2 < fr.argc; ai2++)
+					ar2[ai2] = fr.args[ai2];
+				rv2 := callv(g, rr, sv, thv, ar2);
 				constructing = 0;
 				newtargetv = oldnt2;
 				if(rv2.tag == JsRead->VOBJ ||
@@ -57317,6 +57397,16 @@ if(root.tag != JsRead->VFUNC){
 				npo.props[hpk].flags = npo.props[hpk].flags |
 					P_NONENUM | P_NONWRITE | P_NONCONF;
 	}
+	if(genfnproto != nil)
+		for(hpk2 := 0; hpk2 < genfnproto.nprop; hpk2++)
+			if(genfnproto.props[hpk2].name == "prototype")
+				genfnproto.props[hpk2].flags =
+					P_NONENUM | P_NONWRITE;
+	if(agfproto != nil)
+		for(hpk3 := 0; hpk3 < agfproto.nprop; hpk3++)
+			if(agfproto.props[hpk3].name == "prototype")
+				agfproto.props[hpk3].flags =
+					P_NONENUM | P_NONWRITE;
 	timerch = chan[8] of ref Task;
 	evch = chan[8] of ref Task;
 	fetchch = chan[8] of ref Task;
