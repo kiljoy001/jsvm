@@ -3387,6 +3387,13 @@ mkclass(path: string): JsRead->V
 
 setplain(o: ref JsRead->Obj, name: string, val: JsRead->V)
 {
+	if(o.nkind == OK_LIST){
+		hi0 := holeparse(name);
+		if(hi0 >= 0){
+			holeset(o, hi0);
+			return;
+		}
+	}
 	for(i := 0; i < o.nprop; i++)
 		if(o.props[i].name == name){
 			o.props[i].val = val;
@@ -3460,26 +3467,72 @@ elemprop(name: string): int
 	return arrayname(name[len ELEMKEY:]);
 }
 
+# array holes are kept in a compact bitmap instead of properties
+holeparse(name: string): int
+{
+	if(len name <= len HOLEKEY || name[0:len HOLEKEY] != HOLEKEY)
+		return -1;
+	return arrayname(name[len HOLEKEY:]);
+}
+
+holeensure(o: ref JsRead->Obj, n: int)
+{
+	if(n <= len o.hbits)
+		return;
+	nn := len o.hbits * 2;
+	if(nn < 8)
+		nn = 8;
+	if(nn < n)
+		nn = n;
+	nh := array[nn] of byte;
+	for(i := 0; i < len o.hbits; i++)
+		nh[i] = o.hbits[i];
+	o.hbits = nh;
+}
+
+holeget(o: ref JsRead->Obj, i: int): int
+{
+	if(i < 0 || i >= len o.hbits)
+		return 0;
+	if(o.hbits[i] != byte 0)
+		return 1;
+	return 0;
+}
+
+holeset(o: ref JsRead->Obj, i: int)
+{
+	if(i < 0)
+		return;
+	holeensure(o, i + 1);
+	o.hbits[i] = byte 1;
+}
+
+holeclr(o: ref JsRead->Obj, i: int)
+{
+	if(i >= 0 && i < len o.hbits)
+		o.hbits[i] = byte 0;
+}
+
+holeclrrange(o: ref JsRead->Obj, lo: int, hi: int)
+{
+	if(lo < 0)
+		lo = 0;
+	if(hi > len o.hbits)
+		hi = len o.hbits;
+	for(i := lo; i < hi; i++)
+		o.hbits[i] = byte 0;
+}
+
 # mark [lo, hi) as holes in one bulk append (sparse arrays)
 addhole(o: ref JsRead->Obj, lo: int, hi: int)
 {
-	cnt := hi - lo;
-	if(cnt <= 0)
+	if(hi <= lo)
 		return;
-	need := o.nprop + cnt;
-	if(need > len o.props){
-		nn := len o.props * 2;
-		if(nn < need)
-			nn = need;
-		np := array[nn] of JsRead->Prop;
-		for(i := 0; i < o.nprop; i++)
-			np[i] = o.props[i];
-		o.props = np;
-	}
-	for(j := lo; j < hi; j++){
-		o.props[o.nprop] = JsRead->Prop(holekey(j), mkbool(1), 0);
-		o.nprop++;
-	}
+	if(lo < 0)
+		lo = 0;
+	holeensure(o, hi);
+	for(j := lo; j < hi; j++)
+		o.hbits[j] = byte 1;
 }
 
 grow_elems(o: ref JsRead->Obj, n: int)
@@ -3510,16 +3563,14 @@ drop_elemprops(o: ref JsRead->Obj, from: int)
 	n := 0;
 	for(i := 0; i < o.nprop; i++){
 		ei := elemprop(o.props[i].name);
-		hi := -1;
-		if(len o.props[i].name > len HOLEKEY &&
-		   o.props[i].name[0:len HOLEKEY] == HOLEKEY)
-			hi = arrayname(o.props[i].name[len HOLEKEY:]);
-		if(ei >= from || hi >= from)
+		if(ei >= from)
 			continue;
 		o.props[n] = o.props[i];
 		n++;
 	}
 	o.nprop = n;
+	if(from < len o.hbits)
+		holeclrrange(o, from, len o.hbits);
 }
 
 samezero(a: JsRead->V, b: JsRead->V): int
@@ -4742,6 +4793,14 @@ nativeName(id: int): string
 
 getplain(o: ref JsRead->Obj, name: string): JsRead->V
 {
+	if(o.nkind == OK_LIST){
+		hi0 := holeparse(name);
+		if(hi0 >= 0){
+			if(holeget(o, hi0))
+				return mkbool(1);
+			return mkundef();
+		}
+	}
 	for(i := 0; i < o.nprop; i++)
 		if(o.props[i].name == name){
 			v := o.props[i].val;
@@ -8245,7 +8304,7 @@ getindex(v: JsRead->V, key: JsRead->V): JsRead->V
 				return mkundef();
 			}
 		}
-		if(i >= 0 && v.o.nprop == 0){
+		if(i >= 0 && v.o.nprop == 0 && !holeget(v.o, i)){
 			if(v.o.takind != 0){
 				if(i < talen(v.o))
 					return taelem(v.o, i);
@@ -8409,7 +8468,7 @@ setindex(v: JsRead->V, key: JsRead->V, val: JsRead->V)
 		}else if(key.tag == JsRead->VSTR)
 			i = arrayname(key.s);
 		if(i >= 0 && i < 1000000 && o.nprop == 0 &&
-		   o.frozen == 0){
+		   o.frozen == 0 && !holeget(o, i)){
 			if(o.takind != 0){
 				if(i >= talen(o) || tasetok(o, i) == 0)
 					return;
@@ -8536,7 +8595,7 @@ fastget(ov: JsRead->V, key: JsRead->V): (int, JsRead->V)
 		i = int key.r;
 	else if(key.tag == JsRead->VSTR)
 		i = arrayname(key.s);
-	if(i < 0 || i >= o.nelem)
+	if(i < 0 || i >= o.nelem || holeget(o, i))
 		return (-1, mkundef());
 	if(o.takind != 0)
 		return (0, taelem(o, i));
@@ -8590,6 +8649,7 @@ faststore(ov: JsRead->V, key: JsRead->V, val: JsRead->V): int
 		addhole(o, o.nelem, i);
 	ensure_len(o, i + 1);
 	o.elems[i] = nv;
+	holeclr(o, i);
 	return 0;
 }
 
@@ -34943,26 +35003,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				if(fsafe != 0){
 					for(fi2 := lo; fi2 < hi; fi2++)
 						o.elems[fi2] = v;
-					fnp := 0;
-					for(fpi := 0; fpi < o.nprop; fpi++){
-						fnm := o.props[fpi].name;
-						delit := 0;
-						if(len fnm > len HOLEKEY &&
-						   fnm[0:len HOLEKEY] ==
-						   HOLEKEY){
-							hi2 := arrayname(
-							  fnm[len HOLEKEY:]);
-							if(hi2 >= lo &&
-							   hi2 < hi)
-								delit = 1;
-						}
-						if(delit == 0){
-							o.props[fnp] =
-								o.props[fpi];
-							fnp++;
-						}
-					}
-					o.nprop = fnp;
+					holeclrrange(o, lo, hi);
 					return orig2;
 				}
 			}
@@ -46618,13 +46659,9 @@ delprop(ov: JsRead->V, key: JsRead->V): int
 	if(ov.tag == JsRead->VOBJ && ov.o.nkind == OK_LIST){
 		o := ov.o;
 		if(len kn > len HOLEKEY && kn[0:len HOLEKEY] == HOLEKEY){
-			n := 0;
-			for(j := 0; j < o.nprop; j++)
-				if(o.props[j].name != kn){
-					o.props[n] = o.props[j];
-					n++;
-				}
-			o.nprop = n;
+			hi0 := holeparse(kn);
+			if(hi0 >= 0)
+				holeclr(o, hi0);
 			return 1;
 		}
 		i := arrayname(kn);
@@ -49448,6 +49485,11 @@ pvkey(sym: JsRead->V): string
 
 hasplain(o: ref JsRead->Obj, name: string): int
 {
+	if(o.nkind == OK_LIST){
+		hi0 := holeparse(name);
+		if(hi0 >= 0)
+			return holeget(o, hi0);
+	}
 	for(i := 0; i < o.nprop; i++)
 		if(o.props[i].name == name)
 			return 1;

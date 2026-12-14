@@ -77,6 +77,7 @@ Obj: adt {
 	nprop:	int;
 	elems:	array of V;
 	nelem:	int;
+	hbits:	array of byte;	# array hole bitmap
 	frozen:	int;
 	etype:	int;
 	off:	int;
