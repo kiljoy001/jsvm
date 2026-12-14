@@ -4121,8 +4121,16 @@ getprop(v: JsRead->V, name: string): JsRead->V
 		return mkobj(objproto);
 	}
 	if(name == "__proto__" && v.tag == JsRead->VFUNC &&
-	   !hasfprop(v.f, "__proto__"))
+	   !hasfprop(v.f, "__proto__")){
+		sv0 := getfprop(v.f, "@@super");
+		if(sv0.tag == JsRead->VNULL)
+			return mknull();
+		if(sv0.tag == JsRead->VFUNC ||
+		   sv0.tag == VNATIVE ||
+		   sv0.tag == JsRead->VOBJ)
+			return sv0;
 		return mkobj(vprotoof(v));
+	}
 	if(name == "__proto__" && v.tag == VNATIVE)
 		return mkobj(funcproto);
 	if(v.tag == JsRead->VUNDEF)
@@ -4140,7 +4148,7 @@ getprop(v: JsRead->V, name: string): JsRead->V
 	}
 	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_PROXY){
 		tr := proxytrap(v, "get");
-		if(tr.tag == JsRead->VFUNC || tr.tag == VNATIVE){
+		if(callable(tr)){
 			three := array[3] of JsRead->V;
 			three[0] = v.o.pval;
 			three[1] = trapkey(name);
@@ -5985,7 +5993,7 @@ setprop(v: JsRead->V, name: string, val: JsRead->V)
 	}
 	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_PROXY){
 		tr := proxytrap(v, "set");
-		if(tr.tag == JsRead->VFUNC || tr.tag == VNATIVE){
+		if(callable(tr)){
 			four := array[4] of JsRead->V;
 			four[0] = v.o.pval;
 			four[1] = trapkey(name);
@@ -9613,7 +9621,7 @@ callv(g: ref G, rr: ref JsRead->R, fv: JsRead->V, recv: JsRead->V, argv: array o
 {
 	if(fv.tag == JsRead->VOBJ && fv.o.nkind == OK_PROXY){
 		tr := proxytrap(fv, "apply");
-		if(tr.tag == JsRead->VFUNC || tr.tag == VNATIVE){
+		if(callable(tr)){
 			args := newlist();
 			if(argv != nil)
 				for(i := 0; i < len argv; i++)
@@ -32871,6 +32879,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return proxy_getproto(recv);
 		if(recv.tag == JsRead->VFUNC){
 			sv := getfprop(recv.f, "@@super");
+			if(sv.tag == JsRead->VNULL)
+				return mknull();
 			if(sv.tag == JsRead->VFUNC ||
 			   sv.tag == VNATIVE ||
 			   sv.tag == JsRead->VOBJ)
@@ -32987,8 +32997,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(nm == "name" || nm == "length")
 				return mkbool(1);
 			if(nm == "prototype")
-				return mkbool(intlcidx(recv.b) >= 0 ||
-					isnatctor(recv.b));
+				return mkbool(recv.b != N_PROXY_CTOR &&
+					(intlcidx(recv.b) >= 0 ||
+					 isnatctor(recv.b)));
 			if(nativeprops != nil && recv.b >= 0 &&
 			   recv.b < len nativeprops && nativeprops[recv.b] != nil &&
 			   getplain(nativeprops[recv.b], nm).tag != JsRead->VUNDEF)
@@ -38878,7 +38889,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(id == N_OBJ_PROTO && o.nkind == OK_PROXY)
 			return proxy_getproto(ov);
 		if(id == N_OBJ_SETPROTO && o.nkind == OK_PROXY){
-			proxy_setproto(ov, argat(argv, 1));
+			if(!truthy(proxy_setproto(ov, argat(argv, 1))))
+				typethrow("cannot set prototype");
 			return ov;
 		}
 		if(id == N_OBJ_PROTO || id == N_OBJ_SETPROTO){
@@ -39298,7 +39310,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		}
 		if(id == N_OBJ_FREEZE || id == N_OBJ_SEAL || id == N_OBJ_PREVENT){
 			if(ov.tag == JsRead->VOBJ && ov.o.nkind == OK_PROXY){
-				proxy_prevent(ov);
+				if(!truthy(proxy_prevent(ov)))
+					typethrow("cannot prevent extensions");
 				if(id != N_OBJ_PREVENT)
 					vo := ov.o.pval;
 				return ov;
@@ -44928,7 +44941,7 @@ delprop(ov: JsRead->V, key: JsRead->V): int
 	kn := propekey(key);
 	if(ov.tag == JsRead->VOBJ && ov.o.nkind == OK_PROXY){
 		tr := proxytrap(ov, "deleteProperty");
-		if(tr.tag == JsRead->VFUNC || tr.tag == VNATIVE){
+		if(callable(tr)){
 			two := array[2] of JsRead->V;
 			two[0] = ov.o.pval;
 			two[1] = trapkey(kn);
@@ -44950,10 +44963,21 @@ delprop(ov: JsRead->V, key: JsRead->V): int
 		ov.o.pval = mkundef();
 		return 1;
 	}
+	if(ov.tag == JsRead->VOBJ && ov.o.nkind == OK_REGEX &&
+	   kn == "lastIndex")
+		return 0;
 	if(ov.tag == JsRead->VOBJ &&
 	   (ov.o.nkind == OK_PLAIN || ov.o.nkind == OK_STRPROTO ||
 	    ov.o.nkind == OK_DVIEW || ov.o.nkind == OK_BOX)){
 		o := ov.o;
+		if(o.nkind == OK_BOX &&
+		   o.pval.tag == JsRead->VSTR){
+			if(kn == "length")
+				return 0;
+			bi0 := arrayname(kn);
+			if(bi0 >= 0 && bi0 < len o.pval.s)
+				return 0;
+		}
 		n := 0;
 		found := 0;
 		for(i := 0; i < o.nprop; i++)
@@ -45078,6 +45102,11 @@ delprop(ov: JsRead->V, key: JsRead->V): int
 		return 1;
 	}
 	if(ov.tag == JsRead->VFUNC){
+		if(kn == "prototype" &&
+		   !hasfprop(ov.f, "prototype") &&
+		   ((ov.f.flags & 1) != 0 || isgen(ov.f)) &&
+		   !isgoney(ov.f, "prototype"))
+			return 0;
 		n := 0;
 		found := 0;
 		for(i := 0; i < ov.f.nprop; i++)
@@ -45227,7 +45256,7 @@ inv_frozen(tv: JsRead->V): int
 proxy_desc(ov: JsRead->V, kn: string): JsRead->V
 {
 	tr := proxytrap(ov, "getOwnPropertyDescriptor");
-	if(tr.tag != JsRead->VFUNC && tr.tag != VNATIVE){
+	if(!callable(tr)){
 		if(ov.o.pval.tag == JsRead->VOBJ &&
 		   ov.o.pval.o.nkind == OK_PROXY)
 			return proxy_desc(ov.o.pval, kn);
@@ -45316,7 +45345,9 @@ proxy_desc(ov: JsRead->V, kn: string): JsRead->V
 				   !sameval(getplain(desc, "value"),
 				    raw))
 					typethrow("proxy descriptor invariant");
-			}
+			}else if(hasplain(desc, "writable") &&
+			   !truthy(getplain(desc, "writable")))
+				typethrow("proxy descriptor invariant");
 		}
 	}else{
 		if(inv_frozen(tv))
@@ -45330,7 +45361,7 @@ proxy_desc(ov: JsRead->V, kn: string): JsRead->V
 proxy_getproto(ov: JsRead->V): JsRead->V
 {
 	tr := proxytrap(ov, "getPrototypeOf");
-	if(tr.tag != JsRead->VFUNC && tr.tag != VNATIVE){
+	if(!callable(tr)){
 		if(ov.o.pval.tag == JsRead->VOBJ &&
 		   ov.o.pval.o.nkind == OK_PROXY)
 			return proxy_getproto(ov.o.pval);
@@ -45347,18 +45378,37 @@ proxy_getproto(ov: JsRead->V): JsRead->V
 	   (rv.tag == JsRead->VOBJ && rv.o.nkind == OK_SYMBOL))
 		typethrow("proxy getPrototypeOf must return an object or null");
 	tv := ov.o.pval;
-	if(inv_frozen(tv)){
+	extp := 1;
+	if(tv.tag == JsRead->VOBJ && tv.o.nkind == OK_PROXY)
+		extp = truthy(proxy_isext(tv));
+	else if(tv.tag == JsRead->VOBJ)
+		extp = tv.o.frozen == 0;
+	if(extp == 0){
 		tp: JsRead->V;
-		if(tv.tag == JsRead->VOBJ){
+		if(tv.tag == JsRead->VOBJ &&
+		   tv.o.nkind == OK_PROXY)
+			tp = proxy_getproto(tv);
+		else if(tv.tag == JsRead->VOBJ){
 			if(tv.o.proto != nil)
 				tp = mkobj(tv.o.proto);
 			else if(tv.o.nullproto != 0)
 				tp = mknull();
 			else
 				tp = mkobj(objproto);
-		}else if(tv.tag == JsRead->VFUNC || tv.tag == VNATIVE)
-			tp = mkobj(funcproto);
-		else
+		}else if(tv.tag == JsRead->VFUNC ||
+		   tv.tag == VNATIVE){
+			sv := mkundef();
+			if(tv.tag == JsRead->VFUNC)
+				sv = getfprop(tv.f, "@@super");
+			if(sv.tag == JsRead->VNULL)
+				tp = mknull();
+			else if(sv.tag == JsRead->VOBJ ||
+			   sv.tag == JsRead->VFUNC ||
+			   sv.tag == VNATIVE)
+				tp = sv;
+			else
+				tp = mkobj(funcproto);
+		}else
 			tp = mkobj(objproto);
 		if(!sameval(rv, tp))
 			typethrow("proxy getPrototypeOf invariant");
@@ -45370,7 +45420,7 @@ proxy_define(ov: JsRead->V, key: string, dsc: ref JsRead->Obj,
              dobj: JsRead->V)
 {
 	tr := proxytrap(ov, "defineProperty");
-	if(tr.tag != JsRead->VFUNC && tr.tag != VNATIVE){
+	if(!callable(tr)){
 		if(ov.o.pval.tag == JsRead->VOBJ &&
 		   ov.o.pval.o.nkind == OK_PROXY){
 			proxy_define(ov.o.pval, key, dsc, dobj);
@@ -45441,13 +45491,13 @@ proxy_isext(ov: JsRead->V): JsRead->V
 {
 	tr := proxytrap(ov, "isExtensible");
 	tv := ov.o.pval;
-	if((tr.tag != JsRead->VFUNC && tr.tag != VNATIVE) &&
+	if(!callable(tr) &&
 	   tv.tag == JsRead->VOBJ && tv.o.nkind == OK_PROXY)
 		return proxy_isext(tv);
 	actual := 1;
 	if(tv.tag == JsRead->VOBJ)
 		actual = tv.o.frozen == 0;
-	if(tr.tag != JsRead->VFUNC && tr.tag != VNATIVE)
+	if(!callable(tr))
 		return mkbool(actual);
 	res := 1;
 	one := array[1] of JsRead->V;
@@ -45461,7 +45511,7 @@ proxy_isext(ov: JsRead->V): JsRead->V
 proxy_prevent(ov: JsRead->V): JsRead->V
 {
 	tr := proxytrap(ov, "preventExtensions");
-	if(tr.tag == JsRead->VFUNC || tr.tag == VNATIVE){
+	if(callable(tr)){
 		one := array[1] of JsRead->V;
 		one[0] = ov.o.pval;
 		if(!truthy(callv(curg, currr, tr, ov.o.gfn, one)))
@@ -45482,7 +45532,7 @@ proxy_prevent(ov: JsRead->V): JsRead->V
 proxy_setproto(ov: JsRead->V, pv: JsRead->V): JsRead->V
 {
 	tr := proxytrap(ov, "setPrototypeOf");
-	if(tr.tag == JsRead->VFUNC || tr.tag == VNATIVE){
+	if(callable(tr)){
 		two := array[2] of JsRead->V;
 		two[0] = ov.o.pval;
 		two[1] = pv;
@@ -45516,6 +45566,17 @@ proxy_setproto(ov: JsRead->V, pv: JsRead->V): JsRead->V
 	tv := ov.o.pval;
 	if(tv.tag == JsRead->VOBJ && tv.o.nkind == OK_PROXY)
 		return proxy_setproto(tv, pv);
+	if(tv.tag == JsRead->VFUNC){
+		if(pv.tag == JsRead->VNULL ||
+		   pv.tag == JsRead->VFUNC ||
+		   pv.tag == VNATIVE ||
+		   (pv.tag == JsRead->VOBJ &&
+		    pv.o.nkind != OK_SYMBOL)){
+			setfprop(tv.f, "@@super", pv);
+			return mkbool(1);
+		}
+		typethrow("prototype must be an object or null");
+	}
 	if(tv.tag != JsRead->VOBJ)
 		return mkbool(1);
 	if(tv.o.frozen != 0){
@@ -45590,7 +45651,7 @@ proxy_set_rcv(p: JsRead->V, name: string, val: JsRead->V,
 	rcv: JsRead->V): int
 {
 	tr := proxytrap(p, "set");
-	if(tr.tag == JsRead->VFUNC || tr.tag == VNATIVE){
+	if(callable(tr)){
 		four := array[4] of JsRead->V;
 		four[0] = p.o.pval;
 		four[1] = trapkey(name);
@@ -45868,8 +45929,7 @@ proxytrap(p: JsRead->V, name: string): JsRead->V
 	tr := getprop(h, name);
 	if(tr.tag == JsRead->VUNDEF || tr.tag == JsRead->VNULL)
 		return mkundef();
-	if(tr.tag == JsRead->VFUNC || tr.tag == VNATIVE ||
-	   (tr.tag == JsRead->VOBJ && tr.o.nkind == OK_BOUND))
+	if(callable(tr))
 		return tr;
 	typethrow("proxy trap is not a function");
 	return mkundef();
@@ -45884,7 +45944,7 @@ hasprop(v: JsRead->V, name: string, depth: int): int
 		return hasplain(v.o, name);
 	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_PROXY){
 		tr := proxytrap(v, "has");
-		if(tr.tag == JsRead->VFUNC || tr.tag == VNATIVE){
+		if(callable(tr)){
 			two := array[2] of JsRead->V;
 			two[0] = v.o.pval;
 			two[1] = trapkey(name);
@@ -46681,6 +46741,13 @@ objkeysall(o: ref JsRead->Obj): ref JsRead->Obj
 		listpush(ks, mkstr("length"));
 		for(ix = 0; ix < slist2.nelem; ix++)
 			listpush(ks, slist2.elems[ix]);
+		for(i = 0; i < o.nprop; i++){
+			nm := o.props[i].name;
+			if(len nm >= 6 && nm[0:6] == "@@sym:")
+				listpush(ks, symkeyval(nm));
+			else if(is_wkpropname(nm))
+				listpush(ks, wksym(nm));
+		}
 		return ks;
 	}
 	if(o.isns != 0)
@@ -46688,7 +46755,7 @@ objkeysall(o: ref JsRead->Obj): ref JsRead->Obj
 	if(o.nkind == OK_PROXY){
 		pv := mkobj(o);
 		tr := proxytrap(pv, "ownKeys");
-		if(tr.tag == JsRead->VFUNC || tr.tag == VNATIVE){
+		if(callable(tr)){
 			one := array[1] of JsRead->V;
 			one[0] = o.pval;
 			rv := callv(curg, currr, tr, o.gfn, one);
@@ -46833,6 +46900,8 @@ getprotoofv(cur: JsRead->V): JsRead->V
 		return proxy_getproto(cur);
 	if(cur.tag == JsRead->VFUNC){
 		sv := getfprop(cur.f, "@@super");
+		if(sv.tag == JsRead->VNULL)
+			return mknull();
 		if(sv.tag == JsRead->VFUNC || sv.tag == VNATIVE)
 			return sv;
 		if(sv.tag == JsRead->VOBJ)
@@ -47725,7 +47794,7 @@ constructv(g: ref G, rr: ref JsRead->R, fv: JsRead->V, recv: JsRead->V,
 		if(!iscon && tg.tag != JsRead->VOBJ)
 			typethrow("proxy target is not a constructor");
 		tr := proxytrap(fv, "construct");
-		if(tr.tag == JsRead->VFUNC || tr.tag == VNATIVE){
+		if(callable(tr)){
 			args := newlist();
 			for(i := 0; i < len argv; i++)
 				listpush(args, argv[i]);
@@ -50531,7 +50600,7 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				   tg2.tag != JsRead->VOBJ)
 					typethrow("proxy target is not a constructor");
 				tr := proxytrap(fv, "construct");
-				if(tr.tag == JsRead->VFUNC || tr.tag == VNATIVE){
+				if(callable(tr)){
 					args := newlist();
 					for(i := 0; i < argc; i++)
 						listpush(args, argv[i]);
