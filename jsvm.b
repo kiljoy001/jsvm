@@ -937,8 +937,9 @@ arrprotoprop(recv: JsRead->V, i: int, v: JsRead->V): int
 	if(recv.tag != JsRead->VOBJ)
 		return 0;
 	o := recv.o;
-	nm := elemkey(i);
-	q := o.proto;
+	nm := sys->sprint("%d", i);
+	q := implicitproto(o);
+	tried := 0;
 	for(depth := 0; q != nil && depth < 31; depth++){
 		pv := getplain(q, nm);
 		if(pv.tag == JsRead->VOBJ && pv.o.nkind == OK_ACCESSOR){
@@ -950,9 +951,16 @@ arrprotoprop(recv: JsRead->V, i: int, v: JsRead->V): int
 				typethrow("property has no setter");
 			return 1;
 		}
-		if(pv.tag != JsRead->VUNDEF)
+		if(pv.tag != JsRead->VUNDEF){
+			if((pfget(q, nm) & P_NONWRITE) != 0)
+				typethrow("attempt to set a readonly property");
 			return 0;
+		}
 		q = q.proto;
+		if(q == nil && tried == 0 && objproto != nil){
+			q = objproto;
+			tried = 1;
+		}
 	}
 	return 0;
 }
@@ -1008,12 +1016,25 @@ arrsetthrow(o: ref JsRead->Obj, i: int, v: JsRead->V)
 		typethrow("Cannot assign to read only property");
 	if(o.frozen == 1)
 		typethrow("object is not extensible");
-	if(i < o.nelem){
+	if(i >= o.nelem || hasplain(o, holekey(i))){
+		if(plainsetproto(o, mkobj(o), sys->sprint("%d", i),
+		   v) != 0)
+			return;
+	}
+	if(i >= o.nelem){
+		if(i > o.nelem)
+			addhole(o, o.nelem, i);
+		ensure_len(o, i + 1);
 		o.elems[i] = v;
 		if(hasplain(o, holekey(i)))
 			delprop(mkobj(o), mkstr(holekey(i)));
 		tasynco(o);
+		return;
 	}
+	o.elems[i] = v;
+	if(hasplain(o, holekey(i)))
+		delprop(mkobj(o), mkstr(holekey(i)));
+	tasynco(o);
 }
 
 arrdelthrow(o: ref JsRead->Obj, i: int)
@@ -1029,6 +1050,39 @@ arrdelthrow(o: ref JsRead->Obj, i: int)
 		o.elems[i] = mkundef();
 		setplain(o, holekey(i), mkbool(1));
 	}
+}
+
+arrsetprop(recv: JsRead->V, name: string, val: JsRead->V)
+{
+	old := curstrict;
+	curstrict = 0;
+	{
+		setprop(recv, name, val);
+	} exception ex {
+	"*" =>
+		curstrict = old;
+		raise ex;
+	}
+	curstrict = old;
+	if(setok == 0)
+		typethrow("Cannot assign property");
+}
+
+arrsetindex(recv: JsRead->V, key: JsRead->V, val: JsRead->V)
+{
+	old := curstrict;
+	curstrict = 0;
+	{
+		setok = 1;
+		setindex(recv, key, val);
+	} exception ex {
+	"*" =>
+		curstrict = old;
+		raise ex;
+	}
+	curstrict = old;
+	if(setok == 0)
+		typethrow("Cannot assign property");
 }
 
 # Array mutators on generic array-like objects (plain objects)
@@ -1057,25 +1111,25 @@ array_mutator(id: int, recv: JsRead->V, argv: array of JsRead->V): JsRead->V
 		if(argv != nil)
 			k = len argv;
 		for(i = 0; i < k; i++)
-			setindex(recv, mkint(n + i), argv[i]);
-		setprop(recv, "length", mkint(n + k));
+			arrsetindex(recv, mkint(n + i), argv[i]);
+		arrsetprop(recv, "length", mkint(n + k));
 		return mkint(n + k);
 	}
 	if(id == N_ARR_POP){
 		if(n == 0){
-			setprop(recv, "length", mkint(0));
+			arrsetprop(recv, "length", mkint(0));
 			return mkundef();
 		}
 		gv = getindex(recv, mkint(n - 1));
 		arrmutcheck(recv);
 		if(delprop(recv, mkstr(sys->sprint("%d", n - 1))) == 0)
 			typethrow("Cannot delete property");
-		setprop(recv, "length", mkint(n - 1));
+		arrsetprop(recv, "length", mkint(n - 1));
 		return gv;
 	}
 	if(id == N_ARR_SHIFT){
 		if(n == 0){
-			setprop(recv, "length", mkint(0));
+			arrsetprop(recv, "length", mkint(0));
 			return mkundef();
 		}
 		gv = getindex(recv, mkint(0));
@@ -1083,7 +1137,7 @@ array_mutator(id: int, recv: JsRead->V, argv: array of JsRead->V): JsRead->V
 		for(i = 1; i < n; i++){
 			ik := sys->sprint("%d", i);
 			if(tapresent(recv, ik))
-				setindex(recv, mkint(i - 1),
+				arrsetindex(recv, mkint(i - 1),
 					getindex(recv, mkint(i)));
 			else if(delprop(recv,
 				mkstr(sys->sprint("%d", i - 1))) == 0)
@@ -1091,7 +1145,7 @@ array_mutator(id: int, recv: JsRead->V, argv: array of JsRead->V): JsRead->V
 		}
 		if(delprop(recv, mkstr(sys->sprint("%d", n - 1))) == 0)
 			typethrow("Cannot delete property");
-		setprop(recv, "length", mkint(n - 1));
+		arrsetprop(recv, "length", mkint(n - 1));
 		return gv;
 	}
 	if(id == N_ARR_UNSHIFT){
@@ -1101,15 +1155,15 @@ array_mutator(id: int, recv: JsRead->V, argv: array of JsRead->V): JsRead->V
 		for(i = n - 1; i >= 0; i--){
 			ik := sys->sprint("%d", i);
 			if(tapresent(recv, ik))
-				setindex(recv, mkint(i + k),
+				arrsetindex(recv, mkint(i + k),
 					getindex(recv, mkint(i)));
-			else
-				delprop(recv, mkstr(
-					sys->sprint("%d", i + k)));
+			else if(delprop(recv, mkstr(
+				sys->sprint("%d", i + k))) == 0)
+				typethrow("Cannot delete property");
 		}
 		for(i = 0; i < k; i++)
-			setindex(recv, mkint(i), argv[i]);
-		setprop(recv, "length", mkint(n + k));
+			arrsetindex(recv, mkint(i), argv[i]);
+		arrsetprop(recv, "length", mkint(n + k));
 		return mkint(n + k);
 	}
 	if(id == N_ARR_REVERSE){
@@ -1120,11 +1174,11 @@ array_mutator(id: int, recv: JsRead->V, argv: array of JsRead->V): JsRead->V
 			iv := getindex(recv, mkint(i));
 			jv := getindex(recv, mkint(j));
 			if(jok)
-				setindex(recv, mkint(i), jv);
+				arrsetindex(recv, mkint(i), jv);
 			else
 				delprop(recv, mkstr(sys->sprint("%d", i)));
 			if(iok)
-				setindex(recv, mkint(j), iv);
+				arrsetindex(recv, mkint(j), iv);
 			else
 				delprop(recv, mkstr(sys->sprint("%d", j)));
 		}
@@ -1147,7 +1201,7 @@ array_mutator(id: int, recv: JsRead->V, argv: array of JsRead->V): JsRead->V
 		if(hi > n)
 			hi = n;
 		for(i = lo; i < hi; i++)
-			setindex(recv, mkint(i), v);
+			arrsetindex(recv, mkint(i), v);
 		return recv;
 	}
 	if(id == N_ARR_COPYWITHIN){
@@ -1177,7 +1231,7 @@ array_mutator(id: int, recv: JsRead->V, argv: array of JsRead->V): JsRead->V
 			for(k = cnt - 1; k >= 0; k--){
 				fromKey := sys->sprint("%d", src + k);
 				if(hasprop(recv, fromKey, 0))
-					setindex(recv, mkint(tgt + k),
+					arrsetindex(recv, mkint(tgt + k),
 						getindex(recv,
 						 mkint(src + k)));
 				else if(delprop(recv,
@@ -1188,7 +1242,7 @@ array_mutator(id: int, recv: JsRead->V, argv: array of JsRead->V): JsRead->V
 			for(k = 0; k < cnt; k++){
 				fromKey := sys->sprint("%d", src + k);
 				if(hasprop(recv, fromKey, 0))
-					setindex(recv, mkint(tgt + k),
+					arrsetindex(recv, mkint(tgt + k),
 						getindex(recv,
 						 mkint(src + k)));
 				else if(delprop(recv,
@@ -1205,12 +1259,15 @@ array_mutator(id: int, recv: JsRead->V, argv: array of JsRead->V): JsRead->V
 		if(cmp.tag != JsRead->VUNDEF && !callable(cmp))
 			typethrow("comparator is not a function");
 		vals := newlist();
+		ucv := 0;
 		for(i = 0; i < n; i++){
 			if(!tapresent(recv, sys->sprint("%d", i)))
 				continue;
 			vv0 := getindex(recv, mkint(i));
-			if(vv0.tag == JsRead->VUNDEF)
+			if(vv0.tag == JsRead->VUNDEF){
+				ucv++;
 				continue;
+			}
 			listpush(vals, vv0);
 		}
 		for(i = 1; i < vals.nelem; i++){
@@ -1241,9 +1298,12 @@ array_mutator(id: int, recv: JsRead->V, argv: array of JsRead->V): JsRead->V
 		}
 		for(i = 0; i < n; i++){
 			if(i < vals.nelem)
-				setindex(recv, mkint(i), vals.elems[i]);
-			else
-				delprop(recv, mkstr(sys->sprint("%d", i)));
+				arrsetindex(recv, mkint(i), vals.elems[i]);
+			else if(i < vals.nelem + ucv)
+				arrsetindex(recv, mkint(i), mkundef());
+			else if(delprop(recv, mkstr(
+			   sys->sprint("%d", i))) == 0)
+				typethrow("Cannot delete property");
 		}
 		return recv;
 	}
@@ -1271,19 +1331,21 @@ array_mutator(id: int, recv: JsRead->V, argv: array of JsRead->V): JsRead->V
 			listpush(rem, getindex(recv, mkint(st + i)));
 		if(ni < dc){
 			for(i = st; i < n - dc; i++)
-				setindex(recv, mkint(i + ni),
+				arrsetindex(recv, mkint(i + ni),
 					getindex(recv, mkint(i + dc)));
 			for(i = n; i > n - dc + ni; i--)
-				delprop(recv, mkstr(
-					sys->sprint("%d", i - 1)));
+				if(delprop(recv, mkstr(
+				   sys->sprint("%d", i - 1))) == 0)
+					typethrow("Cannot delete property");
 		}else if(ni > dc){
 			for(i = n - dc; i > st; i--)
-				setindex(recv, mkint(i - 1 + ni - dc),
+				arrsetindex(recv,
+					mkint(i - 1 + ni - dc),
 					getindex(recv, mkint(i - 1)));
 		}
 		for(i = 0; i < ni; i++)
-			setindex(recv, mkint(st + i), argv[i + 2]);
-		setprop(recv, "length", mkint(n - dc + ni));
+			arrsetindex(recv, mkint(st + i), argv[i + 2]);
+		arrsetprop(recv, "length", mkint(n - dc + ni));
 		return mkobj(rem);
 	}
 	return mkundef();
@@ -5184,7 +5246,9 @@ setprop(v: JsRead->V, name: string, val: JsRead->V)
 				setplain(o, "@@length", mkint(o.off));
 				return;
 			}
-			if((pfget(o, "@@length") & P_NONWRITE) != 0){
+			if((pfget(o, "@@length") & P_NONWRITE) != 0 ||
+			   o.frozen != 0){
+				setok = 0;
 				if(curstrict != 0)
 					typethrow("attempt to set a readonly property");
 				return;
@@ -5331,11 +5395,13 @@ setprop(v: JsRead->V, name: string, val: JsRead->V)
 				callv(curg, currr, sv, v, array[1] of {* => val});
 				return;
 			}
+			setok = 0;
 			if(curstrict != 0)
 				typethrow("property has no setter");
 			return;
 		}
 		if(hasplain(o, name) && (pfget(o, name) & P_NONWRITE) != 0){
+			setok = 0;
 			if(curstrict != 0)
 				typethrow("attempt to set a readonly property");
 			return;
@@ -5362,6 +5428,7 @@ setprop(v: JsRead->V, name: string, val: JsRead->V)
 			}
 		}
 		if(!hasplain(o, name) && o.frozen != 0){
+			setok = 0;
 			if(curstrict != 0)
 				typethrow("object is not extensible");
 			return;
@@ -6283,7 +6350,7 @@ setindex(v: JsRead->V, key: JsRead->V, val: JsRead->V)
 				ta_set_recv(o, knm, val, v);
 				return;
 			}
-		}else if(tc0 != 0 && o.proto != nil){
+		}else if(tc0 != 0){
 			aiL := arrayname(knm);
 			ownL := 0;
 			if(aiL >= 0){
@@ -6294,7 +6361,7 @@ setindex(v: JsRead->V, key: JsRead->V, val: JsRead->V)
 					ownL = 1;
 			}
 			if(ownL == 0){
-				ql := o.proto;
+				ql := implicitproto(o);
 				for(dl := 0; dl < 32 && ql != nil; dl++){
 					if(ql.nkind == OK_LIST &&
 					   ql.takind != 0){
@@ -6314,6 +6381,18 @@ setindex(v: JsRead->V, key: JsRead->V, val: JsRead->V)
 					ql = ql.proto;
 				}
 			}
+			aiP := arrayname(knm);
+			ownP := 0;
+			if(aiP >= 0){
+				if(aiP < o.nelem &&
+				   !hasplain(o, holekey(aiP)))
+					ownP = 1;
+				if(hasplain(o, elemkey(aiP)))
+					ownP = 1;
+			}
+			if(ownP == 0 &&
+			   plainsetproto(o, v, knm, val) != 0)
+				return;
 		}
 		i := -1;
 		if(key.tag == JsRead->VINT)
@@ -28081,7 +28160,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if((id == N_ARR_EVERY || id == N_ARR_SOME ||
 		   id == N_ARR_FIND || id == N_ARR_FINDINDEX ||
 		   id == N_ARR_FOREACH || id == N_ARR_MAP ||
-		   id == N_ARR_FILTER || id == N_ARR_FLATMAP ||
+		   id == N_ARR_FILTER ||
 		   id == N_ARR_REDUCE || id == N_ARR_REDUCER ||
 		   id == N_ARR_FINDLAST || id == N_ARR_FINDLASTIDX) &&
 		   !(recv.tag == JsRead->VOBJ &&
@@ -28095,8 +28174,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		   id == N_ARR_REDUCE || id == N_ARR_REDUCER ||
 		   id == N_ARR_FINDLAST || id == N_ARR_FINDLASTIDX)
 			needcb(argv);
-		if(id == N_ARR_FLAT || id == N_ARR_FLATMAP ||
-		   id == N_ARR_SPLICE || id == N_ARR_TOSPLICED ||
+		if(id == N_ARR_SPLICE || id == N_ARR_TOSPLICED ||
 		   id == N_ARR_TOREVERSED || id == N_ARR_TOSORTED ||
 		   id == N_ARR_WITH)
 			arrspeciescheck(recv);
@@ -28367,6 +28445,31 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		   recv.tag != JsRead->VFUNC &&
 		   recv.tag != VNATIVE)
 			orig2 = mkboxprim(recv);
+		if(id == N_ARR_FLAT || id == N_ARR_FLATMAP){
+			slf := arr_tolength(orig2);
+			tgtf := arrspeciescreate(orig2, 0);
+			if(id == N_ARR_FLATMAP){
+				arrflattenfrom(tgtf, orig2, slf, 1, 0,
+					100000, argat(argv, 0),
+					argat(argv, 1), 1);
+			}else{
+				df := 1;
+				if(argv != nil && len argv >= 1 &&
+				   argv[0].tag != JsRead->VUNDEF){
+					dr := numval(toprim(g, rr,
+						argv[0], "number"));
+					if(isnanx(dr) || dr <= 0.0)
+						df = 0;
+					else if(isinfx(dr) || dr > 1000.0)
+						df = 1000;
+					else
+						df = truncr(dr);
+				}
+				arrflattenfrom(tgtf, orig2, slf, df, 0,
+					100000, mkundef(), mkundef(), 0);
+			}
+			return tgtf;
+		}
 		if(recv.tag == JsRead->VOBJ &&
 		   recv.o.nkind == OK_LIST &&
 		   recv.o.tstr == "@@args" &&
@@ -31452,8 +31555,13 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		   recv.o.nkind == OK_LIST &&
 		   recv.o.tstr == "@@args")
 			recv = mkobj(materialize(recv));
+		if(recv.tag == JsRead->VBOOL ||
+		   recv.tag == JsRead->VINT || recv.tag == JsRead->VREAL)
+			recv = mkobj(materialize(mkboxprim(recv)));
 		if(recv.tag == JsRead->VOBJ &&
 		   recv.o.nkind != OK_LIST)
+			return array_mutator(id, recv, argv);
+		if(id == N_ARR_UNSHIFT)
 			return array_mutator(id, recv, argv);
 		if(!(recv.tag == JsRead->VOBJ && recv.o.nkind == OK_LIST)){
 			if(recv.tag != JsRead->VSTR && recv.tag != JsRead->VOBJ)
@@ -31774,15 +31882,16 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					typethrow("comparator is not a function");
 			}
 			lenrt := alenv(recv);
+			if(id == N_ARR_TOREVERSED){
+				np := newlist();
+				for(i = lenrt - 1; i >= 0; i--)
+					listpush(np, getindex(recv,
+						mkint(i)));
+				return mkobj(np);
+			}
 			no := newlist();
 			for(i = 0; i < lenrt; i++)
 				listpush(no, getindex(recv, mkint(i)));
-			if(id == N_ARR_TOREVERSED){
-				np := newlist();
-				for(i = no.nelem - 1; i >= 0; i--)
-					listpush(np, no.elems[i]);
-				return mkobj(np);
-			}
 			# insertion sort, same comparison rules as sort
 			cmp := argat(argv, 0);
 			for(i = 1; i < no.nelem; i++){
@@ -31889,8 +31998,6 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			for(i = 0; i < lenl; i++){
 				if(i > 0)
 					out += ",";
-				if(hasplain(o, holekey(i)))
-					continue;
 				el := getindex(recv, mkint(i));
 				if(el.tag == JsRead->VUNDEF ||
 				   el.tag == JsRead->VNULL)
@@ -35489,6 +35596,11 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		   recv.o.nkind != OK_LIST && ismut(id))
 			return array_mutator(id, recv, argv);
 		orig := recv;
+		if(id == N_ARR_REVERSE &&
+		   (recv.tag == JsRead->VBOOL ||
+		    recv.tag == JsRead->VINT ||
+		    recv.tag == JsRead->VREAL))
+			return mkboxprim(recv);
 		if(recv.tag == JsRead->VOBJ &&
 		   recv.o.nkind == OK_LIST &&
 		   recv.o.tstr == "@@args")
@@ -35540,11 +35652,17 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			   recv.tag != JsRead->VFUNC &&
 			   recv.tag != VNATIVE)
 				boxed = mkboxprim(recv);
-			no0 := mkobj(newlist());
+			no0: JsRead->V;
+			if(id == N_ARR_MAP)
+				no0 = arrspeciescreate(orig, n0);
+			else
+				no0 = arrspeciescreate(orig, 0);
 			k0 := 0;
 			for(i0 := 0; i0 < n0; i0++){
 				if(!tapresent(recv, sys->sprint("%d", i0))){
-					if(id == N_ARR_MAP)
+					if(id == N_ARR_MAP &&
+					   no0.tag == JsRead->VOBJ &&
+					   no0.o.nkind == OK_LIST)
 						setplain(no0.o,
 							holekey(i0),
 							mkbool(1));
@@ -35649,8 +35767,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(recv.tag != JsRead->VOBJ || recv.o.nkind != OK_LIST){
 				n := alenv(recv);
 				for(k = 0; k < len argv; k++)
-					setindex(recv, mkint(n + k), argv[k]);
-				setprop(recv, "length", mkint(n + len argv));
+					arrsetindex(recv, mkint(n + k),
+						argv[k]);
+				arrsetprop(recv, "length",
+					mkint(n + len argv));
 				return mkint(n + len argv);
 			}
 			for(k = 0; k < len argv; k++){
@@ -35726,22 +35846,25 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			}
 			return mkint(-1);
 		N_ARR_SLICE =>
+			lensl := o.nelem;
+			if(o.takind != 0)
+				lensl = talen(o);
 			lo := 0;
-			hi := o.nelem;
+			hi := lensl;
 			if(argv != nil && len argv >= 1)
 				lo = tointarg(argv[0], 0);
 			if(argv != nil && len argv >= 2)
-				hi = tointarg(argv[1], o.nelem);
+				hi = tointarg(argv[1], lensl);
 			if(lo < 0)
-				lo = o.nelem + lo;
+				lo = lensl + lo;
 			if(hi < 0)
-				hi = o.nelem + hi;
+				hi = lensl + hi;
 			if(lo < 0)
 				lo = 0;
 			if(hi < 0)
 				hi = 0;
-			if(hi > o.nelem)
-				hi = o.nelem;
+			if(hi > lensl)
+				hi = lensl;
 			if(hi < lo)
 				hi = lo;
 			no := arrspeciescreate(orig, hi - lo);
@@ -35828,13 +35951,16 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			}
 			len0 := o.nelem;
 			sv := newlist();
+			uc := 0;
 			# read every present element exactly once (getters run here)
 			for(i = 0; i < len0; i++){
 				if(!arrhasidx(o, i))
 					continue;
 				v0 := getindex(recv, mkint(i));
-				if(v0.tag == JsRead->VUNDEF)
+				if(v0.tag == JsRead->VUNDEF){
+					uc++;
 					continue;
+				}
 				listpush(sv, v0);
 			}
 			for(i = 1; i < sv.nelem; i++){
@@ -35848,12 +35974,13 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 						two[1] = v;
 						c = int numval(callv(g, rr, cmp,
 							mkundef(), two));
-					}else
+					}else{
 						c = strcmp2(strval(toprim(g,
 							rr, sv.elems[j],
 							"string")),
 							strval(toprim(g, rr, v,
 							"string")));
+					}
 					if(c <= 0)
 						break;
 					sv.elems[j+1] = sv.elems[j];
@@ -35876,6 +36003,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					# properties: keep the shadowing entry in step
 					if(hasplain(o, ek))
 						setplain(o, ek, sv.elems[i]);
+					delprop(mkobj(o), mkstr(holekey(i)));
+				}else if(i < sv.nelem + uc){
+					o.elems[i] = mkundef();
+					delprop(mkobj(o), mkstr(elemkey(i)));
 					delprop(mkobj(o), mkstr(holekey(i)));
 				}else{
 					o.elems[i] = mkundef();
@@ -35903,13 +36034,13 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			for(i = 0; i < mid; i++){
 				j = o.nelem - 1 - i;
 				loHas := arrhasidx(o, i);
-				upHas := arrhasidx(o, j);
 				loV: JsRead->V;
 				upV: JsRead->V;
 				loV = mkundef();
 				upV = mkundef();
 				if(loHas)
 					loV = getindex(recv, mkint(i));
+				upHas := arrhasidx(o, j);
 				if(upHas)
 					upV = getindex(recv, mkint(j));
 				if(loHas && upHas){
@@ -40163,7 +40294,11 @@ arrspeciescreate(recv: JsRead->V, n: int): JsRead->V
 			isarr = 1;
 		else if(recv.o.nkind == OK_PROXY){
 			tv := recv.o.pval;
-			if(tv.tag == JsRead->VOBJ && tv.o.nkind == OK_LIST)
+			for(di := 0; di < 32 && tv.tag == JsRead->VOBJ &&
+			    tv.o.nkind == OK_PROXY; di++)
+				tv = tv.o.pval;
+			if(tv.tag == JsRead->VOBJ && tv.o.nkind == OK_LIST &&
+			   tv.o.takind == 0)
 				isarr = 1;
 		}
 	}
@@ -40171,8 +40306,8 @@ arrspeciescreate(recv: JsRead->V, n: int): JsRead->V
 		return mkobj(newlist());
 	sp := mkundef();
 	cv := getprop(recv, "constructor");
-	if(cv.tag == JsRead->VOBJ || cv.tag == JsRead->VFUNC ||
-	   cv.tag == VNATIVE){
+	if((cv.tag == JsRead->VOBJ && cv.o.nkind != OK_SYMBOL) ||
+	   cv.tag == JsRead->VFUNC || cv.tag == VNATIVE){
 		sp = getprop(cv, "@@species");
 		if(sp.tag == JsRead->VNULL)
 			sp = mkundef();
@@ -40364,12 +40499,56 @@ newlist(): ref JsRead->Obj
 flatten(o: ref JsRead->Obj, depth: int, out: ref JsRead->Obj, lim: int)
 {
 	for(i := 0; i < o.nelem && out.nelem < lim; i++){
+		if(hasplain(o, holekey(i)))
+			continue;
 		v := o.elems[i];
-		if(depth > 0 && v.tag == JsRead->VOBJ && v.o.nkind == OK_LIST)
+		if(depth > 0 && v.tag == JsRead->VOBJ && v.o.nkind == OK_LIST &&
+		   v.o.takind == 0)
 			flatten(v.o, depth - 1, out, lim);
 		else
 			listpush(out, v);
 	}
+}
+
+arr_tolength(v: JsRead->V): int
+{
+	x := numval(toprim(curg, currr, getprop(v, "length"), "number"));
+	if(isnanx(x) || x <= 0.0)
+		return 0;
+	if(x > 100000.0)
+		return 100000;
+	return truncr(x);
+}
+
+arrflattenfrom(target: JsRead->V, src: JsRead->V, srcLen: int,
+	depth: int, start: int, lim: int, mapper: JsRead->V,
+	thisArg: JsRead->V, mapping: int): int
+{
+	idx := start;
+	for(i := 0; i < srcLen; i++){
+		p := sys->sprint("%d", i);
+		if(!hasprop(src, p, 0))
+			continue;
+		elem := getprop(src, p);
+		if(mapping != 0){
+			three := array[3] of JsRead->V;
+			three[0] = elem;
+			three[1] = mkint(i);
+			three[2] = src;
+			elem = callv(curg, currr, mapper, thisArg, three);
+		}
+		if(depth > 0 && isarrayval(elem) != 0){
+			el := arr_tolength(elem);
+			idx = arrflattenfrom(target, elem, el, depth - 1,
+				idx, lim, mkundef(), mkundef(), 0);
+		}else{
+			if(idx >= lim)
+				typethrow("flatten exceeds the limit");
+			cset(target, idx, elem);
+			idx++;
+		}
+	}
+	return idx;
 }
 
 # module namespace [[OwnPropertyKeys]]: exported names sorted, then symbols
