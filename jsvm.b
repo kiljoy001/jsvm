@@ -196,7 +196,7 @@ N_DV_GETB8, N_DV_SETB8, N_DV_GETB16, N_DV_SETB16, N_DV_GETB32, N_DV_SETB32,
 N_DV_GETB64, N_DV_SETB64, N_DV_GETF16, N_DV_SETF16,
 N_DV_GETBI64, N_DV_SETBI64, N_DV_GETBU64, N_DV_SETBU64,
 N_DV_GETBUFV, N_DV_GETBYTELENV, N_DV_GETBYTEOFFV,
-N_DIRECTEVAL, N_DYNGET, N_DYNSET, N_DYNDEF, N_FUNC_HASINSTANCE,
+N_DIRECTEVAL, N_DYNGET, N_DYNSET, N_DYNDEF, N_DYNGFN, N_FUNC_HASINSTANCE,
 N_PATREST, N_DYNVAR, N_DYNTYPEOF, N_GFNCHK, N_ITER_DISPOSE,
 N_HTMLDDA,
 N_PROPCOUNT, N_OBJ_DEFGETTER, N_OBJ_DEFSETTER, N_OBJ_LOOKGETTER,
@@ -28952,8 +28952,14 @@ doeval(g: ref G, rr: ref JsRead->R, src: string, mode: int,
 		dynstrict = f.jsmode & 1;
 		newtargetv = mkundef();
 	}
+	oldpe := pendingevalup;
+	if(mode == 1 && curfr != nil)
+		pendingevalup = curfr;
+	else
+		pendingevalup = nil;
 	{
 		rv := run(g, rr, f, nil, recv, nil);
+		pendingevalup = oldpe;
 		evalparent = oldp;
 		dynstrict = olds;
 		newtargetv = oldnt;
@@ -28962,6 +28968,7 @@ doeval(g: ref G, rr: ref JsRead->R, src: string, mode: int,
 		return rv;
 	} exception e {
 	"*" =>
+		pendingevalup = oldpe;
 		evalparent = oldp;
 		dynstrict = olds;
 		newtargetv = oldnt;
@@ -29068,10 +29075,37 @@ dynfind(fr: ref Frame, name: string): int
 	# innermost (last allocated) one is the active binding
 	best := -1;
 	ns := floccount(f);
-	for(i = 0; i < ns; i++)
+	for(i = 0; i < ns; i++){
+		if(i < len f.locals && (f.locals[i].flags & 4) != 0)
+			continue;
 		if(flocname(f, i) == name)
 			best = f.nargs + i;
+	}
 	return best;
+}
+
+# locate a dynamic eval binding along the eval caller chain
+dynlocate(fr: ref Frame, name: string):
+	(int, ref Frame, int)
+{
+	for(; fr != nil; fr = fr.evalup){
+		idx := dynfind(fr, name);
+		if(idx >= 0)
+			return (1, fr, idx);
+		if(fr.dynenv != nil &&
+		   hasplain(fr.dynenv, name))
+			return (2, fr, 0);
+	}
+	return (0, nil, 0);
+}
+
+dynvarframe(fr: ref Frame): ref Frame
+{
+	while(fr != nil && fr.f != nil &&
+	      (fr.f.flags & (1 << 7)) != 0 &&
+	      fr.evalup != nil)
+		fr = fr.evalup;
+	return fr;
 }
 
 evalsrctrivial(src: string): int
@@ -42080,21 +42114,29 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			nm = propekey(argv[0]);
 		if(nm == "")
 			return mkundef();
-		if(dynfind(evalparent, nm) >= 0)
+		(lk, lf, li) := dynlocate(evalparent, nm);
+		if(lk != 0)
 			return mkundef();
-		if(evalparent != nil && evalparent.f != rootfunc){
+		vf := dynvarframe(evalparent);
+		if(vf != nil && vf.f != rootfunc){
 			# function code: the binding lives in a per-call dynamic env
-			if(evalparent.dynenv == nil){
+			if(vf.dynenv == nil){
 				de := ref JsRead->Obj;
 				de.nkind = OK_PLAIN;
-				evalparent.dynenv = de;
+				vf.dynenv = de;
 			}
-			if(!hasplain(evalparent.dynenv, nm))
-				setplain(evalparent.dynenv, nm, mkundef());
+			if(!hasplain(vf.dynenv, nm))
+				setplain(vf.dynenv, nm, mkundef());
 			return mkundef();
 		}
-		if(find(g, nm) >= 0)
+		gi0 := find(g, nm);
+		if(gi0 >= 0){
+			if(g.lexw != nil && gi0 < len g.lexw &&
+			   g.lexw[gi0] != 0)
+				errthrow(E_SYNTAX,
+					"redeclaration of " + nm);
 			return mkundef();
+		}
 		setg(g, nm, mkundef());
 		na := array[len annexgnames + 1] of string;
 		for(k := 0; k < len annexgnames; k++)
@@ -42134,12 +42176,11 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(evalparent == nil || evalparent.f == rootfunc)
 			rootish = 1;
 		if(rootish == 0 || find(g, nm) < 0){
-			idx := dynfind(evalparent, nm);
-			if(idx >= 0)
-				return dynslotget(evalparent, idx);
-			if(evalparent != nil && evalparent.dynenv != nil &&
-			   hasplain(evalparent.dynenv, nm))
-				return getplain(evalparent.dynenv, nm);
+			(lk, lf, li) := dynlocate(evalparent, nm);
+			if(lk == 1)
+				return dynslotget(lf, li);
+			if(lk == 2)
+				return getplain(lf.dynenv, nm);
 		}
 		gi := find(g, nm);
 		if(gi >= 0)
@@ -42154,12 +42195,11 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(evalparent == nil || evalparent.f == rootfunc)
 			rootish = 1;
 		if(rootish == 0 || find(g, nm) < 0){
-			idx := dynfind(evalparent, nm);
-			if(idx >= 0)
-				return dynslotget(evalparent, idx);
-			if(evalparent != nil && evalparent.dynenv != nil &&
-			   hasplain(evalparent.dynenv, nm))
-				return getplain(evalparent.dynenv, nm);
+			(lk, lf, li) := dynlocate(evalparent, nm);
+			if(lk == 1)
+				return dynslotget(lf, li);
+			if(lk == 2)
+				return getplain(lf.dynenv, nm);
 		}
 		gi := find(g, nm);
 		if(gi < 0){
@@ -42171,27 +42211,27 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		}
 		return g.vals[gi];
 	}
-	if(id == N_DYNSET || id == N_DYNDEF){
+	if(id == N_DYNSET || id == N_DYNDEF || id == N_DYNGFN){
 		nm := "";
 		v := mkundef();
 		if(argv != nil && len argv >= 1)
 			nm = propekey(argv[0]);
 		if(argv != nil && len argv >= 2)
 			v = argv[1];
-		idx := -1;
+		lk := 0;
+		lf: ref Frame = nil;
+		li := -1;
 		rootish := 0;
 		if(evalparent == nil || evalparent.f == rootfunc)
 			rootish = 1;
 		if(rootish == 0 || find(g, nm) < 0)
-			idx = dynfind(evalparent, nm);
-		if(idx >= 0)
-			dynslotset(evalparent, idx, v);
+			(lk, lf, li) = dynlocate(evalparent, nm);
+		if(lk == 1)
+			dynslotset(lf, li, v);
+		else if(lk == 2)
+			setplain(lf.dynenv, nm, v);
 		else{
-			if((rootish == 0 || find(g, nm) < 0) &&
-			   evalparent != nil && evalparent.dynenv != nil &&
-			   hasplain(evalparent.dynenv, nm))
-				setplain(evalparent.dynenv, nm, v);
-			else if(curgobj != nil && find(g, nm) < 0 &&
+			if(curgobj != nil && find(g, nm) < 0 &&
 			   hasprop(mkobj(curgobj), nm, 0)){
 				setok = 1;
 				setprop(mkobj(curgobj), nm, v);
@@ -42201,8 +42241,43 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			   find(g, nm) < 0){
 				throwval = mkerr(E_REF, nm + " is not defined");
 				raise "js: throw";
-			}else
+			}else{
+				if(id == N_DYNGFN && rootish != 0 &&
+				   curgobj != nil){
+					cfg := 1;
+					if(hasplain(curgobj, nm)){
+						fl := pfget(curgobj, nm);
+						pv := getplain(curgobj, nm);
+						if((fl & P_NONCONF) != 0){
+							cfg = 0;
+							if(pv.tag == JsRead->VOBJ &&
+							   pv.o.nkind ==
+							   OK_ACCESSOR)
+								typethrow(
+									"Cannot define global function");
+						}
+					}else if(find(g, nm) >= 0){
+						fl2 := 0;
+						if(hasplain(curgobj, nm))
+							fl2 = pfget(curgobj, nm);
+						annex := 0;
+						for(k := 0; k < len annexgnames; k++)
+							if(annexgnames[k] == nm)
+								annex = 1;
+						if((fl2 & P_NONCONF) != 0 &&
+						   annex == 0)
+							cfg = 0;
+					}
+					if(cfg != 0){
+						setplain(curgobj, nm, v);
+						pfset(curgobj, nm, P_NONENUM, 0);
+						pfset(curgobj, nm, P_NONWRITE, 0);
+						pfset(curgobj, nm, P_NONCONF, 0);
+					}else if(hasplain(curgobj, nm))
+						setplain(curgobj, nm, v);
+				}
 				setg(g, nm, v);
+			}
 		}
 		return v;
 	}
@@ -46019,12 +46094,14 @@ Frame: adt {
 	chkvar:	int;
 	catchpc:	array of int;
 	dynenv:	ref JsRead->Obj;
+	evalup:	ref Frame;
 };
 
 curfr: ref Frame;
 framepool: array of ref Frame;
 nframepool: int;
 evalparent: ref Frame;
+pendingevalup: ref Frame;
 dynstrict: int;
 rootfunc: ref JsRead->Func;
 gbase: int;
@@ -47924,6 +48001,16 @@ delprop(ov: JsRead->V, key: JsRead->V): int
 				}
 			curgobj.nprop = n0;
 		}
+		if(curgobj != nil && !hasplain(curgobj, kn)){
+			cfgdel := 0;
+			if(hasplain(curgobj, "@@imp:" + kn))
+				cfgdel = 1;
+			for(kd := 0; kd < len annexgnames; kd++)
+				if(annexgnames[kd] == kn)
+					cfgdel = 1;
+			if(cfgdel == 0 && find(curg, kn) >= gbase)
+				return 0;
+		}
 		gi := find(curg, kn);
 		if(gi < 0)
 			return 1;
@@ -48891,6 +48978,8 @@ hasprop(v: JsRead->V, name: string, depth: int): int
 		return getprop(v, name).tag != JsRead->VUNDEF;
 	}
 	if(v.tag == JsRead->VOBJ){
+		if(v.o.nkind == OK_GLOBAL && find(curg, name) >= 0)
+			return 1;
 		if(v.o.nkind == OK_LIST){
 			if(name == "length" &&
 			   !(v.o.tstr == "@@args" &&
@@ -50961,6 +51050,8 @@ frameinit(fr: ref Frame, f: ref JsRead->Func,
 	fr.catchpc = nil;
 	fr.chkvar = 0;
 	fr.dynenv = nil;
+	fr.evalup = pendingevalup;
+	pendingevalup = nil;
 	fr.argc = 0;
 	if(args != nil)
 		fr.argc = len args;
@@ -51015,6 +51106,7 @@ releaseframe(fr: ref Frame)
 	fr.cells = nil;
 	fr.argcells = nil;
 	fr.dynenv = nil;
+	fr.evalup = nil;
 	fr.gqv = nil;
 	fr.gqm = nil;
 	fr.gqp = nil;
@@ -56602,6 +56694,7 @@ if(root.tag != JsRead->VFUNC){
 	setg(g, "__tdz", mkobj(tdzobj));
 	setg(g, "__dynset", mknative(N_DYNSET));
 	setg(g, "__dyndef", mknative(N_DYNDEF));
+	setg(g, "__dyngfn", mknative(N_DYNGFN));
 	setg(g, "__rest", mknative(N_PATREST));
 	setg(g, "__dynvar", mknative(N_DYNVAR));
 	setg(g, "__dyntypeof", mknative(N_DYNTYPEOF));

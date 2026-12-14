@@ -2489,8 +2489,14 @@ resolve(c: ref CC, name: string): (int, int)
 		if(c.params[i] == name)
 			return (1, i);
 	for(i = 0; i < c.nvar; i++)
-		if(c.vars[i] == name)
+		if(c.vars[i] == name){
+			# top-level var/function bindings of a non-strict eval
+			# live in the caller/global variable environment
+			if(c.iseval != 0 && c.strict == 0 &&
+			   islex(c, name) == 0)
+				continue;
 			return (2, i);
+		}
 	for(i = 0; i < c.ncl; i++)
 		if(c.clos[i] == name)
 			return (3, i);
@@ -2894,6 +2900,60 @@ annexPrepare(prog: ref Node)
 	for(i = 0; i < prog.n; i++)
 		if(prog.kids[i] != nil)
 			annexScan(prog.kids[i], lns, nil);
+}
+
+collectVarNames(nnames: array of string, nn: int, n: ref Node): (array of string, int)
+{
+	if(n == nil) return (nnames, nn);
+	case n.k {
+	NK_VAR =>
+		for(i := 0; i < n.n; i++){
+			if(n.kids[i] == nil)
+				continue;
+			if(n.kids[i].a != nil &&
+			   (n.kids[i].a.k == NK_ARRAY ||
+			    n.kids[i].a.k == NK_OBJECT)){
+				nnames = patAllNames(nnames, n.kids[i].a);
+				nn = len nnames;
+			}else{
+				nnames = addname(nnames, nn, n.kids[i].s);
+				nn = len nnames;
+			}
+		}
+	NK_FUNCDECL =>
+		nnames = addname(nnames, nn, n.s);
+		nn = len nnames;
+	NK_BLOCK or NK_PROGRAM =>
+		for(i := 0; i < n.n; i++)
+			(nnames, nn) = collectVarNames(nnames, nn,
+				n.kids[i]);
+	NK_IF =>
+		(nnames, nn) = collectVarNames(nnames, nn, n.b);
+		(nnames, nn) = collectVarNames(nnames, nn, n.c);
+	NK_WHILE or NK_DOWHILE =>
+		(nnames, nn) = collectVarNames(nnames, nn, n.b);
+	NK_FOR =>
+		(nnames, nn) = collectVarNames(nnames, nn, n.a);
+		(nnames, nn) = collectVarNames(nnames, nn, n.d);
+	NK_FORIN =>
+		(nnames, nn) = collectVarNames(nnames, nn, n.a);
+		(nnames, nn) = collectVarNames(nnames, nn, n.d);
+	NK_TRY =>
+		(nnames, nn) = collectVarNames(nnames, nn, n.a);
+		(nnames, nn) = collectVarNames(nnames, nn, n.b);
+		(nnames, nn) = collectVarNames(nnames, nn, n.c);
+	NK_SWITCH =>
+		for(i := 0; i < n.n; i++)
+			(nnames, nn) = collectVarNames(nnames, nn,
+				n.kids[i]);
+	NK_CASE =>
+		for(i := 0; i < n.n; i++)
+			(nnames, nn) = collectVarNames(nnames, nn,
+				n.kids[i]);
+	NK_LABEL =>
+		(nnames, nn) = collectVarNames(nnames, nn, n.a);
+	}
+	return (nnames, nn);
 }
 
 collectNames(nnames: array of string, nn: int, n: ref Node): (array of string, int)
@@ -3430,9 +3490,20 @@ ctrlpop(c: ref CC)
 
 emitdynset(c: ref CC, name: string)
 {
-	if(c.iseval == 0)
+	if(c.iseval == 0 || c.strict != 0)
 		return;
 	emitopatom(c, "get_var", atomid(rc, "__dyndef"));
+	pushstr(c, name);
+	loadName(c, name);
+	emitop(c, "call2");
+	emitop(c, "drop");
+}
+
+emitdynfunc(c: ref CC, name: string)
+{
+	if(c.iseval == 0)
+		return;
+	emitopatom(c, "get_var", atomid(rc, "__dyngfn"));
 	pushstr(c, name);
 	loadName(c, name);
 	emitop(c, "call2");
@@ -3519,7 +3590,7 @@ gen(c: ref CC, n: ref Node)
 			emitop(c, "call2");
 			emitop(c, "drop");
 		}else if(c.blockdepth == 0 && c.strict == 0)
-			emitdynset(c, n.s);
+			emitdynfunc(c, n.s);
 	NK_CLASSDECL =>
 		genExpr(c, n.a);
 		storeName(c, n.s, 0);
@@ -5314,6 +5385,10 @@ buildfunc(c: ref CC, name: string): ref JsRead->Func
 	f := ref JsRead->Func;
 	f.name = name;
 	f.flags = 0;
+	if(c.isarrow == 0)
+		f.flags = f.flags | (1 << 6);	# non-arrow marker
+	if(c.iseval != 0)
+		f.flags = f.flags | (1 << 7);	# eval frame marker
 	f.jsmode = c.strict;
 	f.nargs = c.nparam;
 	f.nvars = c.nvar;
@@ -5335,8 +5410,13 @@ buildfunc(c: ref CC, name: string): ref JsRead->Func
 		fl[i].name = c.params[i];
 		fl[i].flags = 2;
 	}
-	for(i = 0; i < c.nvar; i++)
+	for(i = 0; i < c.nvar; i++){
 		fl[c.nparam + i].name = c.vars[i];
+		if(islex(c, c.vars[i]) != 0)
+			fl[c.nparam + i].flags = 16r20;
+		else if(c.iseval != 0 && c.strict == 0)
+			fl[c.nparam + i].flags = 4;
+	}
 	f.locals = fl;
 	f.closures = array[c.ncl] of JsRead->Closure;
 	for(i = 0; i < c.ncl; i++){
@@ -5744,6 +5824,8 @@ compile(r: ref JsRead->R, src: string, mode: int,
 		nn := 0;
 		(names, nn) = collectNames(names, nn, prog);
 		isarrow := 0;
+		if((parent.flags & (1 << 6)) == 0)
+			isarrow = 1;
 		for(i := 0; i < nn; i++){
 			bad := 0;
 			if(names[i] == "arguments" && isarrow == 0)
@@ -5776,6 +5858,19 @@ compile(r: ref JsRead->R, src: string, mode: int,
 	# a direct eval is strict when the calling code is strict
 	if(mode == 1 && parent != nil && (parent.jsmode & 1) != 0)
 		st = 1;
+	if(mode == 1 && parent != nil && st == 0 &&
+	   parent.ndef >= parent.nargs){
+		names: array of string;
+		nn := 0;
+		(names, nn) = collectVarNames(names, nn, prog);
+		for(i := 0; i < nn; i++)
+			for(j := 0; j < len parent.locals; j++)
+				if(parent.locals[j].name == names[i] &&
+				   (parent.locals[j].flags & 16r20) != 0)
+					return (nil,
+						"SyntaxError: redeclaration of " +
+						names[i]);
+	}
 	verr := checkNode(prog, st);
 	if(verr != "")
 		return (nil, verr);
@@ -5806,7 +5901,7 @@ compile(r: ref JsRead->R, src: string, mode: int,
 			emitop(c, "drop");
 		}
 	}
-	if(mode == 1 && st == 0){
+	if(st == 0){
 		for(vi := 0; vi < c.nvar; vi++){
 			vn := c.vars[vi];
 			if(islex(c, vn))
