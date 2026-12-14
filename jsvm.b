@@ -4905,7 +4905,7 @@ getprop(v: JsRead->V, name: string): JsRead->V
 			return mknull();
 		}
 		# Function.prototype may be patched by the program
-		if(funcproto != nil){
+		if(name != "prototype" && funcproto != nil){
 			pp0 := getplain(funcproto, name);
 			if(pp0.tag == JsRead->VOBJ &&
 			   pp0.o.nkind == OK_ACCESSOR){
@@ -4931,6 +4931,8 @@ getprop(v: JsRead->V, name: string): JsRead->V
 			return nat(name, N_HASOWN);
 		if(name == "propertyIsEnumerable")
 			return nat(name, N_PROPENUM);
+		if(name == "isPrototypeOf")
+			return nat(name, N_OBJ_ISPROTO);
 		if(name == "prototype"){
 			# an own prototype property is returned as-is, even when
 			# it was assigned a primitive value
@@ -4945,8 +4947,11 @@ getprop(v: JsRead->V, name: string): JsRead->V
 				po.proto = agenproto;
 			else if(isgen(v.f) && !isasync(v.f) && genproto != nil)
 				po.proto = genproto;
-			if(!isgen(v.f))
+			if(!isgen(v.f)){
 				setplain(po, "constructor", v);
+				pfset(po, "constructor",
+					P_NONENUM, 1);
+			}
 			pv = mkobj(po);
 			setfprop(v.f, "prototype", pv);
 			fsetflagsf(v.f, "prototype",
@@ -46575,8 +46580,14 @@ hasprop(v: JsRead->V, name: string, depth: int): int
 		i := arrayname(name);
 		return i >= 0 && i < len v.s;
 	}
-	if(v.tag == JsRead->VFUNC || v.tag == VNATIVE)
+	if(v.tag == JsRead->VFUNC || v.tag == VNATIVE){
+		if(name == "caller" || name == "arguments"){
+			if(funcproto != nil && hasplain(funcproto, name))
+				return 1;
+			return 0;
+		}
 		return getprop(v, name).tag != JsRead->VUNDEF;
+	}
 	if(v.tag == JsRead->VOBJ){
 		if(v.o.nkind == OK_LIST){
 			if(name == "length" &&
@@ -49640,6 +49651,14 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 		K_DELETE =>
 			kv := popv(fr);
 			ov := popv(fr);
+			if(ov.tag == JsRead->VSTR ||
+			   ov.tag == JsRead->VINT ||
+			   ov.tag == JsRead->VREAL ||
+			   ov.tag == JsRead->VBOOL ||
+			   ov.tag == JsRead->VBIG ||
+			   (ov.tag == JsRead->VOBJ &&
+			    ov.o.nkind == OK_SYMBOL))
+				ov = mkboxprim(ov);
 			dok := delprop(ov, kv);
 			if(dok == 0 && curstrict != 0)
 				typethrow("Cannot delete property");
@@ -49672,7 +49691,11 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 		K_DELETE_VAR =>
 			nm := resolveatom(rr, op32(fr.f.code, fr.pc));
 			fr.pc += 4;
-			pushv(fr, mkbool(delprop(mkobj(gobjref()), mkstr(nm))));
+			if(find(g, nm) >= 0)
+				pushv(fr, mkbool(0));
+			else
+				pushv(fr, mkbool(delprop(
+					mkobj(gobjref()), mkstr(nm))));
 		K_GET_VAR_UNDEF =>
 			nm := resolveatom(rr, op32(fr.f.code, fr.pc));
 			fr.pc += 4;
@@ -50141,6 +50164,14 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				typethrow("cannot convert undefined to object");
 			if(ov.tag == JsRead->VNULL)
 				typethrow("cannot convert null to object");
+			if(ov.tag == JsRead->VSTR ||
+			   ov.tag == JsRead->VINT ||
+			   ov.tag == JsRead->VREAL ||
+			   ov.tag == JsRead->VBOOL ||
+			   ov.tag == JsRead->VBIG ||
+			   (ov.tag == JsRead->VOBJ &&
+			    ov.o.nkind == OK_SYMBOL))
+				fr.stk[fr.sp - 1] = mkboxprim(ov);
 		K_TYPEOF_IS_FUNC or K_TYPEOF_IS_UNDEF =>
 			ov := popv(fr);
 			ish := isdda(ov);

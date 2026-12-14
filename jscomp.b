@@ -35,7 +35,7 @@ NK_DOWHILE, NK_FOR, NK_FORIN, NK_BLOCK, NK_RETURN, NK_BREAK,
 NK_CONTINUE, NK_THROW, NK_TRY, NK_EMPTY, NK_PROGRAM, NK_SWITCH,
 NK_CASE, NK_LABEL, NK_DIMPORT, NK_ARROW, NK_CLASS, NK_CELT,
 NK_CLASSDECL, NK_SUPERCALL, NK_FIELDINIT, NK_GETTHIS,
-NK_SUPER, NK_NEWTARGET, NK_PRIVMEMBER, NK_REST: con iota;
+NK_SUPER, NK_NEWTARGET, NK_PRIVMEMBER, NK_WITH, NK_REST: con iota;
 
 Node: adt {
 	k:	int;
@@ -588,6 +588,8 @@ parseStatement(): ref Node
 			return parseIf();
 		if(t.s == "while")
 			return parseWhile();
+		if(t.s == "with")
+			return parseWith();
 		if(t.s == "do")
 			return parseDoWhile();
 		if(t.s == "for")
@@ -700,9 +702,10 @@ parseParams(): (ref Node, array of ref Node)
 	params: array of ref Node;
 	np := 0;
 	while(perr == "" && tp < ntok && !punc(")")){
+		restflag := 0;
 		if(punc("...")){
 			tp++;
-			# rest parameter is not represented specially yet
+			restflag = 1;
 		}
 		p := parseBindingTarget();
 		if(p == nil || perr != "")
@@ -720,6 +723,8 @@ parseParams(): (ref Node, array of ref Node)
 			syn.a = p;
 			params = listadd(params, np, syn);
 		}
+		if(restflag != 0)
+			params[np].iv = 1;
 		np++;
 		if(!eatp(","))
 			break;
@@ -1102,6 +1107,17 @@ parseWhile(): ref Node
 	tp++;
 	expectp("(");
 	n := mknode(NK_WHILE);
+	n.a = parseExpr();
+	expectp(")");
+	n.b = wrapDecl(parseStatement());
+	return n;
+}
+
+parseWith(): ref Node
+{
+	tp++;
+	expectp("(");
+	n := mknode(NK_WITH);
 	n.a = parseExpr();
 	expectp(")");
 	n.b = wrapDecl(parseStatement());
@@ -1553,9 +1569,10 @@ parseUnary(): ref Node
 		n.a = parseUnary();
 		# if parseUnary already consumed a call, fold it
 		if(n.a != nil && n.a.k == NK_CALL){
-			n.a = n.a.a;
-			n.kids = n.a.kids;
-			n.n = n.a.n;
+			calln := n.a;
+			n.a = calln.a;
+			n.kids = calln.kids;
+			n.n = calln.n;
 		}
 		return parsePostfix(n);
 	}
@@ -1873,6 +1890,8 @@ CC: adt {
 	aliasFrom: array of string;
 	aliasTo: array of string;
 	nalias: int;
+	withs:	array of int;
+	nwith:	int;
 };
 
 ccnew(parent: ref CC): ref CC
@@ -1903,7 +1922,28 @@ ccnew(parent: ref CC): ref CC
 	c.pkinds = nil;
 	c.np = 0;
 	c.err = "";
+	c.withs = nil;
+	c.nwith = 0;
 	return c;
+}
+
+pushwith(c: ref CC, slot: int)
+{
+	na := array[c.nwith + 1] of int;
+	for(i := 0; i < c.nwith; i++)
+		na[i] = c.withs[i];
+	na[c.nwith] = slot;
+	c.withs = na;
+	c.nwith++;
+}
+
+iswithname(name: string): int
+{
+	if(name == "" || name[0] == ' ' || name[0] == '#')
+		return 0;
+	if(name == "this" || name == "super" || name == "new")
+		return 0;
+	return 1;
 }
 
 emitb(c: ref CC, b: int)
@@ -2100,7 +2140,7 @@ collectDecls(c: ref CC, n: ref Node)
 	NK_IF =>
 		collectDecls(c, n.b);
 		collectDecls(c, n.c);
-	NK_WHILE or NK_DOWHILE =>
+	NK_WHILE or NK_DOWHILE or NK_WITH =>
 		collectDecls(c, n.b);
 	NK_FOR =>
 		if(n.a != nil) collectDecls(c, n.a);
@@ -2475,6 +2515,334 @@ collectNames(nnames: array of string, nn: int, n: ref Node): (array of string, i
 	return (nnames, nn);
 }
 
+# ---------------- strict mode / parameter validation ----------------
+
+badstrictname(nm: string): int
+{
+	return nm == "eval" || nm == "arguments";
+}
+
+appendname(a: array of string, n: int, x: string): array of string
+{
+	na := array[n + 1] of string;
+	for(i := 0; i < n; i++)
+		na[i] = a[i];
+	na[n] = x;
+	return na;
+}
+
+patAllNames(out: array of string, p: ref Node): array of string
+{
+	if(p == nil)
+		return out;
+	case p.k {
+	NK_IDENT =>
+		if(len p.s >= 5 && p.s[0:5] == "$parg")
+			return out;
+		if(p.s != "")
+			out = appendname(out, len out, p.s);
+		return out;
+	NK_ARRAY =>
+		for(i := 0; i < p.n; i++)
+			if(p.kids[i] != nil)
+				out = patAllNames(out, p.kids[i]);
+		return out;
+	NK_OBJECT =>
+		for(i := 0; i < p.n; i++)
+			if(p.kids[i] != nil)
+				out = patAllNames(out, p.kids[i].a);
+		return out;
+	NK_PROP or NK_ASSIGN or NK_REST =>
+		return patAllNames(out, p.a);
+	}
+	return out;
+}
+
+patBadStrict(p: ref Node): int
+{
+	if(p == nil)
+		return 0;
+	case p.k {
+	NK_IDENT =>
+		if(len p.s >= 5 && p.s[0:5] == "$parg")
+			return 0;
+		return badstrictname(p.s);
+	NK_ARRAY or NK_OBJECT =>
+		for(i := 0; i < p.n; i++)
+			if(p.kids[i] != nil &&
+			   patBadStrict(p.kids[i]) != 0)
+				return 1;
+		return 0;
+	NK_PROP or NK_ASSIGN or NK_REST =>
+		return patBadStrict(p.a);
+	}
+	return 0;
+}
+
+checkPatternExprs(p: ref Node, strict: int): string
+{
+	if(p == nil)
+		return "";
+	case p.k {
+	NK_ASSIGN =>
+		e1 := checkNode(p.b, strict);
+		if(e1 != "")
+			return e1;
+		return checkPatternExprs(p.a, strict);
+	NK_ARRAY =>
+		for(i := 0; i < p.n; i++){
+			e2 := checkPatternExprs(p.kids[i], strict);
+			if(e2 != "")
+				return e2;
+		}
+		return "";
+	NK_OBJECT =>
+		for(i := 0; i < p.n; i++){
+			if(p.kids[i] == nil)
+				continue;
+			e3 := checkPatternExprs(p.kids[i].a, strict);
+			if(e3 != "")
+				return e3;
+		}
+		return "";
+	NK_PROP or NK_REST =>
+		return checkPatternExprs(p.a, strict);
+	}
+	return "";
+}
+
+checkFuncNode(fd: ref Node, outerstrict: int, ismethod: int): string
+{
+	strict: int;
+	body: ref Node;
+	pnames: array of string;
+	seen: array of string;
+	nonsimple: int;
+	i: int;
+	kid: ref Node;
+	nm: string;
+	strict = outerstrict;
+	body = fd.a;
+	if(fd.k != NK_ARROW && body != nil && body.k == NK_BLOCK){
+		for(di := 0; di < body.n; di++){
+			st := body.kids[di];
+			if(st == nil || st.k != NK_STR)
+				break;
+			if(st.s == "use strict")
+				strict = 1;
+		}
+	}
+	if(fd.k == NK_FUNC && ismethod == 0 &&
+	   fd.s != "" && strict != 0 && badstrictname(fd.s) != 0)
+		return "SyntaxError: Unexpected eval or arguments in strict mode";
+	pnames = nil;
+	nonsimple = 0;
+	for(i = 0; i < fd.n; i++){
+		kid = fd.kids[i];
+		if(kid == nil)
+			continue;
+		if(kid.a != nil)
+			nonsimple = 1;
+		if(kid.iv == 1){
+			nonsimple = 1;
+			if(i != fd.n - 1)
+				return "SyntaxError: rest parameter must be last formal parameter";
+		}
+		if(len kid.s >= 5 && kid.s[0:5] == "$parg"){
+			if(kid.a != nil &&
+			   (kid.a.k == NK_ARRAY || kid.a.k == NK_OBJECT))
+				nonsimple = 1;
+			pnames = patAllNames(pnames, kid.a);
+			e9 := checkPatternExprs(kid.a, strict);
+			if(e9 != "")
+				return e9;
+		}else{
+			if(kid.s != "")
+				pnames = appendname(pnames,
+					len pnames, kid.s);
+			if(kid.a != nil && kid.a.k == NK_ASSIGN){
+				e8 := checkNode(kid.a.b, strict);
+				if(e8 != "")
+					return e8;
+			}
+		}
+	}
+	seen = nil;
+	for(i = 0; i < len pnames; i++){
+		nm = pnames[i];
+		if(strict != 0 && badstrictname(nm) != 0)
+			return "SyntaxError: Unexpected eval or arguments in strict mode";
+		if(namein(seen, len seen, nm) != 0){
+			if(strict != 0 || fd.k == NK_ARROW ||
+			   nonsimple != 0)
+				return "SyntaxError: duplicate parameter name";
+		}else
+			seen = addname(seen, len seen, nm);
+	}
+	if(body != nil && body.k == NK_BLOCK){
+		lnames := lexNames(body, 1);
+		lseen: array of string = nil;
+		for(i = 0; i < len lnames; i++){
+			nm = lnames[i];
+			if(namein(seen, len seen, nm) != 0)
+				return "SyntaxError: redeclaration of " + nm;
+			if(namein(lseen, len lseen, nm) != 0)
+				return "SyntaxError: redeclaration of " + nm;
+			lseen = addname(lseen, len lseen, nm);
+		}
+	}
+	return checkNode(body, strict);
+}
+
+checkClassNode(cn: ref Node, outerstrict: int): string
+{
+	if(cn == nil)
+		return "";
+	if(cn.s != "" && outerstrict != 0 &&
+	   badstrictname(cn.s) != 0)
+		return "SyntaxError: Unexpected eval or arguments in strict mode";
+	if(cn.a != nil){
+		e1 := checkNode(cn.a, outerstrict);
+		if(e1 != "")
+			return e1;
+	}
+	for(i := 0; i < cn.n; i++){
+		el := cn.kids[i];
+		if(el == nil)
+			continue;
+		if((el.iv & CE_FIELD) != 0){
+			if(el.a != nil && (el.iv & CE_COMPUTED) != 0){
+				e2 := checkNode(el.a, 1);
+				if(e2 != "")
+					return e2;
+			}
+			if(el.b != nil){
+				e3 := checkNode(el.b, 1);
+				if(e3 != "")
+					return e3;
+			}
+		}else if((el.iv & CE_SBLOCK) != 0){
+			e4 := checkNode(el.a, 1);
+			if(e4 != "")
+				return e4;
+		}else if(el.b != nil){
+			e5 := checkFuncNode(el.b, 1, 1);
+			if(e5 != "")
+				return e5;
+			if((el.iv & CE_COMPUTED) != 0 && el.a != nil){
+				e6 := checkNode(el.a, outerstrict);
+				if(e6 != "")
+					return e6;
+			}
+		}
+	}
+	return "";
+}
+
+checkNode(n: ref Node, strict: int): string
+{
+	if(n == nil)
+		return "";
+	case n.k {
+	NK_WITH =>
+		if(strict != 0)
+			return "SyntaxError: strict mode code may not include a with statement";
+		e0 := checkNode(n.a, strict);
+		if(e0 != "")
+			return e0;
+		return checkNode(n.b, strict);
+	NK_FUNC =>
+		return checkFuncNode(n, strict, 0);
+	NK_ARROW =>
+		return checkFuncNode(n, strict, 1);
+	NK_FUNCDECL =>
+		return checkFuncNode(n.a, strict, 0);
+	NK_CLASS =>
+		return checkClassNode(n, strict);
+	NK_CLASSDECL =>
+		return checkClassNode(n.a, strict);
+	NK_TRY =>
+		if(n.d != nil){
+			if(strict != 0 && patBadStrict(n.d) != 0)
+				return "SyntaxError: Unexpected eval or arguments in strict mode";
+			if(patBadStrict(n.d) != 0 && strict != 0)
+				return "SyntaxError: Unexpected eval or arguments in strict mode";
+		}
+		e1 := checkNode(n.a, strict);
+		if(e1 != "")
+			return e1;
+		e2 := checkNode(n.b, strict);
+		if(e2 != "")
+			return e2;
+		return checkNode(n.c, strict);
+	NK_VAR =>
+		for(i := 0; i < n.n; i++){
+			d := n.kids[i];
+			if(d == nil)
+				continue;
+			if(d.a != nil && (d.a.k == NK_ARRAY ||
+			   d.a.k == NK_OBJECT || d.a.k == NK_REST ||
+			   d.a.k == NK_ASSIGN)){
+				if(strict != 0 && patBadStrict(d.a) != 0)
+					return "SyntaxError: Unexpected eval or arguments in strict mode";
+				e3 := checkPatternExprs(d.a, strict);
+				if(e3 != "")
+					return e3;
+			}else if(strict != 0 && d.s != "" &&
+			        badstrictname(d.s) != 0)
+				return "SyntaxError: Unexpected eval or arguments in strict mode";
+			if(d.b != nil){
+				e4 := checkNode(d.b, strict);
+				if(e4 != "")
+					return e4;
+			}
+		}
+		return "";
+	NK_ASSIGN =>
+		if(strict != 0 && n.a != nil){
+			if(n.a.k == NK_IDENT &&
+			   badstrictname(n.a.s) != 0)
+				return "SyntaxError: Unexpected eval or arguments in strict mode";
+			if((n.a.k == NK_ARRAY || n.a.k == NK_OBJECT) &&
+			   patBadStrict(n.a) != 0)
+				return "SyntaxError: Unexpected eval or arguments in strict mode";
+		}
+		e5 := checkNode(n.a, strict);
+		if(e5 != "")
+			return e5;
+		return checkNode(n.b, strict);
+	NK_PRE or NK_POST =>
+		if(strict != 0 && n.a != nil && n.a.k == NK_IDENT &&
+		   badstrictname(n.a.s) != 0)
+			return "SyntaxError: Unexpected eval or arguments in strict mode";
+		return checkNode(n.a, strict);
+	NK_UN =>
+		if(n.s == "delete" && strict != 0 &&
+		   n.a != nil && n.a.k == NK_IDENT)
+			return "SyntaxError: delete of an unqualified identifier in strict mode";
+		return checkNode(n.a, strict);
+	}
+	e6 := checkNode(n.a, strict);
+	if(e6 != "")
+		return e6;
+	e7 := checkNode(n.b, strict);
+	if(e7 != "")
+		return e7;
+	e8 := checkNode(n.c, strict);
+	if(e8 != "")
+		return e8;
+	e9 := checkNode(n.d, strict);
+	if(e9 != "")
+		return e9;
+	if(n.kids != nil)
+		for(i := 0; i < len n.kids; i++){
+			ek := checkNode(n.kids[i], strict);
+			if(ek != "")
+				return ek;
+		}
+	return "";
+}
+
 # ---------------- code generation ----------------
 
 ctrlpush(c: ref CC, isloop: int)
@@ -2666,9 +3034,19 @@ gen(c: ref CC, n: ref Node)
 		top := c.ncode;
 		ctrlpush(c, 1);
 		gen(c, n.b);
+		c.ctrls[c.nctrl - 1].ctarget = c.ncode;
 		genExpr(c, n.a);
 		emitjumpback(c, "if_true", top);
 		ctrlpop(c);
+	NK_WITH =>
+		cptreset(c);
+		wsl := newtemp(c);
+		genExpr(c, n.a);
+		emitop(c, "to_object");
+		putloc(c, wsl);
+		pushwith(c, wsl);
+		gen(c, n.b);
+		c.nwith--;
 	NK_FOR =>
 		cptreset(c);
 		if(n.iv > 0)
@@ -2993,6 +3371,23 @@ patch(c: ref CC, pos: int)
 
 loadName(c: ref CC, name: string)
 {
+	if(c.nwith == 0 || iswithname(name) == 0){
+		loadNameCore(c, name);
+		return;
+	}
+	wl := c.withs[c.nwith - 1];
+	getloc(c, wl);
+	emitop(c, "with_get_var");
+	emit32(c, atomid(rc, name));
+	pos := c.ncode;
+	emit32(c, 0);
+	emitb(c, 1);
+	loadNameCore(c, name);
+	patchto(c, pos, c.ncode);
+}
+
+loadNameCore(c: ref CC, name: string)
+{
 	(k, idx) := resolve(c, name);
 	case k {
 	0 =>
@@ -3030,6 +3425,25 @@ loadName(c: ref CC, name: string)
 
 # keep = 1 means leave the assigned value on the stack
 storeName(c: ref CC, name: string, keep: int)
+{
+	if(c.nwith == 0 || iswithname(name) == 0){
+		storeNameCore(c, name, keep);
+		return;
+	}
+	if(keep != 0)
+		emitop(c, "dup");
+	wl := c.withs[c.nwith - 1];
+	getloc(c, wl);
+	emitop(c, "with_put_var");
+	emit32(c, atomid(rc, name));
+	pos := c.ncode;
+	emit32(c, 0);
+	emitb(c, 1);
+	storeNameCore(c, name, 0);
+	patchto(c, pos, c.ncode);
+}
+
+storeNameCore(c: ref CC, name: string, keep: int)
 {
 	(k, idx) := resolve(c, name);
 	if(keep != 0)
@@ -3222,6 +3636,24 @@ genCall(c: ref CC, n: ref Node)
 			return;
 		}
 	}
+	if(n.a != nil && n.a.k == NK_IDENT && c.nwith > 0 &&
+	   iswithname(n.a.s)){
+		wl := c.withs[c.nwith - 1];
+		getloc(c, wl);
+		emitop(c, "with_get_ref");
+		emit32(c, atomid(rc, n.a.s));
+		pos := c.ncode;
+		emit32(c, 0);
+		emitb(c, 1);
+		emitop(c, "undefined");
+		loadNameCore(c, n.a.s);
+		patchto(c, pos, c.ncode);
+		for(i := 0; i < n.n; i++)
+			genExpr(c, n.kids[i]);
+		emitop(c, "call_method");
+		emit16(c, n.n);
+		return;
+	}
 	if(n.a != nil && n.a.k == NK_MEMBER){
 		genExpr(c, n.a.a);
 		emitopatom(c, "get_field2", atomid(rc, n.a.s));
@@ -3252,16 +3684,39 @@ genUnary(c: ref CC, n: ref Node)
 {
 	if(n.s == "typeof"){
 		if(n.a != nil && n.a.k == NK_IDENT){
-			(k, idx) := resolve(c, n.a.s);
-			if(k == 4){
-				emitopatom(c, "get_var", atomid(rc, "__dyntypeof"));
-				pushstr(c, n.a.s);
-				emitop(c, "call1");
-			}else if(k == 0)
-				emitopatom(c, "get_var_undef",
-					atomid(rc, n.a.s));
-			else
-				loadName(c, n.a.s);
+			if(c.nwith > 0 && iswithname(n.a.s)){
+				wl := c.withs[c.nwith - 1];
+				getloc(c, wl);
+				emitop(c, "with_get_var");
+				emit32(c, atomid(rc, n.a.s));
+				pos := c.ncode;
+				emit32(c, 0);
+				emitb(c, 1);
+				(k, idx) := resolve(c, n.a.s);
+				if(k == 4){
+					emitopatom(c, "get_var",
+						atomid(rc, "__dyntypeof"));
+					pushstr(c, n.a.s);
+					emitop(c, "call1");
+				}else if(k == 0)
+					emitopatom(c, "get_var_undef",
+						atomid(rc, n.a.s));
+				else
+					loadNameCore(c, n.a.s);
+				patchto(c, pos, c.ncode);
+			}else{
+				(k, idx) := resolve(c, n.a.s);
+				if(k == 4){
+					emitopatom(c, "get_var",
+						atomid(rc, "__dyntypeof"));
+					pushstr(c, n.a.s);
+					emitop(c, "call1");
+				}else if(k == 0)
+					emitopatom(c, "get_var_undef",
+						atomid(rc, n.a.s));
+				else
+					loadName(c, n.a.s);
+			}
 		}else
 			genExpr(c, n.a);
 		emitop(c, "typeof");
@@ -3278,6 +3733,24 @@ genUnary(c: ref CC, n: ref Node)
 			genExpr(c, n.a.a);
 			genExpr(c, n.a.b);
 			emitop(c, "delete");
+			return;
+		}
+		if(n.a != nil && n.a.k == NK_IDENT && c.nwith > 0 &&
+		   iswithname(n.a.s)){
+			wl := c.withs[c.nwith - 1];
+			getloc(c, wl);
+			emitop(c, "with_delete_var");
+			emit32(c, atomid(rc, n.a.s));
+			pos := c.ncode;
+			emit32(c, 0);
+			emitb(c, 1);
+			(k, idx) := resolve(c, n.a.s);
+			if(k == 0 || k == 4)
+				emitopatom(c, "delete_var",
+					atomid(rc, n.a.s));
+			else
+				emitop(c, "push_false");
+			patchto(c, pos, c.ncode);
 			return;
 		}
 		genExpr(c, n.a);
@@ -4578,6 +5051,9 @@ compile(r: ref JsRead->R, src: string, mode: int,
 	# a direct eval is strict when the calling code is strict
 	if(mode == 1 && parent != nil && (parent.jsmode & 1) != 0)
 		st = 1;
+	verr := checkNode(prog, st);
+	if(verr != "")
+		return (nil, verr);
 	c := ccnew(nil);
 	c.strict = st;
 	c.direct = mode;
