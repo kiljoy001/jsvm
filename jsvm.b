@@ -219,6 +219,8 @@ N_FINREG_UNREGISTER, N_FINREG_CLEANUP, N_AGGERR_CTOR,
 N_NUM_TOLOCALE, N_BIG_TOLOCALE, N_FUNC_TOSTRING, N_THROWTT,
 N_WMAP_GETORINSERT, N_WMAP_GETORINSERTCOMPUTED,
 N_BOOL_TOSTRING, N_BOOL_VALUEOF, N_FINWRAP, N_FINTHUNK,
+N_THENJOB, N_PROMISE_TRY, N_PROMISE_WITH_RESOLVERS, N_PROMISE_ALLKEYED,
+N_PROMISE_ALLSETTLEDKEYED,
 N_SAB_BYTELEN: con iota;
 
 # Temporal instance classes (Obj.cls for OK_PLAIN instances)
@@ -1389,6 +1391,8 @@ callable(v: JsRead->V): int
 		return 1;
 	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_BOUND)
 		return 1;
+	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_ASYNC)
+		return 1;
 	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_PROXY)
 		return callable(v.o.pval);
 	return 0;
@@ -1402,6 +1406,8 @@ newpromisecap(cv: JsRead->V): (JsRead->V, JsRead->V, JsRead->V)
 	one := array[1] of JsRead->V;
 	one[0] = ex;
 	pv := constructv(curg, currr, cv, mkundef(), one);
+	if(pv.tag != JsRead->VOBJ)
+		typethrow("promise is not an object");
 	resv := getplain(cap, "resolve");
 	rejv := getplain(cap, "reject");
 	if(!callable(resv))
@@ -1409,6 +1415,69 @@ newpromisecap(cv: JsRead->V): (JsRead->V, JsRead->V, JsRead->V)
 	if(!callable(rejv))
 		typethrow("reject is not a function");
 	return (pv, resv, rejv);
+}
+
+mkrespair(p: JsRead->V): (JsRead->V, JsRead->V)
+{
+	rs := ref JsRead->Obj;
+	rs.nkind = OK_PLAIN;
+	rs.tstr = "@@res";
+	setplain(rs, "p", p);
+	setplain(rs, "resolved", mkbool(0));
+	res := bindfn(mknative(N_PROMISE_RESOLVE), mkobj(rs));
+	rej := bindfn(mknative(N_PROMISE_REJECT), mkobj(rs));
+	return (res, rej);
+}
+
+mkpromisecap(cv: JsRead->V): JsRead->V
+{
+	cap := ref JsRead->Obj;
+	cap.nkind = OK_PLAIN;
+	cap.tstr = "@@cap";
+	def := getg(curg, "Promise");
+	p: JsRead->V;
+	res: JsRead->V;
+	rej: JsRead->V;
+	if(cv.tag == VNATIVE && def.tag == VNATIVE && cv.b == def.b){
+		p = newpromise();
+		(r1, j1) := mkrespair(p);
+		res = r1;
+		rej = j1;
+	}else{
+		(p2, r2, j2) := newpromisecap(cv);
+		p = p2;
+		res = r2;
+		rej = j2;
+	}
+	setplain(cap, "p", p);
+	setplain(cap, "res", res);
+	setplain(cap, "rej", rej);
+	return mkobj(cap);
+}
+
+settlecap(cv: JsRead->V, v: JsRead->V, bad: int)
+{
+	if(cv.tag == JsRead->VOBJ && cv.o.nkind == OK_PLAIN &&
+	   cv.o.tstr == "@@cap"){
+		cbv := getplain(cv.o, "res");
+		if(bad != 0)
+			cbv = getplain(cv.o, "rej");
+		if(callable(cbv)){
+			one := array[1] of JsRead->V;
+			one[0] = v;
+			{
+				callv(curg, currr, cbv, mkundef(), one);
+			} exception e {
+			"*" =>
+				throwval.tag = JsRead->VUNDEF;
+			}
+		}
+		return;
+	}
+	if(bad != 0)
+		rejectp(cv, v);
+	else
+		resolvep(cv, v);
 }
 
 promiseresolvev(cv: JsRead->V, v: JsRead->V): JsRead->V
@@ -1444,6 +1513,71 @@ combsub(pv: JsRead->V, onf: JsRead->V, onr: JsRead->V)
 	}
 }
 
+mkaggregatev(errlst: ref JsRead->Obj): JsRead->V
+{
+	ev := mkerr(E_ERROR, "");
+	if(ev.tag == JsRead->VOBJ){
+		if(aggerrproto != nil)
+			ev.o.proto = aggerrproto;
+		setplain(ev.o, "name", mkstr("AggregateError"));
+		pfset(ev.o, "name", P_NONENUM | P_NONWRITE, 1);
+		setplain(ev.o, "message",
+			mkstr("All promises were rejected"));
+		pfset(ev.o, "message", P_NONENUM, 1);
+		setplain(ev.o, "errors", mkobj(errlst));
+		pfset(ev.o, "errors", P_NONENUM, 1);
+	}
+	return ev;
+}
+
+comb_close(g: ref G, rr: ref JsRead->R, itv: JsRead->V)
+{
+	rf: JsRead->V;
+	rf = mkundef();
+	{
+		rf = getprop(itv, "return");
+	} exception ex {
+	"*" =>
+		throwval.tag = JsRead->VUNDEF;
+		return;
+	}
+	if(callable(rf)){
+		{
+			callv(g, rr, rf, itv, nil);
+		} exception ex {
+		"*" =>
+			throwval.tag = JsRead->VUNDEF;
+		}
+	}
+}
+
+comb_rejcall(g: ref G, rr: ref JsRead->R, crej: JsRead->V,
+	ev: JsRead->V)
+{
+	one := array[1] of JsRead->V;
+	one[0] = ev;
+	callv(g, rr, crej, mkundef(), one);
+}
+
+comb_result(S: ref JsRead->Obj): JsRead->V
+{
+	if(S.etype == 5 || S.etype == 6){
+		ro := ref JsRead->Obj;
+		ro.nkind = OK_PLAIN;
+		ro.nullproto = 1;
+		keys := S.gfn.o;
+		vals := S.sfn.o;
+		for(i := 0; i < keys.nelem; i++){
+			vv := mkundef();
+			if(i < vals.nelem)
+				vv = vals.elems[i];
+			setplain(ro, propekey(keys.elems[i]), vv);
+		}
+		return mkobj(ro);
+	}
+	return S.sfn;
+}
+
 comb_settle(S: ref JsRead->Obj, idx: int, val: JsRead->V, ok: int)
 {
 	if(S.nelem <= 0)
@@ -1451,28 +1585,16 @@ comb_settle(S: ref JsRead->Obj, idx: int, val: JsRead->V, ok: int)
 	resv := getplain(S, "@@res");
 	rejv := getplain(S, "@@rej");
 	one := array[1] of JsRead->V;
-	case S.etype {
-	1 =>
+	if(S.etype == 1 || S.etype == 5){
 		if(ok){
-			setindex(S.sfn, mkint(idx), val);
+			listsetat(S.sfn.o, idx, val);
 			S.nelem--;
 			if(S.nelem == 0){
-				one[0] = S.sfn;
+				one[0] = comb_result(S);
 				callv(curg, currr, resv, mkundef(), one);
 			}
-		}else{
-			one[0] = val;
-			callv(curg, currr, rejv, mkundef(), one);
-			S.nelem = 0;
 		}
-	2 =>
-		one[0] = val;
-		if(ok)
-			callv(curg, currr, resv, mkundef(), one);
-		else
-			callv(curg, currr, rejv, mkundef(), one);
-		S.nelem = 0;
-	3 =>
+	}else if(S.etype == 3 || S.etype == 6){
 		st := ref JsRead->Obj;
 		st.nkind = OK_PLAIN;
 		if(ok){
@@ -1482,27 +1604,36 @@ comb_settle(S: ref JsRead->Obj, idx: int, val: JsRead->V, ok: int)
 			setplain(st, "status", mkstr("rejected"));
 			setplain(st, "reason", val);
 		}
-		setindex(S.sfn, mkint(idx), mkobj(st));
+		listsetat(S.sfn.o, idx, mkobj(st));
 		S.nelem--;
 		if(S.nelem == 0){
-			one[0] = S.sfn;
+			one[0] = comb_result(S);
 			callv(curg, currr, resv, mkundef(), one);
 		}
-	4 =>
-		if(ok){
-			one[0] = val;
-			callv(curg, currr, resv, mkundef(), one);
-			S.nelem = 0;
-		}else{
-			listpush(S.gfn.o, val);
+	}else if(S.etype == 4){
+		if(!ok){
+			listsetat(S.gfn.o, idx, val);
 			S.nelem--;
 			if(S.nelem == 0){
-				one[0] = mkerr(E_ERROR,
-					"All promises were rejected");
+				one[0] = mkaggregatev(S.gfn.o);
 				callv(curg, currr, rejv, mkundef(), one);
 			}
 		}
 	}
+}
+
+mkcombfn(id: int, S: ref JsRead->Obj, idx: int): JsRead->V
+{
+	st := ref JsRead->Obj;
+	st.nkind = OK_PLAIN;
+	st.pval = mkobj(S);
+	st.off = idx;
+	bo := ref JsRead->Obj;
+	bo.nkind = OK_BOUND;
+	bo.pval = mknative(id);
+	bo.gfn = mkobj(st);
+	bo.off = -1;
+	return mkobj(bo);
 }
 
 # TDZ sentinel test
@@ -1659,6 +1790,10 @@ enqueue(f: JsRead->V, val: JsRead->V, deriv: JsRead->V, bad: int)
 
 attach(src: JsRead->V, onf: JsRead->V, onr: JsRead->V, deriv: JsRead->V)
 {
+	if(!callable(onf))
+		onf = mkundef();
+	if(!callable(onr))
+		onr = mkundef();
 	if(src.tag != JsRead->VOBJ || src.o.nkind != OK_PROMISE){
 		enqueue(onf, src, deriv, 0);
 		return;
@@ -1683,43 +1818,38 @@ resolvep(p: JsRead->V, v: JsRead->V)
 {
 	if(p.tag != JsRead->VOBJ || p.o.nkind != OK_PROMISE || p.o.pstate != 0)
 		return;
-	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_PROMISE){
-		if(v.o.pstate == 1){
-			resolvep(p, v.o.pval);
-			return;
-		}
-		if(v.o.pstate == 2){
-			rejectp(p, v.o.pval);
-			return;
-		}
-		attach(v, mkundef(), mkundef(), p);
+	if(sameval(p, v))
+	{
+		rejectp(p, mkerr(E_TYPE, "promise resolve with itself"));
 		return;
 	}
-	if(v.tag == JsRead->VOBJ){
+	if(isobjv(v) != 0){
 		tv: JsRead->V;
 		tv = mkundef();
 		{
 			tv = getprop(v, "then");
 		} exception e {
 		"js: throw" =>
-			rejectp(p, throwval);
+			ev0 := throwval;
 			throwval.tag = JsRead->VUNDEF;
+			rejectp(p, ev0);
 			return;
 		"*" =>
 			rejectp(p, mkerr(E_ERROR, "then lookup failed"));
 			return;
 		}
-		if(tv.tag == JsRead->VFUNC || tv.tag == VNATIVE){
-			two := array[2] of JsRead->V;
-			two[0] = mkasyncp(-1, p, 4);
-			two[1] = mkasyncp(-1, p, 5);
-			{
-				callv(curg, currr, tv, v, two);
-			} exception e {
-			"*" =>
-				rejectp(p, throwval);
-				throwval.tag = JsRead->VUNDEF;
-			}
+		if(callable(tv)){
+			st := ref JsRead->Obj;
+			st.nkind = OK_PLAIN;
+			setplain(st, "p", p);
+			setplain(st, "v", v);
+			setplain(st, "t", tv);
+			bo := ref JsRead->Obj;
+			bo.nkind = OK_BOUND;
+			bo.pval = mknative(N_THENJOB);
+			bo.gfn = mkobj(st);
+			bo.off = -1;
+			enqueue(mkobj(bo), mkundef(), mkundef(), 0);
 			return;
 		}
 	}
@@ -1788,16 +1918,11 @@ thenp2(src: JsRead->V, onf: JsRead->V, onr: JsRead->V,
        thisv: JsRead->V): JsRead->V
 {
 	cv := promisespecies(thisv);
-	def := getg(curg, "Promise");
-	d: JsRead->V;
-	if(cv.tag == VNATIVE && def.tag == VNATIVE && cv.b == def.b)
-		d = newpromise();
-	else{
-		(dp, dres, drej) := newpromisecap(cv);
-		d = dp;
-	}
-	attach(src, onf, onr, d);
-	return d;
+	if(!isctorv(cv))
+		typethrow("species is not a constructor");
+	cap := mkpromisecap(cv);
+	attach(src, onf, onr, cap);
+	return getplain(cap.o, "p");
 }
 
 # ---------- jobs ----------
@@ -1808,15 +1933,23 @@ runjobs(g: ref G, rr: ref JsRead->R)
 		t := hd jobs;
 		jobs = tl jobs;
 		r: JsRead->V;
-		if(t.cb.tag == JsRead->VUNDEF){
-			if(t.bad)
-				rejectp(t.p, t.v);
-			else
-				resolvep(t.p, t.v);
+		if(t.cb.tag == JsRead->VUNDEF || !callable(t.cb)){
+			settlecap(t.p, t.v, t.bad);
 			continue;
 		}
-		r = callv(g, rr, t.cb, mkundef(), array[1] of {* => t.v});
-		resolvep(t.p, r);
+		threw := 0;
+		{
+			r = callv(g, rr, t.cb, mkundef(),
+				array[1] of {* => t.v});
+		} exception e {
+		"*" =>
+			tv := throwval;
+			throwval.tag = JsRead->VUNDEF;
+			settlecap(t.p, tv, 1);
+			threw = 1;
+		}
+		if(threw == 0)
+			settlecap(t.p, r, 0);
 	}
 }
 
@@ -3722,6 +3855,14 @@ getprop(v: JsRead->V, name: string): JsRead->V
 				return nat(name, N_PROMISE_ALLSETTLED);
 			if(name == "any")
 				return nat(name, N_PROMISE_ANY);
+			if(name == "try")
+				return nat(name, N_PROMISE_TRY);
+			if(name == "withResolvers")
+				return nat(name, N_PROMISE_WITH_RESOLVERS);
+			if(name == "allKeyed")
+				return nat(name, N_PROMISE_ALLKEYED);
+			if(name == "allSettledKeyed")
+				return nat(name, N_PROMISE_ALLSETTLEDKEYED);
 			if(name == "prototype")
 				return mkobj(promiseproto);
 		}
@@ -4310,6 +4451,27 @@ getprop(v: JsRead->V, name: string): JsRead->V
 			return nat(name, N_DV_GETBU64);
 		if(name == "setBigUint64")
 			return nat(name, N_DV_SETBU64);
+	OK_ASYNC =>
+		if(hasplain(o, name)){
+			oba := getplain(o, name);
+			if(oba.tag == JsRead->VOBJ &&
+			   oba.o.nkind == OK_ACCESSOR){
+				obag := oba.o.gfn;
+				if(obag.tag == JsRead->VFUNC ||
+				   obag.tag == VNATIVE)
+					return callv(curg, currr,
+						obag, v, nil);
+				return mkundef();
+			}
+			return oba;
+		}
+		if(name == "name")
+			return mkstr("");
+		if(name == "length")
+			return mkint(1);
+		if(funcproto != nil)
+			return getprop(mkobj(funcproto), name);
+		return mkundef();
 	OK_BOUND =>
 		ob := getplain(o, name);
 		if(ob.tag == JsRead->VOBJ && ob.o.nkind == OK_ACCESSOR){
@@ -4905,6 +5067,7 @@ implicitproto(o: ref JsRead->Obj): ref JsRead->Obj
 	OK_SET => if(setproto != nil) return setproto;
 	OK_PROMISE => if(promiseproto != nil) return promiseproto;
 	OK_BOUND => if(funcproto != nil) return funcproto;
+	OK_ASYNC => if(funcproto != nil) return funcproto;
 	OK_BOX =>
 		if(o.pval.tag == JsRead->VSTR && strproto != nil)
 			return strproto;
@@ -22370,6 +22533,35 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		throwval = vv;
 		raise "js: throw";
 	}
+	if(id == N_THENJOB){
+		st := recv.o;
+		pj := getplain(st, "p");
+		vj := getplain(st, "v");
+		tj := getplain(st, "t");
+		rsj := ref JsRead->Obj;
+		rsj.nkind = OK_PLAIN;
+		rsj.tstr = "@@res";
+		setplain(rsj, "p", pj);
+		setplain(rsj, "resolved", mkbool(0));
+		twoj := array[2] of JsRead->V;
+		twoj[0] = bindfn(mknative(N_PROMISE_RESOLVE),
+			mkobj(rsj));
+		twoj[1] = bindfn(mknative(N_PROMISE_REJECT),
+			mkobj(rsj));
+		{
+			callv(g, rr, tj, vj, twoj);
+		} exception ex {
+		"js: throw" =>
+			evj := throwval;
+			throwval.tag = JsRead->VUNDEF;
+			if(!truthy(getplain(rsj, "resolved"))){
+				setplain(rsj, "resolved", mkbool(1));
+				rejectp(pj, evj);
+			}
+		"*" => raise ex;
+		}
+		return mkundef();
+	}
 	if(id == N_TEXT){
 		if(recv.tag == JsRead->VOBJ && recv.o.nkind == OK_RESP)
 			return mkstr(recv.o.boxed);
@@ -28828,21 +29020,20 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		}
 	}
 	if(id == N_PROMISE_CTOR){
+		if(newtargetv.tag == JsRead->VUNDEF)
+			typethrow("Promise must be called with new");
+		ex := argat(argv, 0);
+		if(!callable(ex))
+			typethrow("Promise resolver is not a function");
 		p := newpromise();
-		if(newtargetv.tag != JsRead->VUNDEF &&
-		   (newtargetv.tag == JsRead->VFUNC ||
-		    newtargetv.tag == VNATIVE)){
+		if(newtargetv.tag == JsRead->VFUNC ||
+		   newtargetv.tag == VNATIVE ||
+		   newtargetv.tag == JsRead->VOBJ){
 			pv9 := getprop(newtargetv, "prototype");
 			if(pv9.tag == JsRead->VOBJ)
 				p.o.proto = pv9.o;
 		}
-		ex := argat(argv, 0);
-		if(ex.tag != JsRead->VFUNC && ex.tag != VNATIVE &&
-		   !(ex.tag == JsRead->VOBJ &&
-		     (ex.o.nkind == OK_BOUND || ex.o.nkind == OK_PROXY)))
-			typethrow("Promise resolver is not a function");
-		res := bindfn(mknative(N_PROMISE_RESOLVE), p);
-		rej := bindfn(mknative(N_PROMISE_REJECT), p);
+		(res, rej) := mkrespair(p);
 		two := array[2] of JsRead->V;
 		two[0] = res;
 		two[1] = rej;
@@ -28850,8 +29041,13 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			callv(g, rr, ex, mkundef(), two);
 		} exception e {
 		"js: throw" =>
-			rejectp(p, throwval);
+			evp := throwval;
 			throwval.tag = JsRead->VUNDEF;
+			rsp := res.o.gfn.o;
+			if(!truthy(getplain(rsp, "resolved"))){
+				setplain(rsp, "resolved", mkbool(1));
+				rejectp(p, evp);
+			}
 		"vm:*" =>
 			raise e;
 		* =>
@@ -29153,18 +29349,38 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 	}
 	if(id == N_PROMISECAP_EXEC){
 		cap := recv.o;
+		if(getplain(cap, "resolve").tag != JsRead->VUNDEF ||
+		   getplain(cap, "reject").tag != JsRead->VUNDEF)
+			typethrow("promise capability already resolved");
 		setplain(cap, "resolve", argat(argv, 0));
 		setplain(cap, "reject", argat(argv, 1));
 		return mkundef();
 	}
 	if(id == N_COMBF || id == N_COMBR){
 		cb := recv.o;
+		if(cb.nelem != 0)
+			return mkundef();
+		cb.nelem = 1;
 		S2 := cb.pval.o;
 		comb_settle(S2, cb.off, argat(argv, 0),
 			id == N_COMBF);
 		return mkundef();
 	}
 	if(id >= N_PROMISE_RESOLVE && id <= N_PROMISE_REJECT){
+		if(recv.tag == JsRead->VOBJ &&
+		   recv.o.nkind == OK_PLAIN &&
+		   recv.o.tstr == "@@res"){
+			rs := recv.o;
+			if(truthy(getplain(rs, "resolved")))
+				return mkundef();
+			setplain(rs, "resolved", mkbool(1));
+			pr := getplain(rs, "p");
+			if(id == N_PROMISE_RESOLVE)
+				resolvep(pr, argat(argv, 0));
+			else
+				rejectp(pr, argat(argv, 0));
+			return mkundef();
+		}
 		if(recv.tag != JsRead->VOBJ || recv.o.nkind != OK_PROMISE)
 			typethrow("not a Promise");
 		if(id == N_PROMISE_RESOLVE){
@@ -29178,39 +29394,211 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		# finally(cb) behaves like then(cb, cb) with the value passed through
 		return thenp(recv, argat(argv, 0), argat(argv, 0));
 	}
-	if(id >= N_PROMISE_RESOLVE_S && id <= N_PROMISE_ANY){
-		i: int;
-		if(id == N_PROMISE_RESOLVE_S){
-			v := argat(argv, 0);
-			if(v.tag == JsRead->VOBJ && v.o.nkind == OK_PROMISE)
-				return v;
-			p := newpromise();
-			resolvep(p, v);
-			return p;
-		}
-		if(id == N_PROMISE_REJECT_S){
-			p := newpromise();
-			rejectp(p, argat(argv, 0));
-			return p;
-		}
-		src := argat(argv, 0);
-		items: ref JsRead->Obj;
-		cv := recv;
-		if(cv.tag != JsRead->VFUNC && cv.tag != VNATIVE)
-			cv = getg(curg, "Promise");
-		(p, cres, crej) := newpromisecap(cv);
+	if(id == N_PROMISE_RESOLVE_S){
+		if(isobjv(recv) == 0)
+			typethrow("Promise.resolve called on non-object");
+		return promiseresolvev(recv, argat(argv, 0));
+	}
+	if(id == N_PROMISE_REJECT_S){
+		if(isobjv(recv) == 0)
+			typethrow("Promise.reject called on non-object");
+		(p, res, rej) := newpromisecap(recv);
+		one := array[1] of JsRead->V;
+		one[0] = argat(argv, 0);
+		callv(g, rr, rej, mkundef(), one);
+		return p;
+	}
+	if(id == N_PROMISE_TRY){
+		if(isobjv(recv) == 0)
+			typethrow("Promise.try called on non-object");
+		(p, cres, crej) := newpromisecap(recv);
+		cbv := argat(argv, 0);
+		nargs := 0;
+		if(argv != nil && len argv > 1)
+			nargs = len argv - 1;
+		targs := array[nargs] of JsRead->V;
+		for(ti := 0; ti < nargs; ti++)
+			targs[ti] = argv[ti + 1];
+		trv: JsRead->V;
+		terr := mkundef();
+		tthrew := 0;
+		trv = mkundef();
 		{
-			items = collectiter(src);
-		} exception e {
+			trv = callv(g, rr, cbv, mkundef(), targs);
+		} exception ex {
 		"js: throw" =>
-			callv(g, rr, crej, mkundef(),
-				array[1] of {* => throwval});
+			terr = throwval;
+			throwval.tag = JsRead->VUNDEF;
+			tthrew = 1;
+		"*" => raise ex;
+		}
+		if(tthrew != 0)
+			comb_rejcall(g, rr, crej, terr);
+		else{
+			onept := array[1] of JsRead->V;
+			onept[0] = trv;
+			callv(g, rr, cres, mkundef(), onept);
+		}
+		return p;
+	}
+	if(id == N_PROMISE_WITH_RESOLVERS){
+		if(isobjv(recv) == 0)
+			typethrow(
+			  "Promise.withResolvers called on non-object");
+		(p, cres, crej) := newpromisecap(recv);
+		ro := ref JsRead->Obj;
+		ro.nkind = OK_PLAIN;
+		setplain(ro, "promise", p);
+		setplain(ro, "resolve", cres);
+		setplain(ro, "reject", crej);
+		return mkobj(ro);
+	}
+	if(id == N_PROMISE_ALLKEYED ||
+	   id == N_PROMISE_ALLSETTLEDKEYED){
+		src := argat(argv, 0);
+		cv := recv;
+		(p, cres, crej) := newpromisecap(cv);
+		presolve: JsRead->V;
+		{
+			presolve = getprop(cv, "resolve");
+		} exception ex {
+		"js: throw" =>
+			evk := throwval;
+			throwval.tag = JsRead->VUNDEF;
+			comb_rejcall(g, rr, crej, evk);
 			return p;
-		* =>
-			callv(g, rr, crej, mkundef(),
-				array[1] of {* => mkerr(E_TYPE,
-					"value is not iterable")});
+		"*" => raise ex;
+		}
+		if(!callable(presolve)){
+			comb_rejcall(g, rr, crej,
+				mkerr(E_TYPE, "resolve is not a function"));
 			return p;
+		}
+		if(isobjv(src) == 0){
+			comb_rejcall(g, rr, crej,
+				mkerr(E_TYPE,
+				  "promises is not an object"));
+			return p;
+		}
+		allk := ownkeysv(src);
+		keys := newlist();
+		vals := newlist();
+		modek := 5;
+		if(id == N_PROMISE_ALLSETTLEDKEYED)
+			modek = 6;
+		Sk := ref JsRead->Obj;
+		Sk.nkind = OK_PLAIN;
+		Sk.pval = p;
+		Sk.sfn = mkobj(vals);
+		Sk.gfn = mkobj(keys);
+		Sk.etype = modek;
+		Sk.nelem = 1;
+		setplain(Sk, "@@res", cres);
+		setplain(Sk, "@@rej", crej);
+		kidx := 0;
+		{
+			for(ki := 0; ki < allk.nelem; ki++){
+				kv := allk.elems[ki];
+				argvk := array[2] of JsRead->V;
+				argvk[0] = src;
+				argvk[1] = kv;
+				dsc := native(N_OBJ_DESC, g, rr,
+					recv, argvk);
+				if(dsc.tag == JsRead->VUNDEF)
+					continue;
+				if(!truthy(getprop(dsc,
+				   "enumerable")))
+					continue;
+				valk := getprop(src, propekey(kv));
+				onearrk := array[1] of JsRead->V;
+				onearrk[0] = valk;
+				npk := callv(g, rr, presolve, cv,
+					onearrk);
+				listpush(keys, kv);
+				Sk.nelem++;
+				twok := array[2] of JsRead->V;
+				twok[0] = mkcombfn(N_COMBF,
+					Sk, kidx);
+				if(modek == 6)
+					twok[1] = mkcombfn(N_COMBR,
+						Sk, kidx);
+				else
+					twok[1] = crej;
+				thvk := getprop(npk, "then");
+				if(!callable(thvk))
+					typethrow(
+					  "then is not a function");
+				callv(g, rr, thvk, npk, twok);
+				kidx++;
+			}
+		} exception ex {
+		"js: throw" =>
+			evg := throwval;
+			throwval.tag = JsRead->VUNDEF;
+			comb_rejcall(g, rr, crej, evg);
+			return p;
+		"*" => raise ex;
+		}
+		Sk.nelem--;
+		if(Sk.nelem == 0){
+			fink: JsRead->V;
+			finkok := 0;
+			{
+				onefk := array[1] of JsRead->V;
+				onefk[0] = comb_result(Sk);
+				callv(g, rr, cres, mkundef(),
+					onefk);
+			} exception ex {
+			"js: throw" =>
+				fink = throwval;
+				throwval.tag = JsRead->VUNDEF;
+				finkok = 1;
+			"*" => raise ex;
+			}
+			if(finkok != 0)
+				comb_rejcall(g, rr, crej, fink);
+		}
+		return p;
+	}
+		if(id >= N_PROMISE_ALL && id <= N_PROMISE_ANY){
+		src := argat(argv, 0);
+		cv := recv;
+		(p, cres, crej) := newpromisecap(cv);
+		presolve: JsRead->V;
+		{
+			presolve = getprop(cv, "resolve");
+		} exception ex {
+		"js: throw" =>
+			evc := throwval;
+			throwval.tag = JsRead->VUNDEF;
+			comb_rejcall(g, rr, crej, evc);
+			return p;
+		"*" => raise ex;
+		}
+		if(!callable(presolve)){
+			comb_rejcall(g, rr, crej,
+				mkerr(E_TYPE, "resolve is not a function"));
+			return p;
+		}
+		itv: JsRead->V;
+		nextf: JsRead->V;
+		itv = mkundef();
+		nextf = mkundef();
+		{
+			itf := getprop(src, "@@iterator");
+			if(!callable(itf))
+				typethrow("value is not iterable");
+			itv = callv(g, rr, itf, src, nil);
+			if(isobjv(itv) == 0)
+				typethrow("iterator is not an object");
+			nextf = getprop(itv, "next");
+		} exception ex {
+		"js: throw" =>
+			evd := throwval;
+			throwval.tag = JsRead->VUNDEF;
+			comb_rejcall(g, rr, crej, evd);
+			return p;
+		"*" => raise ex;
 		}
 		out := newlist();
 		errs := newlist();
@@ -29221,60 +29609,118 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			mode = 3;
 		else if(id == N_PROMISE_ANY)
 			mode = 4;
-		if(mode == 1 || mode == 3){
-			out.nelem = items.nelem;
-			out.elems = array[items.nelem] of JsRead->V;
-			for(i = 0; i < items.nelem; i++)
-				out.elems[i] = mkundef();
-		}
 		S := ref JsRead->Obj;
 		S.nkind = OK_PLAIN;
 		S.pval = p;
 		S.sfn = mkobj(out);
 		S.gfn = mkobj(errs);
 		S.etype = mode;
-		S.nelem = items.nelem;
+		if(mode == 1 || mode == 3 || mode == 4)
+			S.nelem = 1;
+		else
+			S.nelem = 0;
 		setplain(S, "@@res", cres);
 		setplain(S, "@@rej", crej);
-		if(items.nelem == 0){
-			one := array[1] of JsRead->V;
-			if(mode == 1 || mode == 3){
-				one[0] = mkobj(out);
-				callv(g, rr, cres, mkundef(), one);
-			}else if(mode == 4){
-				one[0] = mkerr(E_ERROR,
-					"All promises were rejected");
-				callv(g, rr, crej, mkundef(), one);
+		idx := 0;
+		itdone := 0;
+		while(itdone == 0){
+			stepdone := 0;
+			nval: JsRead->V;
+			nval = mkundef();
+			{
+				nres := callv(g, rr, nextf, itv, nil);
+				if(isobjv(nres) == 0)
+					typethrow(
+					  "iterator result is not an object");
+				if(truthy(getprop(nres, "done"))){
+					itdone = 1;
+					stepdone = 1;
+				}else
+					nval = getprop(nres, "value");
+			} exception ex {
+			"js: throw" =>
+				eva := throwval;
+				throwval.tag = JsRead->VUNDEF;
+				itdone = 1;
+				comb_rejcall(g, rr, crej, eva);
+				return p;
+			"*" => raise ex;
 			}
-			return p;
+			if(stepdone != 0)
+				break;
+			{
+				onearr := array[1] of JsRead->V;
+				onearr[0] = nval;
+				npv := callv(g, rr, presolve, cv,
+					onearr);
+				two := array[2] of JsRead->V;
+				if(mode == 1){
+					S.nelem++;
+					two[0] = mkcombfn(N_COMBF,
+						S, idx);
+					two[1] = crej;
+				}else if(mode == 2){
+					two[0] = cres;
+					two[1] = crej;
+				}else if(mode == 3){
+					S.nelem++;
+					two[0] = mkcombfn(N_COMBF,
+						S, idx);
+					two[1] = mkcombfn(N_COMBR,
+						S, idx);
+				}else{
+					S.nelem++;
+					two[0] = cres;
+					two[1] = mkcombfn(N_COMBR,
+						S, idx);
+				}
+				thv := getprop(npv, "then");
+				if(!callable(thv))
+					typethrow("then is not a function");
+				callv(g, rr, thv, npv, two);
+			} exception ex {
+			"js: throw" =>
+				evb := throwval;
+				throwval.tag = JsRead->VUNDEF;
+				if(itdone == 0)
+					comb_close(g, rr, itv);
+				comb_rejcall(g, rr, crej, evb);
+				return p;
+			"*" => raise ex;
+			}
+			idx++;
 		}
-		cresv := getprop(cv, "resolve");
-		for(i = 0; i < items.nelem; i++){
-			iv := items.elems[i];
-			pv: JsRead->V;
-			if(iv.tag == JsRead->VOBJ &&
-			   iv.o.nkind == OK_PROMISE &&
-			   (cresv.tag != JsRead->VFUNC &&
-			    cresv.tag != VNATIVE))
-				pv = iv;
-			else if(cresv.tag == JsRead->VFUNC ||
-				cresv.tag == VNATIVE)
-				pv = callv(g, rr, cresv, cv,
-					array[1] of {* => iv});
-			else{
-				pv = newpromise();
-				resolvep(pv, iv);
+		if(mode == 1 || mode == 3 || mode == 4){
+			S.nelem--;
+			if(S.nelem == 0){
+				finv: JsRead->V;
+				finok := 0;
+				{
+					onef := array[1] of JsRead->V;
+					if(mode == 4){
+						onef[0] =
+						  mkaggregatev(S.gfn.o);
+						callv(g, rr, crej,
+							mkundef(), onef);
+					}else{
+						onef[0] = S.sfn;
+						callv(g, rr, cres,
+							mkundef(), onef);
+					}
+				} exception ex {
+				"js: throw" =>
+					finv = throwval;
+					throwval.tag = JsRead->VUNDEF;
+					finok = 1;
+				"*" => raise ex;
+				}
+				if(finok != 0)
+					comb_rejcall(g, rr, crej, finv);
 			}
-			cb := ref JsRead->Obj;
-			cb.nkind = OK_PLAIN;
-			cb.pval = mkobj(S);
-			cb.off = i;
-			onf := bindfn(mknative(N_COMBF), mkobj(cb));
-			onr := bindfn(mknative(N_COMBR), mkobj(cb));
-			combsub(pv, onf, onr);
 		}
 		return p;
 	}
+
 	if(id >= N_REFLECT_GET && id <= N_REFLECT_CONSTRUCT){
 		i: int;
 		if(id == N_REFLECT_APPLY){
@@ -33298,10 +33744,38 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 						setplain(dd2, "configurable", mkbool(1));
 						return mkobj(dd2);
 					}
-					if(kn != "name" && kn != "length" &&
+					if(ov.tag == JsRead->VFUNC &&
+					   kn != "name" && kn != "length" &&
 					   kn != "prototype" &&
-					   !(ov.tag == JsRead->VFUNC &&
-					     getfprop(ov.f, kn).tag != JsRead->VUNDEF))
+					   hasfprop(ov.f, kn)){
+						fl := fpfget(ov.f, kn);
+						rawf := getfprop(ov.f, kn);
+						df := ref JsRead->Obj;
+						df.nkind = OK_PLAIN;
+						if(rawf.tag == JsRead->VOBJ &&
+						   rawf.o.nkind == OK_ACCESSOR){
+							setplain(df, "get",
+								rawf.o.gfn);
+							setplain(df, "set",
+								rawf.o.sfn);
+						}else{
+							setplain(df, "value",
+								rawf);
+							setplain(df,
+								"writable",
+								mkbool((fl &
+								  P_NONWRITE) == 0));
+						}
+						setplain(df, "enumerable",
+							mkbool((fl &
+							  P_NONENUM) == 0));
+						setplain(df, "configurable",
+							mkbool((fl &
+							  P_NONCONF) == 0));
+						return mkobj(df);
+					}
+					if(kn != "name" && kn != "length" &&
+					   kn != "prototype")
 						return mkundef();
 					d := ref JsRead->Obj;
 					d.nkind = OK_PLAIN;
@@ -33652,10 +34126,29 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					return mkobj(d);
 				}
 			}
+			if(ov.tag == JsRead->VFUNC &&
+			   kn != "name" && kn != "length" &&
+			   kn != "prototype" &&
+			   hasfprop(ov.f, kn)){
+				fl := fpfget(ov.f, kn);
+				rawf := getfprop(ov.f, kn);
+				if(rawf.tag == JsRead->VOBJ &&
+				   rawf.o.nkind == OK_ACCESSOR){
+					setplain(d, "get", rawf.o.gfn);
+					setplain(d, "set", rawf.o.sfn);
+				}else{
+					setplain(d, "value", rawf);
+					setplain(d, "writable", mkbool(
+						(fl & P_NONWRITE) == 0));
+				}
+				setplain(d, "enumerable", mkbool(
+					(fl & P_NONENUM) == 0));
+				setplain(d, "configurable", mkbool(
+					(fl & P_NONCONF) == 0));
+				return mkobj(d);
+			}
 			if(ov.tag == JsRead->VFUNC || ov.tag == VNATIVE){
-				if(kn != "name" && kn != "length" && kn != "prototype" &&
-				   !(ov.tag == JsRead->VFUNC &&
-				     getfprop(ov.f, kn).tag != JsRead->VUNDEF))
+				if(kn != "name" && kn != "length" && kn != "prototype")
 					return mkundef();
 				setplain(d, "value", getprop(ov, kn));
 				setplain(d, "writable", mkbool(kn != "name" &&
@@ -40782,6 +41275,7 @@ bindfn(target: JsRead->V, thisv: JsRead->V): JsRead->V
 	bo.nkind = OK_BOUND;
 	bo.pval = target;
 	bo.gfn = thisv;
+	bo.off = -1;
 	return mkobj(bo);
 }
 
@@ -41651,6 +42145,8 @@ constructv(g: ref G, rr: ref JsRead->R, fv: JsRead->V, recv: JsRead->V,
 		typethrow("not a constructor");
 	if(fv.tag == JsRead->VOBJ && fv.o.nkind == OK_BOUND &&
 	   fv.o.tstr == "revoke")
+		typethrow("not a constructor");
+	if(fv.tag == JsRead->VOBJ && fv.o.nkind == OK_ASYNC)
 		typethrow("not a constructor");
 	if(fv.tag == JsRead->VOBJ && fv.o.nkind == OK_BOUND){
 		tgb := fv.o.pval;
@@ -45051,6 +45547,11 @@ if(root.tag != JsRead->VFUNC){
 	tdacc(tdpro[TD_DURATION], "blank", N_TD_G_BLANK);
 	tdacc(tdpro[TD_INSTANT], "epochMilliseconds", N_TD_G_EPOCHMS);
 	tdacc(tdpro[TD_INSTANT], "epochNanoseconds", N_TD_G_EPOCHNS);
+	natlen[N_PROMISECAP_EXEC] = 2;
+	natlen[N_PROMISE_TRY] = 1;
+	natlen[N_PROMISE_WITH_RESOLVERS] = 0;
+	natlen[N_PROMISE_ALLKEYED] = 1;
+	natlen[N_PROMISE_ALLSETTLEDKEYED] = 1;
 	natlen[N_TD_COMPARE] = 2;
 	natlen[N_TD_TOLOCALE] = 0;
 	natlen[N_TD_PDATE_TOPDT] = 0;
