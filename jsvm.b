@@ -221,6 +221,7 @@ N_WMAP_GETORINSERT, N_WMAP_GETORINSERTCOMPUTED,
 N_BOOL_TOSTRING, N_BOOL_VALUEOF, N_FINWRAP, N_FINTHUNK,
 N_THENJOB, N_PROMISE_TRY, N_PROMISE_WITH_RESOLVERS, N_PROMISE_ALLKEYED,
 N_PROMISE_ALLSETTLEDKEYED,
+N_DATE_LOCALEDATE, N_DATE_LOCALETIME,
 N_SAB_BYTELEN: con iota;
 
 # Temporal instance classes (Obj.cls for OK_PLAIN instances)
@@ -3780,39 +3781,48 @@ getprop(v: JsRead->V, name: string): JsRead->V
 		}
 		if(v.b == N_DTF_CTOR){
 			if(name == "prototype") return mkobj(intlpro[0]);
-			if(name == "supportedLocalesOf") return mknative(N_DTF_SUPPORTED);
+			if(name == "supportedLocalesOf")
+				return mkn(N_DTF_SUPPORTED, "supportedLocalesOf");
 		}
 		if(v.b == N_NF_CTOR){
 			if(name == "prototype") return mkobj(intlpro[1]);
-			if(name == "supportedLocalesOf") return mknative(N_NF_SUPPORTED);
+			if(name == "supportedLocalesOf")
+				return mkn(N_NF_SUPPORTED, "supportedLocalesOf");
 		}
 		if(v.b == N_COLL_CTOR){
 			if(name == "prototype") return mkobj(intlpro[2]);
-			if(name == "supportedLocalesOf") return mknative(N_COLL_SUPPORTED);
+			if(name == "supportedLocalesOf")
+				return mkn(N_COLL_SUPPORTED, "supportedLocalesOf");
 		}
 		if(v.b == N_PLURAL_CTOR){
 			if(name == "prototype") return mkobj(intlpro[3]);
-			if(name == "supportedLocalesOf") return mknative(N_PLURAL_SUPPORTED);
+			if(name == "supportedLocalesOf")
+				return mkn(N_PLURAL_SUPPORTED, "supportedLocalesOf");
 		}
 		if(v.b == N_LIST_CTOR){
 			if(name == "prototype") return mkobj(intlpro[4]);
-			if(name == "supportedLocalesOf") return mknative(N_LIST_SUPPORTED);
+			if(name == "supportedLocalesOf")
+				return mkn(N_LIST_SUPPORTED, "supportedLocalesOf");
 		}
 		if(v.b == N_RTF_CTOR){
 			if(name == "prototype") return mkobj(intlpro[5]);
-			if(name == "supportedLocalesOf") return mknative(N_RTF_SUPPORTED);
+			if(name == "supportedLocalesOf")
+				return mkn(N_RTF_SUPPORTED, "supportedLocalesOf");
 		}
 		if(v.b == N_SEG_CTOR){
 			if(name == "prototype") return mkobj(intlpro[6]);
-			if(name == "supportedLocalesOf") return mknative(N_SEG_SUPPORTED);
+			if(name == "supportedLocalesOf")
+				return mkn(N_SEG_SUPPORTED, "supportedLocalesOf");
 		}
 		if(v.b == N_DISP_CTOR){
 			if(name == "prototype") return mkobj(intlpro[7]);
-			if(name == "supportedLocalesOf") return mknative(N_DISP_SUPPORTED);
+			if(name == "supportedLocalesOf")
+				return mkn(N_DISP_SUPPORTED, "supportedLocalesOf");
 		}
 		if(v.b == N_DUR_CTOR){
 			if(name == "prototype") return mkobj(intlpro[8]);
-			if(name == "supportedLocalesOf") return mknative(N_DUR_SUPPORTED);
+			if(name == "supportedLocalesOf")
+				return mkn(N_DUR_SUPPORTED, "supportedLocalesOf");
 		}
 		if(v.b == N_ITER_CTOR && name == "concat")
 			return nat(name, N_ITER_CONCAT);
@@ -4825,9 +4835,12 @@ getprop(v: JsRead->V, name: string): JsRead->V
 			return nat(name, N_DATE_DATESTR);
 		if(name == "toTimeString")
 			return nat(name, N_DATE_TIMESTR);
-		if(name == "toLocaleString" || name == "toLocaleDateString" ||
-		   name == "toLocaleTimeString")
+		if(name == "toLocaleString")
 			return nat(name, N_DATE_LOCALESTR);
+		if(name == "toLocaleDateString")
+			return nat(name, N_DATE_LOCALEDATE);
+		if(name == "toLocaleTimeString")
+			return nat(name, N_DATE_LOCALETIME);
 	OK_PLAIN =>
 		hasown := hasplain(o, name);
 		pv := getplain(o, name);
@@ -19554,6 +19567,11 @@ intlopt(o: ref JsRead->Obj, name: string): JsRead->V
 {
 	if(o.pval.tag != JsRead->VOBJ)
 		return mkundef();
+	if(hasplain(o.pval.o, "@@norm")){
+		if(hasplain(o.pval.o, name))
+			return getplain(o.pval.o, name);
+		return mkundef();
+	}
 	return getprop(o.pval, name);
 }
 
@@ -20086,6 +20104,375 @@ intlnfinit(o: ref JsRead->Obj, opts: JsRead->V)
 	setplain(no, "trailingZeroDisplay", mkstr(tzdisp));
 }
 
+intltzparse(z: string): (string, int)
+{
+	if(z == "")
+		return ("", 0);
+	if(int z[0] == '+' || int z[0] == '-'){
+		if(len z != 3 && len z != 5 && len z != 6)
+			return ("", 0);
+		if(len z == 6 && z[3] != ':')
+			return ("", 0);
+		dg := "";
+		if(len z == 3)
+			dg = z[1:3] + "00";
+		else if(len z == 5)
+			dg = z[1:5];
+		else
+			dg = z[1:3] + z[4:6];
+		for(di := 0; di < 4; di++){
+			dc := int dg[di];
+			if(dc < '0' || dc > '9')
+				return ("", 0);
+		}
+		hh := (int dg[0] - '0') * 10 + (int dg[1] - '0');
+		mm := (int dg[2] - '0') * 10 + (int dg[3] - '0');
+		if(hh > 23 || mm > 59)
+			return ("", 0);
+		sg := z[0:1];
+		if(hh == 0 && mm == 0)
+			sg = "+";
+		return (sg + tdpad(hh, 2) + ":" + tdpad(mm, 2), 1);
+	}
+	for(zi := 0; zi < len z; zi++){
+		zc := int z[zi];
+		if(zc < 32 || zc >= 127)
+			return ("", 0);
+		if(!((zc >= 'a' && zc <= 'z') ||
+		     (zc >= 'A' && zc <= 'Z') ||
+		     (zc >= '0' && zc <= '9') ||
+		     zc == '/' || zc == '_' || zc == '-' || zc == '+'))
+			return ("", 0);
+	}
+	idx := tzfind(z);
+	if(idx < 0)
+		return ("", 0);
+	return (tzfnames[idx], 1);
+}
+
+intlcalcanon(s: string): (string, int)
+{
+	l := strlower(s);
+	if(l == "islamicc")
+		l = "islamic-civil";
+	else if(l == "ethiopic-amete-alem")
+		l = "ethioaa";
+	sup := "|buddhist|chinese|coptic|dangi|ethioaa|ethiopic|gregory|hebrew|indian|islamic-civil|islamic-tbla|islamic-umalqura|iso8601|japanese|persian|roc|";
+	if(indexof(sup, "|" + l + "|") >= 0)
+		return (l, 1);
+	return (l, 0);
+}
+
+intlextget(loc: string, kn: string): string
+{
+	idx := indexof(loc, "-" + kn + "-");
+	if(idx < 0)
+		return "";
+	start := idx + len kn + 2;
+	end := len loc;
+	for(j := start; j < len loc; j++){
+		if(loc[j] == '-'){
+			k := j + 1;
+			while(k < len loc && loc[k] != '-')
+				k++;
+			if(k - (j + 1) == 2){
+				end = j;
+				break;
+			}
+		}
+	}
+	return loc[start:end];
+}
+
+intlextstrip(loc: string, dropca: int, dropnu: int, dophc: int): string
+{
+	ui := indexof(loc, "-u-");
+	if(ui < 0)
+		return loc;
+	base := loc[0:ui];
+	ext := loc[ui+3:];
+	tokrev: list of string;
+	nt := 0;
+	start := 0;
+	for(i := 0; i <= len ext; i++){
+		if(i == len ext || ext[i] == '-'){
+			if(i > start){
+				tokrev = ext[start:i] :: tokrev;
+				nt++;
+			}
+			start = i + 1;
+		}
+	}
+	arr := array[nt] of string;
+	for(i = nt - 1; i >= 0; i--){
+		arr[i] = hd tokrev;
+		tokrev = tl tokrev;
+	}
+	out := "";
+	have := 0;
+	i = 0;
+	while(i < nt){
+		kn := arr[i];
+		j := i + 1;
+		while(j < nt && len arr[j] != 2)
+			j++;
+		drp := 0;
+		if(kn == "ca"){
+			if(dropca != 0)
+				drp = 1;
+		}else if(kn == "nu"){
+			if(dropnu != 0)
+				drp = 1;
+		}else if(kn == "hc"){
+			if(dophc != 0)
+				drp = 1;
+		}else
+			drp = 1;
+		if(drp == 0){
+			if(have == 0){
+				out = base + "-u-";
+				have = 1;
+			}else
+				out += "-";
+			for(k := i; k < j; k++){
+				if(k > i)
+					out += "-";
+				out += arr[k];
+			}
+		}
+		i = j;
+	}
+	if(have == 0)
+		return base;
+	return out;
+}
+
+intldtfinit(o: ref JsRead->Obj, opts: JsRead->V)
+{
+	ov := opts;
+	if(ov.tag == JsRead->VUNDEF){
+		eo := ref JsRead->Obj;
+		eo.nkind = OK_PLAIN;
+		eo.nullproto = 1;
+		ov = mkobj(eo);
+	}else if(ov.tag == JsRead->VNULL)
+		typethrow("Cannot convert null to an object");
+	else if(ov.tag == JsRead->VOBJ &&
+	        ov.o.nkind == OK_SYMBOL)
+		ov = mkboxprim(ov);
+	else if(ov.tag != JsRead->VOBJ &&
+	        ov.tag != JsRead->VFUNC &&
+	        ov.tag != VNATIVE)
+		ov = mkboxprim(ov);
+	no := ref JsRead->Obj;
+	no.nkind = OK_PLAIN;
+	origloc := o.tstr;
+	# step order: localeMatcher, calendar, numberingSystem, hour12,
+	# hourCycle, timeZone, components, formatMatcher, styles
+	intlgetoptstr(ov, "localeMatcher", "lookup|best fit", "best fit");
+	# calendar
+	optcal := "";
+	calraw := intloptraw(ov, "calendar");
+	if(calraw.tag != JsRead->VUNDEF){
+		scr := intlcoerces(calraw);
+		sl := strlower(scr);
+		if(!intlnsvalsyntax(sl))
+			errthrow(E_RANGE, "invalid calendar");
+		optcal = sl;
+	}
+	# numberingSystem
+	optns := "";
+	nsraw := intloptraw(ov, "numberingSystem");
+	if(nsraw.tag != JsRead->VUNDEF){
+		snr := intlcoerces(nsraw);
+		sl2 := strlower(snr);
+		if(!intlnsvalsyntax(sl2))
+			errthrow(E_RANGE, "invalid numberingSystem");
+		optns = sl2;
+	}
+	# hour12
+	h12p := 0;
+	h12v := 0;
+	h12raw := intloptraw(ov, "hour12");
+	if(h12raw.tag != JsRead->VUNDEF){
+		h12p = 1;
+		if(truthy(h12raw))
+			h12v = 1;
+	}
+	# hourCycle
+	opthc := intlgetoptstr(ov, "hourCycle",
+		"h11|h12|h23|h24", "");
+	# timeZone
+	tzraw := intloptraw(ov, "timeZone");
+	tz := "UTC";
+	tzexp := 0;
+	if(tzraw.tag != JsRead->VUNDEF){
+		tzs := intlcoerces(tzraw);
+		(tzp, tzok) := intltzparse(tzs);
+		if(tzok == 0)
+			errthrow(E_RANGE, "invalid timeZone");
+		tz = tzp;
+		tzexp = 1;
+	}
+	# table 7 components
+	wd := intlgetoptstr(ov, "weekday",
+		"narrow|short|long", "");
+	era := intlgetoptstr(ov, "era",
+		"narrow|short|long", "");
+	yr := intlgetoptstr(ov, "year", "numeric|2-digit", "");
+	mo := intlgetoptstr(ov, "month",
+		"numeric|2-digit|narrow|short|long", "");
+	dy := intlgetoptstr(ov, "day", "numeric|2-digit", "");
+	dper := intlgetoptstr(ov, "dayPeriod",
+		"narrow|short|long", "");
+	hr := intlgetoptstr(ov, "hour", "numeric|2-digit", "");
+	mn := intlgetoptstr(ov, "minute", "numeric|2-digit", "");
+	sc := intlgetoptstr(ov, "second", "numeric|2-digit", "");
+	fsd := -1;
+	fsdraw := intloptraw(ov, "fractionalSecondDigits");
+	if(fsdraw.tag != JsRead->VUNDEF){
+		fx := numval(toprim(curg, currr, fsdraw, "number"));
+		if(isnanx(fx) || isinfx(fx) || fx < 1.0 || fx > 3.0)
+			errthrow(E_RANGE, "invalid fractionalSecondDigits");
+		fsd = truncr(fx);
+	}
+	tznm := intlgetoptstr(ov, "timeZoneName",
+		"short|long|shortOffset|longOffset|shortGeneric|longGeneric", "");
+	intlgetoptstr(ov, "formatMatcher", "basic|best fit", "best fit");
+	ds := intlgetoptstr(ov, "dateStyle",
+		"full|long|medium|short", "");
+	ts := intlgetoptstr(ov, "timeStyle",
+		"full|long|medium|short", "");
+	hascomp := 0;
+	if(wd != "") hascomp = 1;
+	if(era != "") hascomp = 1;
+	if(yr != "") hascomp = 1;
+	if(mo != "") hascomp = 1;
+	if(dy != "") hascomp = 1;
+	if(dper != "") hascomp = 1;
+	if(hr != "") hascomp = 1;
+	if(mn != "") hascomp = 1;
+	if(sc != "") hascomp = 1;
+	if(fsd >= 0) hascomp = 1;
+	if(tznm != "") hascomp = 1;
+	if(hascomp != 0 && (ds != "" || ts != ""))
+		typethrow("dateStyle/timeStyle conflict");
+	# calendar resolution against locale extension
+	extcal := intlextget(origloc, "ca");
+	(extcalc, extcalok) := intlcalcanon(extcal);
+	dropca := 0;
+	finalcal := "gregory";
+	if(optcal != ""){
+		(optcalc, optcalok) := intlcalcanon(optcal);
+		if(optcalok != 0){
+			finalcal = optcalc;
+			if(extcal != "" &&
+			   (extcalok == 0 || extcalc != optcalc))
+				dropca = 1;
+		}else if(extcalok != 0){
+			finalcal = extcalc;
+		}else{
+			finalcal = "gregory";
+			if(extcal != "")
+				dropca = 1;
+		}
+	}else if(extcal != ""){
+		if(extcalok != 0)
+			finalcal = extcalc;
+		else{
+			finalcal = "gregory";
+			dropca = 1;
+		}
+	}
+	# numbering system resolution
+	nslist := intlnslist();
+	extns := intlextget(origloc, "nu");
+	dropnu := 0;
+	finalns := "latn";
+	if(optns != ""){
+		optnsok := 0;
+		if(indexof(nslist, "|" + optns + "|") >= 0)
+			optnsok = 1;
+		if(optnsok != 0){
+			finalns = optns;
+			if(extns != "" && extns != optns)
+				dropnu = 1;
+		}else if(extns != "" &&
+		        indexof(nslist, "|" + extns + "|") >= 0){
+			finalns = extns;
+		}else{
+			finalns = "latn";
+			if(extns != "")
+				dropnu = 1;
+		}
+	}else if(extns != ""){
+		if(indexof(nslist, "|" + extns + "|") >= 0)
+			finalns = extns;
+		else{
+			finalns = "latn";
+			dropnu = 1;
+		}
+	}
+	# hour cycle resolution
+	exthc := intlextget(origloc, "hc");
+	if(exthc != "h11" && exthc != "h12" &&
+	   exthc != "h23" && exthc != "h24")
+		exthc = "";
+	dophc := 0;
+	defhc := "h12";
+	if(len origloc >= 2 && origloc[0:2] == "ja")
+		defhc = "h11";
+	finalhc := defhc;
+	if(h12p != 0){
+		if(h12v != 0)
+			finalhc = defhc;
+		else
+			finalhc = "h23";
+		if(exthc != "")
+			dophc = 1;
+	}else if(opthc != ""){
+		finalhc = opthc;
+		if(exthc != "" && exthc != opthc)
+			dophc = 1;
+	}else if(exthc != ""){
+		finalhc = exthc;
+	}
+	# store normalized options
+	if(wd != "") setplain(no, "weekday", mkstr(wd));
+	if(era != "") setplain(no, "era", mkstr(era));
+	if(yr != "") setplain(no, "year", mkstr(yr));
+	if(mo != "") setplain(no, "month", mkstr(mo));
+	if(dy != "") setplain(no, "day", mkstr(dy));
+	if(dper != "") setplain(no, "dayPeriod", mkstr(dper));
+	if(hr != "") setplain(no, "hour", mkstr(hr));
+	if(mn != "") setplain(no, "minute", mkstr(mn));
+	if(sc != "") setplain(no, "second", mkstr(sc));
+	if(fsd >= 0)
+		setplain(no, "fractionalSecondDigits", mkint(fsd));
+	if(tznm != "") setplain(no, "timeZoneName", mkstr(tznm));
+	if(ds != "") setplain(no, "dateStyle", mkstr(ds));
+	if(ts != "") setplain(no, "timeStyle", mkstr(ts));
+	setplain(no, "timeZone", mkstr(tz));
+	setplain(no, "hourCycle", mkstr(finalhc));
+	setplain(no, "@@norm", mkbool(1));
+	setplain(no, "@@tzExplicit", mkbool(tzexp != 0));
+	setplain(no, "@@calendar", mkstr(finalcal));
+	setplain(no, "@@numberingSystem", mkstr(finalns));
+	setplain(no, "@@timeZone", mkstr(tz));
+	setplain(no, "@@hourCycle", mkstr(finalhc));
+	h12flag := 0;
+	if(finalhc == "h11" || finalhc == "h12")
+		h12flag = 1;
+	setplain(no, "@@hour12", mkbool(h12flag));
+	hasHour := 0;
+	if(ts != "" || (ds == "" && (hr != "" || dper != "" ||
+	   sc != "" || mn != "" || fsd >= 0)))
+		hasHour = 1;
+	setplain(no, "@@hasHour", mkbool(hasHour));
+	o.pval = mkobj(no);
+	o.tstr = intlextstrip(origloc, dropca, dropnu, dophc);
+}
+
 intlnew(cls: int, argv: array of JsRead->V): JsRead->V
 {
 	loc := "en-US";
@@ -20108,6 +20495,8 @@ intlnew(cls: int, argv: array of JsRead->V): JsRead->V
 	o.proto = intlpro[intlproidx(cls)];
 	if(cls == IN_NF)
 		intlnfinit(o, opts);
+	else if(cls == IN_DTF)
+		intldtfinit(o, opts);
 	return mkobj(o);
 }
 
@@ -21465,6 +21854,100 @@ intltzdisplay(style: string, zone: string): string
 	return zone;
 }
 
+datelocalestr(g: ref G, rr: ref JsRead->R, recv: JsRead->V,
+              argv: array of JsRead->V, mode: int): string
+{
+	if(recv.tag != JsRead->VOBJ || recv.o.nkind != OK_DATE)
+		typethrow("this is not a Date object");
+	if(isnanx(recv.o.dval) || isinfx(recv.o.dval))
+		return "Invalid Date";
+	locv := argat(argv, 0);
+	optv := argat(argv, 1);
+	onopt := mkundef();
+	ov2: JsRead->V;
+	ov2 = mkundef();
+	if(optv.tag == JsRead->VNULL)
+		typethrow("Cannot convert null to an object");
+	if(optv.tag != JsRead->VUNDEF)
+		onopt = optv;
+	nopt := ref JsRead->Obj;
+	nopt.nkind = OK_PLAIN;
+	onames := array[] of {"localeMatcher", "calendar",
+		"numberingSystem", "hour12", "hourCycle", "timeZone",
+		"weekday", "era", "year", "month", "day", "dayPeriod",
+		"hour", "minute", "second", "fractionalSecondDigits",
+		"timeZoneName", "formatMatcher", "dateStyle", "timeStyle"};
+	hasd := 0;
+	hast := 0;
+	dstyle := 0;
+	if(onopt.tag != JsRead->VUNDEF){
+		for(oi2 := 0; oi2 < len onames; oi2++){
+			ov2 = intloptraw(onopt, onames[oi2]);
+			if(ov2.tag != JsRead->VUNDEF)
+				setplain(nopt, onames[oi2], ov2);
+		}
+		if(getplain(nopt, "weekday").tag != JsRead->VUNDEF ||
+		   getplain(nopt, "year").tag != JsRead->VUNDEF ||
+		   getplain(nopt, "month").tag != JsRead->VUNDEF ||
+		   getplain(nopt, "day").tag != JsRead->VUNDEF ||
+		   getplain(nopt, "dateStyle").tag != JsRead->VUNDEF)
+			hasd = 1;
+		if(getplain(nopt, "dayPeriod").tag != JsRead->VUNDEF ||
+		   getplain(nopt, "hour").tag != JsRead->VUNDEF ||
+		   getplain(nopt, "minute").tag != JsRead->VUNDEF ||
+		   getplain(nopt, "second").tag != JsRead->VUNDEF ||
+		   getplain(nopt, "fractionalSecondDigits").tag !=
+		     JsRead->VUNDEF ||
+		   getplain(nopt, "timeStyle").tag != JsRead->VUNDEF)
+			hast = 1;
+	}
+	if(mode == 0){
+		if(hasd == 0 && hast == 0){
+			setplain(nopt, "year", mkstr("numeric"));
+			setplain(nopt, "month", mkstr("numeric"));
+			setplain(nopt, "day", mkstr("numeric"));
+			setplain(nopt, "hour", mkstr("numeric"));
+			setplain(nopt, "minute", mkstr("numeric"));
+			setplain(nopt, "second", mkstr("numeric"));
+		}
+	}else if(mode == 1){
+		if(hasd == 0){
+			setplain(nopt, "year", mkstr("numeric"));
+			setplain(nopt, "month", mkstr("numeric"));
+			setplain(nopt, "day", mkstr("numeric"));
+		}
+	}else{
+		if(hast == 0){
+			setplain(nopt, "hour", mkstr("numeric"));
+			setplain(nopt, "minute", mkstr("numeric"));
+			setplain(nopt, "second", mkstr("numeric"));
+		}
+	}
+	dfargs := array[2] of JsRead->V;
+	dfargs[0] = locv;
+	dfargs[1] = mkobj(nopt);
+	dfv := constructv(g, rr, mknative(N_DTF_CTOR), mkundef(), dfargs);
+	if(dfv.tag != JsRead->VOBJ || dfv.o.nkind != OK_PLAIN)
+		typethrow("DateTimeFormat constructor failed");
+	return intlformatdate(dfv.o, recv);
+}
+
+intldayperiod(h: int, style: string): string
+{
+	if(h == 12){
+		if(style == "narrow")
+			return "n";
+		return "noon";
+	}
+	if(h < 12)
+		return "in the morning";
+	if(h < 18)
+		return "in the afternoon";
+	if(h < 21)
+		return "in the evening";
+	return "at night";
+}
+
 intlformatdate(o: ref JsRead->Obj, dv: JsRead->V): string
 {
 	ms := 0.0;
@@ -21493,10 +21976,12 @@ intlformatdate(o: ref JsRead->Obj, dv: JsRead->V): string
 				dd.th * 3600 + dd.tmi * 60 + dd.ts) * 1000.0 +
 				real dd.tms;
 	}
-	else if(dv.tag == JsRead->VSTR)
-		ms = parseiso(dv.s);
 	else
 		ms = numval(toprim(curg, currr, dv, "number"));
+	if(isnanx(ms) || isinfx(ms))
+		errthrow(E_RANGE, "Invalid time value");
+	if(ms > 8640000000000000.0 || ms < -8640000000000000.0)
+		errthrow(E_RANGE, "Invalid time value");
 	if(!isnanx(ms) && !isinfx(ms)){
 		if(mt != nil){
 			if(ms >= 0.0)
@@ -21507,52 +21992,114 @@ intlformatdate(o: ref JsRead->Obj, dv: JsRead->V): string
 		if(ms == 0.0)
 			ms = 0.0;
 	}
+	tzexf := 1;
+	if(o.pval.tag == JsRead->VOBJ && o.pval.o != nil){
+		tev := getplain(o.pval.o, "@@tzExplicit");
+		if(tev.tag == JsRead->VBOOL)
+			tzexf = tev.b;
+	}
+	shiftzf := 1;
 	if(dv.tag == JsRead->VOBJ && dv.o.nkind == OK_PLAIN &&
-	   (dv.o.cls == TD_INSTANT || dv.o.cls == TD_ZDT)){
-		zone := intlstr(o, "timeZone", "");
-		if(zone == "" && dv.o.cls == TD_ZDT)
-			zone = dv.o.tstr;
-		if(zone == "")
-			zone = "UTC";
-		off := tzoffsetat(zone, big tdrfloor(ms / 1000.0));
+	   dv.o.cls >= TD_PDATE && dv.o.cls <= TD_ZDT &&
+	   dv.o.cls != TD_INSTANT && dv.o.cls != TD_ZDT)
+		shiftzf = 0;
+	if(shiftzf != 0){
+		zonef := intlstr(o, "timeZone", "");
+		if(dv.tag == JsRead->VOBJ && dv.o.nkind == OK_PLAIN &&
+		   dv.o.cls == TD_ZDT && (zonef == "" || tzexf == 0))
+			zonef = dv.o.tstr;
+		if(zonef == "")
+			zonef = "UTC";
+		off := tzoffsetat(zonef, big tdrfloor(ms / 1000.0));
 		ms = ms + real off * 1000.0;
 	}
 	(y, mo, d, h, mi, se, mm, wd) := intldateparts(ms);
+	nsmap := "";
+	if(o.pval.tag == JsRead->VOBJ && o.pval.o != nil){
+		nsmv := getplain(o.pval.o, "@@numberingSystem");
+		if(nsmv.tag == JsRead->VSTR)
+			nsmap = nsmv.s;
+	}
 	# styles
 	ds := intlstr(o, "dateStyle", "");
 	ts := intlstr(o, "timeStyle", "");
-	if(ds != ""){
+	tclass := -1;
+	if(dv.tag == JsRead->VOBJ && dv.o.nkind == OK_PLAIN)
+		tclass = dv.o.cls;
+	if(tclass == TD_PDATE || tclass == TD_PYM ||
+	   tclass == TD_PMD){
+		if(ds == "" && ts != "")
+			typethrow("no overlap between date and time style");
+		if(ds != "")
+			ts = "";
+	}else if(tclass == TD_PTIME){
+		if(ts == "" && ds != "")
+			typethrow("no overlap between date and time style");
+		if(ts != "")
+			ds = "";
+	}
+	if(ds != "" || ts != ""){
 		dpart := "";
-		if(ds == "full")
-			dpart = intlweekday(wd, "long") + ", " +
-				intlmonthname(mo, "long") + " " +
-				sys->sprint("%d", d) + ", " +
-				sys->sprint("%d", y);
-		else if(ds == "long")
-			dpart = intlmonthname(mo, "long") + " " +
-				sys->sprint("%d", d) + ", " +
-				sys->sprint("%d", y);
-		else if(ds == "medium")
-			dpart = intlmonthname(mo, "short") + " " +
-				sys->sprint("%d", d) + ", " +
-				sys->sprint("%d", y);
-		else
-			dpart = intlpad2(mo) + "/" + intlpad2(d) + "/" +
-				tdpad(y % 100, 2);
+		if(ds != ""){
+			if(ds == "full")
+				dpart = intlweekday(wd, "long") + ", " +
+					intlmonthname(mo, "long") + " " +
+					sys->sprint("%d", d) + ", " +
+					sys->sprint("%d", y);
+			else if(ds == "long")
+				dpart = intlmonthname(mo, "long") + " " +
+					sys->sprint("%d", d) + ", " +
+					sys->sprint("%d", y);
+			else if(ds == "medium")
+				dpart = intlmonthname(mo, "short") + " " +
+					sys->sprint("%d", d) + ", " +
+					sys->sprint("%d", y);
+			else
+				dpart = sys->sprint("%d/%d/%s", mo, d,
+					tdpad(y % 100, 2));
+		}
 		if(ts != ""){
-			h12s := h % 12;
-			if(h12s == 0) h12s = 12;
-			tpart := sys->sprint("%d", h12s) + ":" +
+			hcss := intlstr(o, "hourCycle", "");
+			use12s := 1;
+			if(hcss == "h23" || hcss == "h24")
+				use12s = 0;
+			hds: int;
+			if(use12s != 0){
+				hds = h % 12;
+				if(hcss != "h11" && hds == 0)
+					hds = 12;
+			}else{
+				hds = h;
+				if(hcss == "h24" && hds == 0)
+					hds = 24;
+			}
+			tpart := sys->sprint("%d", hds) + ":" +
 				intlpad2(mi);
 			if(ts != "short")
 				tpart += ":" + intlpad2(se);
-			if(h >= 12)
-				tpart += " PM";
-			else
-				tpart += " AM";
-			dpart += ", " + tpart;
+			if(use12s != 0){
+				if(h >= 12)
+					tpart += " PM";
+				else
+					tpart += " AM";
+			}
+			if((ts == "long" || ts == "full") &&
+			   !(tclass >= TD_PDATE && tclass <= TD_ZDT &&
+			     tclass != TD_DURATION &&
+			     tclass != TD_INSTANT && tclass != TD_ZDT)){
+				zones := intlstr(o, "timeZone", "UTC");
+				if(ts == "long")
+					tpart += " " +
+					  intltzdisplay("short", zones);
+				else
+					tpart += " " +
+					  intltzdisplay("long", zones);
+			}
+			if(dpart != "")
+				dpart += ", ";
+			dpart += tpart;
 		}
-		return dpart;
+		return intlnsmapdigits(nsmap, dpart);
 	}
 	ys := intlstr(o, "year", "");
 	mos := intlstr(o, "month", "");
@@ -21562,8 +22109,65 @@ intlformatdate(o: ref JsRead->Obj, dv: JsRead->V): string
 	mis := intlstr(o, "minute", "");
 	ses := intlstr(o, "second", "");
 	hasTime := hs != "" || mis != "" || ses != "";
+	dper := intlstr(o, "dayPeriod", "");
+	wds := intlstr(o, "weekday", "");
+	erav := intlstr(o, "era", "");
+	fsdv := -1;
+	fsdopt := intlopt(o, "fractionalSecondDigits");
+	if(fsdopt.tag == JsRead->VINT)
+		fsdv = fsdopt.b;
+	tzsup := 0;
+	if(tclass >= TD_PDATE && tclass <= TD_ZDT &&
+	   tclass != TD_DURATION){
+		hdo := ys != "" || mos != "" || das != "" ||
+			wds != "" || erav != "" || ds != "";
+		hto := hs != "" || mis != "" || ses != "" ||
+			dper != "" || fsdv >= 0 || ts != "";
+		if(tclass == TD_PDATE){
+			if(!hdo && hto)
+				typethrow("no overlap with PlainDate");
+			if(hdo){
+				hs = ""; mis = ""; ses = "";
+				dper = ""; fsdv = -1; ts = "";
+				tzsup = 1;
+			}
+		}else if(tclass == TD_PTIME){
+			if(!hto && (ys != "" || mos != "" || das != "" ||
+			   wds != "" || ds != ""))
+				typethrow("no overlap with PlainTime");
+			if(hto){
+				ys = ""; mos = ""; das = "";
+				wds = ""; erav = ""; ds = "";
+				tzsup = 1;
+			}else
+				erav = "";
+		}else if(tclass == TD_PYM){
+			if(ys == "" && mos == "" && erav == "" &&
+			   ds == "" && (das != "" || hs != "" ||
+			   mis != "" || ses != "" || dper != "" ||
+			   fsdv >= 0 || ts != ""))
+				typethrow("no overlap with PlainYearMonth");
+			das = ""; hs = ""; mis = ""; ses = "";
+			dper = ""; fsdv = -1; ts = ""; wds = "";
+			tzsup = 1;
+		}else if(tclass == TD_PMD){
+			if(mos == "" && das == "" && ds == "" &&
+			   (ys != "" || hs != "" ||
+			    mis != "" || ses != "" || dper != "" ||
+			    fsdv >= 0 || ts != ""))
+				typethrow("no overlap with PlainMonthDay");
+			ys = ""; erav = ""; hs = ""; mis = "";
+			ses = ""; dper = ""; fsdv = -1; ts = "";
+			wds = ""; tzsup = 1;
+		}else if(tclass == TD_DATETIME){
+			tzsup = 1;
+		}
+		hasDate = ys != "" || mos != "" || das != "";
+		hasTime = hs != "" || mis != "" || ses != "";
+	}
 	defzdt := 0;
-	if(!hasDate && !hasTime && ds == "" && ts == ""){
+	if(!hasDate && !hasTime && ds == "" && ts == "" &&
+	   dper == "" && fsdv < 0 && wds == ""){
 		tc := -1;
 		if(dv.tag == JsRead->VOBJ && dv.o.nkind == OK_PLAIN)
 			tc = dv.o.cls;
@@ -21596,48 +22200,115 @@ intlformatdate(o: ref JsRead->Obj, dv: JsRead->V): string
 	out := "";
 	if(hasDate){
 		if(mos == "long" || mos == "short" || mos == "narrow"){
-			out = intlmonthname(mo, mos) + " " +
-				sys->sprint("%d", d);
-			if(ys != "")
-				out += ", " + sys->sprint("%d", y);
-		}else{
-			mp := intlpad2(mo);
-			if(mos == "2-digit")
-				mp = intlpad2(mo);
-			else
-				mp = sys->sprint("%d", mo);
-			dp := sys->sprint("%d", d);
-			if(das == "2-digit")
-				dp = intlpad2(d);
-			yp := sys->sprint("%d", y);
-			out = mp;
+			out = intlmonthname(mo, mos);
 			if(das != "")
-				out += "/" + dp;
-			if(ys != "")
-				out += "/" + yp;
+				out += " " + sys->sprint("%d", d);
+			if(ys != ""){
+				if(ys == "2-digit")
+					out += ", " + tdpad(y % 100, 2);
+				else
+					out += ", " + sys->sprint("%d", y);
+			}
+		}else{
+			if(mos != ""){
+				if(mos == "2-digit")
+					out += intlpad2(mo);
+				else
+					out += sys->sprint("%d", mo);
+				if(das != "" || ys != "")
+					out += "/";
+			}
+			if(das != ""){
+				if(das == "2-digit")
+					out += intlpad2(d);
+				else
+					out += sys->sprint("%d", d);
+				if(ys != "")
+					out += "/";
+			}
+			if(ys != ""){
+				if(ys == "2-digit")
+					out += tdpad(y % 100, 2);
+				else
+					out += sys->sprint("%d", y);
+			}
 		}
 	}
-	if(hasTime){
-		h12 := h;
-		pm := "AM";
-		if(h >= 12) pm = "PM";
-		h12 = h % 12;
-		if(h12 == 0) h12 = 12;
-		t := "";
-		if(hs == "2-digit")
-			t = intlpad2(h12);
-		else
-			t = sys->sprint("%d", h12);
-		if(mis != "")
-			t += ":" + intlpad2(mi);
-		if(ses != "")
-			t += ":" + intlpad2(se);
-		t += " " + pm;
+	if(wds != ""){
+		wstr := intlweekday(wd, wds);
 		if(out != "")
-			out += ", ";
-		out += t;
+			out = wstr + ", " + out;
+		else
+			out = wstr;
+	}
+	if(hasTime || dper != "" || fsdv >= 0){
+		hcs := intlstr(o, "hourCycle", "");
+		use12 := 1;
+		if(hcs == "h23" || hcs == "h24")
+			use12 = 0;
+		t := "";
+		if(hs != "" || mis != "" || ses != ""){
+			if(hs != ""){
+				if(use12 != 0){
+					h12 := h % 12;
+					if(hcs != "h11" && h12 == 0)
+						h12 = 12;
+					if(hs == "2-digit")
+						t = intlpad2(h12);
+					else
+						t = sys->sprint("%d", h12);
+				}else{
+					h24 := h;
+					if(hcs == "h24" && h24 == 0)
+						h24 = 24;
+					if(hs == "2-digit")
+						t = intlpad2(h24);
+					else
+						t = sys->sprint("%d", h24);
+				}
+			}
+			if(mis != ""){
+				if(t != "")
+					t += ":";
+				t += intlpad2(mi);
+			}
+			if(ses != ""){
+				if(t != "")
+					t += ":";
+				t += intlpad2(se);
+			}
+			if(fsdv >= 0 && ses != ""){
+				ms3 := tdpad(mm, 3);
+				fsep := ".";
+				if(nsmap == "arab")
+					fsep = sys->sprint("%c", 1643);
+				t += fsep + ms3[0:fsdv];
+			}
+			if(dper != ""){
+				if(t != "")
+					t += " ";
+				t += intldayperiod(h, dper);
+			}else if(hs != "" && use12 != 0){
+				if(h >= 12)
+					t += " PM";
+				else
+					t += " AM";
+			}
+		}else if(dper != "")
+			t = intldayperiod(h, dper);
+		else if(fsdv >= 0){
+			ms3b := tdpad(mm, 3);
+			t = ms3b[0:fsdv];
+		}
+		if(t != ""){
+			if(out != "")
+				out += ", ";
+			out += t;
+		}
 	}
 	tzns := intlstr(o, "timeZoneName", "");
+	if(tzsup != 0)
+		tzns = "";
 	if(tzns == "" && defzdt != 0)
 		tzns = "short";
 	if(tzns != "" && intldvhaszone(dv) != 0){
@@ -21649,13 +22320,15 @@ intlformatdate(o: ref JsRead->Obj, dv: JsRead->V): string
 			out += ", ";
 		out += intltzdisplay(tzns, zone);
 	}
-	return out;
+	return intlnsmapdigits(nsmap, out);
 }
 
 intlpartsdate(o: ref JsRead->Obj, dv: JsRead->V): JsRead->V
 {
 	ms := 0.0;
-	if(dv.tag == JsRead->VOBJ && dv.o.nkind == OK_DATE)
+	if(dv.tag == JsRead->VUNDEF)
+		ms = nowms();
+	else if(dv.tag == JsRead->VOBJ && dv.o.nkind == OK_DATE)
 		ms = dv.o.dval;
 	else if(dv.tag == JsRead->VOBJ && dv.o.nkind == OK_PLAIN &&
 	   dv.o.cls >= TD_PDATE && dv.o.cls <= TD_ZDT &&
@@ -21678,10 +22351,12 @@ intlpartsdate(o: ref JsRead->Obj, dv: JsRead->V): JsRead->V
 				dd.th * 3600 + dd.tmi * 60 + dd.ts) * 1000.0 +
 				real dd.tms;
 	}
-	else if(dv.tag == JsRead->VSTR)
-		ms = parseiso(dv.s);
-	else if(dv.tag != JsRead->VOBJ)
+	else
 		ms = numval(toprim(curg, currr, dv, "number"));
+	if(isnanx(ms) || isinfx(ms))
+		errthrow(E_RANGE, "Invalid time value");
+	if(ms > 8640000000000000.0 || ms < -8640000000000000.0)
+		errthrow(E_RANGE, "Invalid time value");
 	if(!isnanx(ms) && !isinfx(ms)){
 		if(mt != nil){
 			if(ms >= 0.0)
@@ -21692,66 +22367,132 @@ intlpartsdate(o: ref JsRead->Obj, dv: JsRead->V): JsRead->V
 		if(ms == 0.0)
 			ms = 0.0;
 	}
+	tzexfp := 1;
+	if(o.pval.tag == JsRead->VOBJ && o.pval.o != nil){
+		tev := getplain(o.pval.o, "@@tzExplicit");
+		if(tev.tag == JsRead->VBOOL)
+			tzexfp = tev.b;
+	}
+	shiftzp := 1;
 	if(dv.tag == JsRead->VOBJ && dv.o.nkind == OK_PLAIN &&
-	   (dv.o.cls == TD_INSTANT || dv.o.cls == TD_ZDT)){
-		zone := intlstr(o, "timeZone", "");
-		if(zone == "" && dv.o.cls == TD_ZDT)
-			zone = dv.o.tstr;
-		if(zone == "")
-			zone = "UTC";
-		ms = ms + real tzoffsetat(zone,
+	   dv.o.cls >= TD_PDATE && dv.o.cls <= TD_ZDT &&
+	   dv.o.cls != TD_INSTANT && dv.o.cls != TD_ZDT)
+		shiftzp = 0;
+	if(shiftzp != 0){
+		zonep := intlstr(o, "timeZone", "");
+		if(dv.tag == JsRead->VOBJ && dv.o.nkind == OK_PLAIN &&
+		   dv.o.cls == TD_ZDT && (zonep == "" || tzexfp == 0))
+			zonep = dv.o.tstr;
+		if(zonep == "")
+			zonep = "UTC";
+		ms = ms + real tzoffsetat(zonep,
 			big tdrfloor(ms / 1000.0)) * 1000.0;
 	}
 	(y, mo, d, h, mi, se, mm, wd) := intldateparts(ms);
 	no := newlist();
+	nsmapp := "";
+	if(o.pval.tag == JsRead->VOBJ && o.pval.o != nil){
+		nsmvp := getplain(o.pval.o, "@@numberingSystem");
+		if(nsmvp.tag == JsRead->VSTR)
+			nsmapp = nsmvp.s;
+	}
 	ds := intlstr(o, "dateStyle", "");
 	ts := intlstr(o, "timeStyle", "");
-	if(ds != ""){
-		if(ds == "full")
-			intlpushpart(no, "weekday",
-				intlweekday(wd, "long"));
-		if(ds == "full" || ds == "long")
-			intlpushpart(no, "month",
-				intlmonthname(mo, "long"));
-		else if(ds == "medium")
-			intlpushpart(no, "month",
-				intlmonthname(mo, "short"));
-		else
-			intlpushpart(no, "month", sys->sprint("%d", mo));
-		if(ds == "full" || ds == "long" ||
-		   ds == "medium"){
+	ptclass := -1;
+	if(dv.tag == JsRead->VOBJ && dv.o.nkind == OK_PLAIN)
+		ptclass = dv.o.cls;
+	if(ptclass == TD_PDATE || ptclass == TD_PYM ||
+	   ptclass == TD_PMD){
+		if(ds == "" && ts != "")
+			typethrow("no overlap between date and time style");
+		if(ds != "")
+			ts = "";
+	}else if(ptclass == TD_PTIME){
+		if(ts == "" && ds != "")
+			typethrow("no overlap between date and time style");
+		if(ts != "")
+			ds = "";
+	}
+	if(ds != "" || ts != ""){
+		if(ds != ""){
 			if(ds == "full")
-				intlpushpart(no, "literal", ", ");
+				intlpushpart(no, "weekday",
+					intlweekday(wd, "long"));
+			if(ds == "full" || ds == "long")
+				intlpushpart(no, "month",
+					intlmonthname(mo, "long"));
+			else if(ds == "medium")
+				intlpushpart(no, "month",
+					intlmonthname(mo, "short"));
 			else
-				intlpushpart(no, "literal", " ");
-			intlpushpart(no, "day", sys->sprint("%d", d));
-			intlpushpart(no, "literal", ", ");
-			intlpushpart(no, "year", sys->sprint("%d", y));
-		}else{
-			intlpushpart(no, "literal", "/");
-			intlpushpart(no, "day", sys->sprint("%d", d));
-			intlpushpart(no, "literal", "/");
-			intlpushpart(no, "year",
-				tdpad(y % 100, 2));
+				intlpushpart(no, "month",
+					sys->sprint("%d", mo));
+			if(ds == "full" || ds == "long" ||
+			   ds == "medium"){
+				if(ds == "full")
+					intlpushpart(no, "literal", ", ");
+				else
+					intlpushpart(no, "literal", " ");
+				intlpushpart(no, "day",
+					sys->sprint("%d", d));
+				intlpushpart(no, "literal", ", ");
+				intlpushpart(no, "year",
+					sys->sprint("%d", y));
+			}else{
+				intlpushpart(no, "literal", "/");
+				intlpushpart(no, "day",
+					sys->sprint("%d", d));
+				intlpushpart(no, "literal", "/");
+				intlpushpart(no, "year",
+					tdpad(y % 100, 2));
+			}
 		}
 		if(ts != ""){
-			intlpushpart(no, "literal", ", ");
-			h12 := h % 12;
-			if(h12 == 0) h12 = 12;
-			intlpushpart(no, "hour",
-				sys->sprint("%d", h12));
+			if(ds != "")
+				intlpushpart(no, "literal", ", ");
+			hcss2 := intlstr(o, "hourCycle", "");
+			use12p := 1;
+			if(hcss2 == "h23" || hcss2 == "h24")
+				use12p = 0;
+			hdsp: int;
+			if(use12p != 0){
+				hdsp = h % 12;
+				if(hcss2 != "h11" && hdsp == 0)
+					hdsp = 12;
+			}else{
+				hdsp = h;
+				if(hcss2 == "h24" && hdsp == 0)
+					hdsp = 24;
+			}
+			intlpushpart(no, "hour", sys->sprint("%d", hdsp));
 			intlpushpart(no, "literal", ":");
 			intlpushpart(no, "minute", intlpad2(mi));
 			if(ts != "short"){
 				intlpushpart(no, "literal", ":");
 				intlpushpart(no, "second", intlpad2(se));
 			}
-			intlpushpart(no, "literal", " ");
-			dp := "AM";
-			if(h >= 12)
-				dp = "PM";
-			intlpushpart(no, "dayPeriod", dp);
+			if(use12p != 0){
+				intlpushpart(no, "literal", " ");
+				dp := "AM";
+				if(h >= 12)
+					dp = "PM";
+				intlpushpart(no, "dayPeriod", dp);
+			}
+			if((ts == "long" || ts == "full") &&
+			   !(ptclass >= TD_PDATE && ptclass <= TD_ZDT &&
+			     ptclass != TD_DURATION &&
+			     ptclass != TD_INSTANT && ptclass != TD_ZDT)){
+				zonesp := intlstr(o, "timeZone", "UTC");
+				intlpushpart(no, "literal", " ");
+				if(ts == "long")
+					intlpushpart(no, "timeZoneName",
+					  intltzdisplay("short", zonesp));
+				else
+					intlpushpart(no, "timeZoneName",
+					  intltzdisplay("long", zonesp));
+			}
 		}
+		intlnsparts(no, nsmapp);
 		return mkobj(no);
 	}
 	ys := intlstr(o, "year", "");
@@ -21760,8 +22501,63 @@ intlpartsdate(o: ref JsRead->Obj, dv: JsRead->V): JsRead->V
 	hs := intlstr(o, "hour", "");
 	mis := intlstr(o, "minute", "");
 	ses := intlstr(o, "second", "");
+	dperp := intlstr(o, "dayPeriod", "");
+	wds := intlstr(o, "weekday", "");
+	erav := intlstr(o, "era", "");
+	fsdvp := -1;
+	fsdoptp := intlopt(o, "fractionalSecondDigits");
+	if(fsdoptp.tag == JsRead->VINT)
+		fsdvp = fsdoptp.b;
+	tzsupp := 0;
+	if(ptclass >= TD_PDATE && ptclass <= TD_ZDT &&
+	   ptclass != TD_DURATION){
+		hdo := ys != "" || mos != "" || das != "" ||
+			wds != "" || erav != "" || ds != "";
+		hto := hs != "" || mis != "" || ses != "" ||
+			dperp != "" || fsdvp >= 0 || ts != "";
+		if(ptclass == TD_PDATE){
+			if(!hdo && hto)
+				typethrow("no overlap with PlainDate");
+			if(hdo){
+				hs = ""; mis = ""; ses = "";
+				dperp = ""; fsdvp = -1; ts = "";
+				tzsupp = 1;
+			}
+		}else if(ptclass == TD_PTIME){
+			if(!hto && (ys != "" || mos != "" || das != "" ||
+			   wds != "" || ds != ""))
+				typethrow("no overlap with PlainTime");
+			if(hto){
+				ys = ""; mos = ""; das = "";
+				wds = ""; erav = ""; ds = "";
+				tzsupp = 1;
+			}else
+				erav = "";
+		}else if(ptclass == TD_PYM){
+			if(ys == "" && mos == "" && erav == "" &&
+			   ds == "" && (das != "" || hs != "" ||
+			   mis != "" || ses != "" || dperp != "" ||
+			   fsdvp >= 0 || ts != ""))
+				typethrow("no overlap with PlainYearMonth");
+			das = ""; hs = ""; mis = ""; ses = "";
+			dperp = ""; fsdvp = -1; ts = ""; wds = "";
+			tzsupp = 1;
+		}else if(ptclass == TD_PMD){
+			if(mos == "" && das == "" && ds == "" &&
+			   (ys != "" || hs != "" ||
+			    mis != "" || ses != "" || dperp != "" ||
+			    fsdvp >= 0 || ts != ""))
+				typethrow("no overlap with PlainMonthDay");
+			ys = ""; erav = ""; hs = ""; mis = "";
+			ses = ""; dperp = ""; fsdvp = -1; ts = "";
+			wds = ""; tzsupp = 1;
+		}else if(ptclass == TD_DATETIME){
+			tzsupp = 1;
+		}
+	}
 	if(ys == "" && mos == "" && das == "" && hs == "" &&
-	   mis == "" && ses == ""){
+	   mis == "" && ses == "" && dperp == "" && fsdvp < 0 &&
+	   wds == ""){
 		tc := -1;
 		if(dv.tag == JsRead->VOBJ && dv.o.nkind == OK_PLAIN)
 			tc = dv.o.cls;
@@ -21782,60 +22578,137 @@ intlpartsdate(o: ref JsRead->Obj, dv: JsRead->V): JsRead->V
 	}
 	hasdate := ys != "" || mos != "" || das != "";
 	hastime := hs != "" || mis != "" || ses != "";
+	if(erav != "" && hasdate){
+		intlpushpart(no, "era", "AD");
+		intlpushpart(no, "literal", " ");
+	}
+	if(wds != ""){
+		intlpushpart(no, "weekday", intlweekday(wd, wds));
+		if(hasdate || hastime)
+			intlpushpart(no, "literal", ", ");
+	}
 	if(mos != ""){
-		if(mos == "long" || mos == "short" || mos == "narrow")
-			intlpushpart(no, "month", intlmonthname(mo, mos));
-		else
-			intlpushpart(no, "month", sys->sprint("%d", mo));
-		if(das != "")
-			intlpushpart(no, "literal", "/");
+		if(mos == "long" || mos == "short" || mos == "narrow"){
+			intlpushpart(no, "month",
+				intlmonthname(mo, mos));
+			if(das != "")
+				intlpushpart(no, "literal", " ");
+		}else{
+			if(mos == "2-digit")
+				intlpushpart(no, "month",
+					intlpad2(mo));
+			else
+				intlpushpart(no, "month",
+					sys->sprint("%d", mo));
+			if(das != "" || ys != "")
+				intlpushpart(no, "literal", "/");
+		}
 	}
 	if(das != ""){
 		if(das == "2-digit")
 			intlpushpart(no, "day", intlpad2(d));
 		else
 			intlpushpart(no, "day", sys->sprint("%d", d));
-		if(ys != "")
-			intlpushpart(no, "literal", "/");
-	}
+		if(ys != ""){
+			yrsep := "/";
+			if(mos == "long" || mos == "short" ||
+			   mos == "narrow")
+				yrsep = ", ";
+			intlpushpart(no, "literal", yrsep);
+		}
+	}else if(ys != "" && (mos == "long" || mos == "short" ||
+	   mos == "narrow"))
+		intlpushpart(no, "literal", ", ");
 	if(ys != ""){
 		if(ys == "2-digit")
-			intlpushpart(no, "year", intlpad2(y % 100));
+			intlpushpart(no, "year", tdpad(y % 100, 2));
 		else
 			intlpushpart(no, "year", sys->sprint("%d", y));
 	}
-	if(hastime){
-		if(hasdate)
-			intlpushpart(no, "literal", ", ");
-		h12 := h % 12;
-		if(h12 == 0) h12 = 12;
-		if(hs == "2-digit")
-			intlpushpart(no, "hour", intlpad2(h12));
-		else
-			intlpushpart(no, "hour", sys->sprint("%d", h12));
-		if(mis != ""){
-			intlpushpart(no, "literal", ":");
-			intlpushpart(no, "minute", intlpad2(mi));
+	if(hastime || dperp != "" || fsdvp >= 0){
+		hcs := intlstr(o, "hourCycle", "");
+		use12 := 1;
+		if(hcs == "h23" || hcs == "h24")
+			use12 = 0;
+		if(!hastime && dperp != ""){
+			intlpushpart(no, "dayPeriod",
+				intldayperiod(h, dperp));
+		}else{
+			firstp := 1;
+			if(hs != ""){
+				if(use12 != 0){
+					h12 := h % 12;
+					if(hcs != "h11" && h12 == 0)
+						h12 = 12;
+					if(hs == "2-digit")
+						intlpushpart(no, "hour",
+							intlpad2(h12));
+					else
+						intlpushpart(no, "hour",
+							sys->sprint("%d", h12));
+				}else{
+					h24 := h;
+					if(hcs == "h24" && h24 == 0)
+						h24 = 24;
+					if(hs == "2-digit")
+						intlpushpart(no, "hour",
+							intlpad2(h24));
+					else
+						intlpushpart(no, "hour",
+							sys->sprint("%d", h24));
+				}
+				firstp = 0;
+			}
+			if(mis != ""){
+				if(firstp == 0)
+					intlpushpart(no, "literal", ":");
+				intlpushpart(no, "minute", intlpad2(mi));
+				firstp = 0;
+			}
+			if(ses != ""){
+				if(firstp == 0)
+					intlpushpart(no, "literal", ":");
+				intlpushpart(no, "second", intlpad2(se));
+				firstp = 0;
+			}
+			if(fsdvp >= 0 && ses != ""){
+				fsepp := ".";
+				if(nsmapp == "arab")
+					fsepp = sys->sprint("%c", 1643);
+				intlpushpart(no, "literal", fsepp);
+				ms3p := tdpad(mm, 3);
+				intlpushpart(no, "fractionalSecond",
+					ms3p[0:fsdvp]);
+				firstp = 0;
+			}
+			if(dperp != ""){
+				if(firstp == 0)
+					intlpushpart(no, "literal", " ");
+				intlpushpart(no, "dayPeriod",
+					intldayperiod(h, dperp));
+			}else if(hs != "" && use12 != 0){
+				intlpushpart(no, "literal", " ");
+				dp2 := "AM";
+				if(h >= 12)
+					dp2 = "PM";
+				intlpushpart(no, "dayPeriod", dp2);
+			}
 		}
-		if(ses != ""){
-			intlpushpart(no, "literal", ":");
-			intlpushpart(no, "second", intlpad2(se));
-		}
-		intlpushpart(no, "literal", " ");
-		dp2 := "AM";
-		if(h >= 12)
-			dp2 = "PM";
-		intlpushpart(no, "dayPeriod", dp2);
 	}
 	tznp := intlstr(o, "timeZoneName", "");
+	if(tzsupp != 0)
+		tznp = "";
 	if(tznp != "" && intldvhaszone(dv) != 0){
 		zone2 := intlstr(o, "timeZone", "");
 		if(zone2 == "" && dv.tag == JsRead->VOBJ &&
 		   dv.o.nkind == OK_PLAIN && dv.o.cls == TD_ZDT)
 			zone2 = dv.o.tstr;
+		if(no.nelem > 0)
+			intlpushpart(no, "literal", ", ");
 		intlpushpart(no, "timeZoneName",
 			intltzdisplay(tznp, zone2));
 	}
+	intlnsparts(no, nsmapp);
 	return mkobj(no);
 }
 
@@ -21849,30 +22722,102 @@ intlpushpart(o: ref JsRead->Obj, typ: string, val: string)
 	listpush(o, mkobj(p));
 }
 
+intlchkdtfv(v: JsRead->V)
+{
+	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_PLAIN &&
+	   v.o.cls == TD_ZDT)
+		typethrow("Temporal.ZonedDateTime is not supported by DateTimeFormat");
+}
+
+intltemporalcls(v: JsRead->V): int
+{
+	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_PLAIN &&
+	   v.o.cls >= TD_PDATE && v.o.cls <= TD_ZDT &&
+	   v.o.cls != TD_DURATION)
+		return v.o.cls;
+	return 0;
+}
+
+intlnsparts(o: ref JsRead->Obj, ns: string)
+{
+	if(ns == "" || ns == "latn")
+		return;
+	for(npai := 0; npai < o.nelem; npai++){
+		npap := o.elems[npai];
+		if(npap.tag == JsRead->VOBJ &&
+		   hasplain(npap.o, "value")){
+			npav := getplain(npap.o, "value");
+			if(npav.tag == JsRead->VSTR)
+				setplain(npap.o, "value",
+					mkstr(intlnsmapdigits(ns,
+						npav.s)));
+		}
+	}
+}
+
 intlresolved(o: ref JsRead->Obj): JsRead->V
 {
 	r := ref JsRead->Obj;
 	r.nkind = OK_PLAIN;
 	setplain(r, "locale", mkstr(o.tstr));
 	if(o.cls == IN_DTF){
-		setplain(r, "calendar", mkstr("gregory"));
-		setplain(r, "numberingSystem", mkstr("latn"));
-		setplain(r, "timeZone", mkstr(intlstr(o, "timeZone", "UTC")));
-		ps := array[6] of {"year", "month", "day", "hour", "minute", "second"};
-		for(i := 0; i < 6; i++){
-			v := intlopt(o, ps[i]);
-			if(v.tag == JsRead->VUNDEF && i > 2)
-				continue;
-			if(v.tag == JsRead->VUNDEF)
-				v = mkstr("numeric");
-			setplain(r, ps[i], v);
+		dno := o.pval.o;
+		dcal := "gregory";
+		dcv := getplain(dno, "@@calendar");
+		if(dcv.tag == JsRead->VSTR)
+			dcal = dcv.s;
+		dns := "latn";
+		dnv := getplain(dno, "@@numberingSystem");
+		if(dnv.tag == JsRead->VSTR)
+			dns = dnv.s;
+		dtz := "UTC";
+		dtv := getplain(dno, "@@timeZone");
+		if(dtv.tag == JsRead->VSTR)
+			dtz = dtv.s;
+		setplain(r, "calendar", mkstr(dcal));
+		setplain(r, "numberingSystem", mkstr(dns));
+		setplain(r, "timeZone", mkstr(dtz));
+		dhv := getplain(dno, "@@hasHour");
+		if(truthy(dhv)){
+			dhcv := getplain(dno, "@@hourCycle");
+			dhcs := "h12";
+			if(dhcv.tag == JsRead->VSTR)
+				dhcs = dhcv.s;
+			setplain(r, "hourCycle", mkstr(dhcs));
+			dh12 := getplain(dno, "@@hour12");
+			setplain(r, "hour12", mkbool(truthy(dh12)));
 		}
-		ds := intlopt(o, "dateStyle");
-		if(ds.tag != JsRead->VUNDEF) setplain(r, "dateStyle", ds);
-		ts := intlopt(o, "timeStyle");
-		if(ts.tag != JsRead->VUNDEF) setplain(r, "timeStyle", ts);
-		setplain(r, "hourCycle", mkstr(intlstr(o, "hourCycle", "h12")));
-		setplain(r, "hour12", mkbool(1));
+		ddsp := intlstr(o, "dateStyle", "");
+		dtsp := intlstr(o, "timeStyle", "");
+		if(ddsp != "" || dtsp != ""){
+			if(ddsp != "")
+				setplain(r, "dateStyle", mkstr(ddsp));
+			if(dtsp != "")
+				setplain(r, "timeStyle", mkstr(dtsp));
+		}else{
+			dpnames := array[11] of {"weekday", "era",
+				"year", "month", "day", "dayPeriod",
+				"hour", "minute", "second",
+				"fractionalSecondDigits", "timeZoneName"};
+			dan := 0;
+			for(ddi := 0; ddi < 11; ddi++)
+				if(intlopt(o, dpnames[ddi]).tag !=
+				   JsRead->VUNDEF)
+					dan = 1;
+			if(dan == 0){
+				setplain(r, "year", mkstr("numeric"));
+				setplain(r, "month", mkstr("numeric"));
+				setplain(r, "day", mkstr("numeric"));
+			}else{
+				for(ddi = 0; ddi < 11; ddi++){
+					dppv := intlopt(o,
+						dpnames[ddi]);
+					if(dppv.tag != JsRead->VUNDEF)
+						setplain(r,
+						  dpnames[ddi], dppv);
+				}
+			}
+		}
 	}else if(o.cls == IN_NF){
 		style := intlstr(o, "style", "decimal");
 		setplain(r, "numberingSystem",
@@ -27293,29 +28238,92 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				intlthis(recv, IN_NF);
 				return bindfn(mknative(N_NF_FORMAT), recv);
 			}
-			if(id == N_DTF_FORMAT)
-				return mkstr(intlformatdate(intlthis(recv, IN_DTF), argat(argv, 0)));
+			if(id == N_DTF_FORMAT){
+				dfo := intlthis(recv, IN_DTF);
+				dfav := argat(argv, 0);
+				intlchkdtfv(dfav);
+				return mkstr(intlformatdate(dfo, dfav));
+			}
 			if(id == N_NF_FORMAT)
 				return intlpartsnum(intlthis(recv, IN_NF), argat(argv, 0));
 			if(id == N_DTF_PARTS){
-				o := intlthis(recv, IN_DTF);
-				return intlpartsdate(o, argat(argv, 0));
+				dfo2 := intlthis(recv, IN_DTF);
+				dfav2 := argat(argv, 0);
+				intlchkdtfv(dfav2);
+				return intlpartsdate(dfo2, dfav2);
 			}
 			if(id == N_NF_PARTS){
 				o := intlthis(recv, IN_NF);
 				return mkobj(intlnumformatparts(o, argat(argv, 0)));
 			}
 			if(id == N_DTF_RANGE || id == N_DTF_RANGEPARTS){
-				o := intlthis(recv, IN_DTF);
-				a := intlformatdate(o, argat(argv, 0));
-				b := intlformatdate(o, argat(argv, 1));
+				rngo := intlthis(recv, IN_DTF);
+				rnga := argat(argv, 0);
+				rngb := argat(argv, 1);
+				if(rnga.tag == JsRead->VUNDEF ||
+				   rngb.tag == JsRead->VUNDEF)
+					typethrow("startDate or endDate is undefined");
+				rngca := intltemporalcls(rnga);
+				rngcb := intltemporalcls(rngb);
+				rnga2 := rnga;
+				rngb2 := rngb;
+				if(rngca == 0)
+					rnga2 = mkreal(numval(toprim(g,
+						rr, rnga, "number")));
+				if(rngcb == 0)
+					rngb2 = mkreal(numval(toprim(g,
+						rr, rngb, "number")));
+				if(rngca != 0 || rngcb != 0){
+					if(rngca != rngcb)
+						typethrow("different Temporal types");
+					intlchkdtfv(rnga2);
+					intlchkdtfv(rngb2);
+				}
+				rngsa := intlformatdate(rngo, rnga2);
+				rngsb := intlformatdate(rngo, rngb2);
+				rngi := 0;
+				rngprt: JsRead->V;
+				if(rngsa == rngsb){
+					if(id == N_DTF_RANGE)
+						return mkstr(rngsa);
+					rngps := intlpartsdate(rngo, rnga2);
+					for(rngi = 0; rngi < rngps.o.nelem;
+					    rngi++){
+						rngprt = rngps.o.elems[rngi];
+						if(rngprt.tag == JsRead->VOBJ)
+							setplain(rngprt.o,
+								"source",
+								mkstr("shared"));
+					}
+					return rngps;
+				}
 				if(id == N_DTF_RANGE)
-					return mkstr(a + " – " + b);
-				no := newlist();
-				intlpushpart(no, "startRange", a);
-				intlpushpart(no, "shared", " – ");
-				intlpushpart(no, "endRange", b);
-				return mkobj(no);
+					return mkstr(rngsa + " – " + rngsb);
+				rngno := newlist();
+				rngpa := intlpartsdate(rngo, rnga2);
+				for(rngi = 0; rngi < rngpa.o.nelem;
+				    rngi++){
+					rngprt = rngpa.o.elems[rngi];
+					if(rngprt.tag == JsRead->VOBJ)
+						setplain(rngprt.o, "source",
+							mkstr("startRange"));
+					listpush(rngno, rngprt);
+				}
+				intlpushpart(rngno, "literal", " – ");
+				rngsh := rngno.elems[rngno.nelem - 1];
+				if(rngsh.tag == JsRead->VOBJ)
+					setplain(rngsh.o, "source",
+						mkstr("shared"));
+				rngpb := intlpartsdate(rngo, rngb2);
+				for(rngi = 0; rngi < rngpb.o.nelem;
+				    rngi++){
+					rngprt = rngpb.o.elems[rngi];
+					if(rngprt.tag == JsRead->VOBJ)
+						setplain(rngprt.o, "source",
+							mkstr("endRange"));
+					listpush(rngno, rngprt);
+				}
+				return mkobj(rngno);
 			}
 			if(id == N_NF_RANGE || id == N_NF_RANGEPARTS){
 				o := intlthis(recv, IN_NF);
@@ -33235,6 +34243,13 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			typethrow("this is not a Date object");
 		return mkreal(recv.o.dval);
 	}
+	if(id == N_DATE_LOCALEDATE || id == N_DATE_LOCALETIME){
+		if(recv.tag != JsRead->VOBJ || recv.o.nkind != OK_DATE)
+			typethrow("this is not a Date object");
+		if(id == N_DATE_LOCALEDATE)
+			return mkstr(datelocalestr(g, rr, recv, argv, 1));
+		return mkstr(datelocalestr(g, rr, recv, argv, 2));
+	}
 	if(id >= N_DATE_TZOFF && id <= N_DATE_LOCALESTR){
 		if(recv.tag != JsRead->VOBJ || recv.o.nkind != OK_DATE)
 			typethrow("this is not a Date object");
@@ -33272,9 +34287,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					"%02d:%02d:%02d GMT+0000 (Coordinated Universal Time)",
 					h, mi, sec));
 			if(id == N_DATE_LOCALESTR)
-				return mkstr(sys->sprint(
-					"%s %s %02d %s %02d:%02d:%02d GMT+0000 (Coordinated Universal Time)",
-					dy[wd], dm[mo - 1], d, dyear(y), h, mi, sec));
+				return mkstr(datelocalestr(g, rr, recv,
+					argv, 0));
 			return mkstr(sys->sprint("%s, %02d %s %s %02d:%02d:%02d GMT",
 				dy[wd], d, dm[mo - 1], dyear(y), h, mi, sec));
 		}
@@ -43367,7 +44381,11 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			val := popv(fr);
 			if(trace)
 				sys->print("dfield %s top tag %d\n", nm, topv(fr).tag);
-			setprop(topv(fr), nm, val);
+			if(nm != "__proto__" && topv(fr).tag == JsRead->VOBJ &&
+			   topv(fr).o.nkind == OK_PLAIN)
+				setplain(topv(fr).o, nm, val);
+			else
+				setprop(topv(fr), nm, val);
 		K_ARRAY_FROM =>
 			argc := op16(fr.f.code, fr.pc);
 			fr.pc += 2;
@@ -45899,8 +46917,12 @@ if(root.tag != JsRead->VFUNC){
 	}
 	setplain(intlpro[9], "getWeekInfo", mknative(N_LOCALE_GETWEEK));
 	setplain(intlpro[9], "@@toStringTag", mkstr("Intl.Locale"));
-	for(ii = 0; ii < 10; ii++)
+	for(ii = 0; ii < 10; ii++){
+		if(hasplain(intlpro[ii], "@@toStringTag"))
+			pfset(intlpro[ii], "@@toStringTag",
+				P_NONENUM | P_NONWRITE, 1);
 		namifyproto(intlpro[ii]);
+	}
 	intlns = ref JsRead->Obj;
 	intlns.nkind = OK_PLAIN;
 	setplain(intlns, "getCanonicalLocales", mkn(N_INTL_GETCANON, "getCanonicalLocales"));
@@ -46819,8 +47841,8 @@ if(root.tag != JsRead->VFUNC){
 	setplain(dateproto, "toTimeString", mkn(N_DATE_TIMESTR, "toTimeString"));
 	setplain(dateproto, "toJSON", mkn(N_DATE_TOJSON, "toJSON"));
 	pfset(dateproto, "toJSON", P_NONENUM, 1);
-	setplain(dateproto, "toLocaleDateString", mkn(N_DATE_LOCALESTR, "toLocaleDateString"));
-	setplain(dateproto, "toLocaleTimeString", mkn(N_DATE_LOCALESTR, "toLocaleTimeString"));
+	setplain(dateproto, "toLocaleDateString", mkn(N_DATE_LOCALEDATE, "toLocaleDateString"));
+	setplain(dateproto, "toLocaleTimeString", mkn(N_DATE_LOCALETIME, "toLocaleTimeString"));
 	setplain(dateproto, "@@toPrimitive",
 		mkn(N_DATE_TOPRIM, "[Symbol.toPrimitive]"));
 	setplain(dateproto, "constructor", mkn(N_DATE_CTOR, "constructor"));
