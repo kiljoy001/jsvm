@@ -1856,11 +1856,18 @@ setplain(o: ref JsRead->Obj, name: string, val: JsRead->V)
 			o.props[i].val = val;
 			return;
 		}
-	np := array[o.nprop + 1] of JsRead->Prop;
-	for(i = 0; i < o.nprop; i++)
-		np[i] = o.props[i];
-	np[o.nprop] = JsRead->Prop(name, val, 0);
-	o.props = np;
+	# the property array is grown geometrically: len o.props is the
+	# capacity, o.nprop the number of live entries
+	if(o.nprop >= len o.props){
+		nn := len o.props * 2;
+		if(nn < 8)
+			nn = 8;
+		np := array[nn] of JsRead->Prop;
+		for(i = 0; i < o.nprop; i++)
+			np[i] = o.props[i];
+		o.props = np;
+	}
+	o.props[o.nprop] = JsRead->Prop(name, val, 0);
 	o.nprop++;
 }
 
@@ -1914,6 +1921,28 @@ elemprop(name: string): int
 	if(len name <= len ELEMKEY || name[0:len ELEMKEY] != ELEMKEY)
 		return -1;
 	return arrayname(name[len ELEMKEY:]);
+}
+
+# mark [lo, hi) as holes in one bulk append (sparse arrays)
+addhole(o: ref JsRead->Obj, lo: int, hi: int)
+{
+	cnt := hi - lo;
+	if(cnt <= 0)
+		return;
+	need := o.nprop + cnt;
+	if(need > len o.props){
+		nn := len o.props * 2;
+		if(nn < need)
+			nn = need;
+		np := array[nn] of JsRead->Prop;
+		for(i := 0; i < o.nprop; i++)
+			np[i] = o.props[i];
+		o.props = np;
+	}
+	for(j := lo; j < hi; j++){
+		o.props[o.nprop] = JsRead->Prop(holekey(j), mkbool(1), 0);
+		o.nprop++;
+	}
 }
 
 grow_elems(o: ref JsRead->Obj, n: int)
@@ -4558,8 +4587,7 @@ setprop(v: JsRead->V, name: string, val: JsRead->V)
 					typethrow("cannot delete a non-configurable element");
 				}
 			}else{
-				for(j9b := o.nelem; j9b < n; j9b++)
-					setplain(o, holekey(j9b), mkbool(1));
+				addhole(o, o.nelem, n);
 				ensure_len(o, n);
 			}
 			setplain(o, "@@length", mkint(o.nelem));
@@ -4604,8 +4632,7 @@ setprop(v: JsRead->V, name: string, val: JsRead->V)
 						o.takind, val);
 				return;
 			}
-			for(j9c := o.nelem; j9c < ni; j9c++)
-				setplain(o, holekey(j9c), mkbool(1));
+			addhole(o, o.nelem, ni);
 			ensure_len(o, ni + 1);
 			o.elems[ni] = val;
 			if(o.takind != 0){
@@ -33959,6 +33986,31 @@ arrspeciescheck(origv: JsRead->V)
 cset(tgt: JsRead->V, k: int, val: JsRead->V)
 {
 	# CreateDataPropertyOrThrow: define a configurable data property
+	if(tgt.tag == JsRead->VOBJ && tgt.o.nkind == OK_LIST &&
+	   tgt.o.takind == 0){
+		# ordinary arrays: write the element slot directly. Going
+		# through the generic define path appends one plain property
+		# per index, which is quadratic for large results.
+		ek := elemkey(k);
+		if(hasplain(tgt.o, ek)){
+			if((pfget(tgt.o, ek) & P_NONCONF) != 0){
+				# fixed element: let the define path throw
+			}else{
+				# an explicitly defined element is replaced by a
+				# plain data property
+				delprop(tgt, mkstr(ek));
+				ensure_len(tgt.o, k + 1);
+				tgt.o.elems[k] = val;
+				delprop(tgt, mkstr(holekey(k)));
+				return;
+			}
+		}else{
+			ensure_len(tgt.o, k + 1);
+			tgt.o.elems[k] = val;
+			delprop(tgt, mkstr(holekey(k)));
+			return;
+		}
+	}
 	if(tgt.tag == JsRead->VOBJ){
 		dd := ref JsRead->Obj;
 		dd.nkind = OK_PLAIN;
