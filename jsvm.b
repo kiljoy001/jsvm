@@ -377,6 +377,7 @@ striterproto: ref JsRead->Obj;
 wfvp: ref JsRead->Obj;
 genproto: ref JsRead->Obj;
 genfnproto: ref JsRead->Obj;
+asyncfnproto: ref JsRead->Obj;
 rxsip: ref JsRead->Obj;
 taproto: ref JsRead->Obj;
 taprotos: array of ref JsRead->Obj;
@@ -3025,6 +3026,14 @@ getprop(v: JsRead->V, name: string): JsRead->V
 		return getprop(v.o.pval, name);
 	}
 	if(v.tag == JsRead->VFUNC){
+		# a generator or async function looks up its own
+		# %GeneratorFunction.prototype% / %AsyncFunction.prototype% first
+		fpv := vprotoof(v);
+		if(fpv != nil && fpv != funcproto && name != "prototype"){
+			ga := getplain(fpv, name);
+			if(ga.tag != JsRead->VUNDEF)
+				return ga;
+		}
 		pv := getfprop(v.f, name);
 		if(pv.tag == JsRead->VOBJ && pv.o.nkind == OK_ACCESSOR){
 			gv := pv.o.gfn;
@@ -19661,11 +19670,6 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 	}
 	if(id == N_OBJ_TOSTRING){
 		tag := "Object";
-		if(recv.tag == JsRead->VOBJ && (recv.o == funcproto ||
-		   recv.o.nkind == OK_BOUND))
-			return mkstr("[object Function]");
-		if(recv.tag == JsRead->VFUNC || recv.tag == VNATIVE)
-			return mkstr("[object Function]");
 		case recv.tag {
 		JsRead->VUNDEF => tag = "Undefined";
 		JsRead->VNULL => tag = "Null";
@@ -19711,39 +19715,37 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				else if(pv.tag == JsRead->VOBJ &&
 				   pv.o.nkind == OK_LIST)
 					tag = "Array";
-				else{
-					tt := getprop(recv, "@@toStringTag");
-					if(tt.tag == JsRead->VSTR)
-						return mkstr("[object " + tt.s + "]");
+				else
 					tag = "Object";
-				}
 			OK_PLAIN =>
 				if(hasplain(recv.o, "@@err"))
 					tag = "Error";
-				tt := getprop(recv, "@@toStringTag");
-				if(tt.tag == JsRead->VSTR)
-					return mkstr("[object " + tt.s + "]");
-				if(!hasplain(recv.o, "@@err"))
-					tag = "Object";
-			OK_ITER =>
-				tti := getprop(recv, "@@toStringTag");
-				if(tti.tag == JsRead->VSTR)
-					return mkstr("[object " + tti.s + "]");
-				tag = "Object";
-			OK_DATE => tag = "Date";
-			OK_SYMBOL => tag = "Symbol";
-			OK_DVIEW => tag = "DataView";
-			OK_GEN =>
-				if(recv.o.tstr == "async")
-					tag = "AsyncGenerator";
 				else
-					tag = "Generator";
-			OK_PROMISE => tag = "Promise";
-			OK_MAP => tag = "Map";
-			OK_SET => tag = "Set";
+					tag = "Object";
+			OK_ITER => tag = "Object";
+			OK_DATE => tag = "Date";
+			OK_SYMBOL => tag = "Object";
+			OK_DVIEW => tag = "Object";
+			OK_GEN => tag = "Object";
+			OK_PROMISE => tag = "Object";
+			OK_MAP => tag = "Object";
+			OK_SET => tag = "Object";
 			OK_RESP => tag = "Object";
 			* => tag = "Object";
 			}
+		}
+		# a function object is a function whatever its [[Prototype]] chain
+		if(recv.tag == JsRead->VFUNC || recv.tag == VNATIVE)
+			tag = "Function";
+		if(recv.tag == JsRead->VOBJ && (recv.o == funcproto ||
+		   recv.o.nkind == OK_BOUND))
+			tag = "Function";
+		# @@toStringTag wins when it is a string (20.1.3.6 step 15-16)
+		if(recv.tag == JsRead->VOBJ || recv.tag == JsRead->VFUNC ||
+		   recv.tag == VNATIVE){
+			tt := getprop(recv, "@@toStringTag");
+			if(tt.tag == JsRead->VSTR)
+				return mkstr("[object " + tt.s + "]");
 		}
 		return mkstr("[object " + tag + "]");
 	}
@@ -25534,6 +25536,12 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				if(sv9.tag == JsRead->VFUNC ||
 				   sv9.tag == VNATIVE)
 					return sv9;
+				if(isgen(ov.f) && !isasync(ov.f) &&
+				   genfnproto != nil)
+					return mkobj(genfnproto);
+				if(isasync(ov.f) && !isgen(ov.f) &&
+				   asyncfnproto != nil)
+					return mkobj(asyncfnproto);
 				if(isgen(ov.f) && isasync(ov.f) &&
 				   agfproto != nil)
 					return mkobj(agfproto);
@@ -28755,6 +28763,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					if(isgen(ov.f) && !isasync(ov.f) &&
 					   genfnproto != nil)
 						return mkobj(genfnproto);
+					if(isasync(ov.f) && !isgen(ov.f) &&
+					   asyncfnproto != nil)
+						return mkobj(asyncfnproto);
 					svg2 := getfprop(ov.f, "@@super");
 					if(svg2.tag == JsRead->VFUNC ||
 					   svg2.tag == VNATIVE)
@@ -33276,6 +33287,9 @@ vprotoof(v: JsRead->V): ref JsRead->Obj
 	if(v.tag == JsRead->VFUNC && isgen(v.f) && !isasync(v.f) &&
 	   genfnproto != nil)
 		return genfnproto;
+	if(v.tag == JsRead->VFUNC && isasync(v.f) && !isgen(v.f) &&
+	   asyncfnproto != nil)
+		return asyncfnproto;
 	if(v.tag == JsRead->VFUNC){
 		sv := getfprop(v.f, "@@super");
 		if(sv.tag == JsRead->VOBJ)
@@ -39799,6 +39813,14 @@ if(root.tag != JsRead->VFUNC){
 	setplain(genfnproto, "prototype", mkobj(genproto));
 	setplain(genfnproto, "constructor", genctor);
 	setplain(genproto, "constructor", genfp);
+	setplain(genfnproto, "@@toStringTag", mkstr("GeneratorFunction"));
+	pfset(genfnproto, "@@toStringTag", P_NONENUM | P_NONWRITE, 1);
+	asyncfnproto = ref JsRead->Obj;
+	asyncfnproto.nkind = OK_PLAIN;
+	if(funcproto != nil)
+		asyncfnproto.proto = funcproto;
+	setplain(asyncfnproto, "@@toStringTag", mkstr("AsyncFunction"));
+	pfset(asyncfnproto, "@@toStringTag", P_NONENUM | P_NONWRITE, 1);
 	setg(g, "GeneratorFunction", genctor);
 	if(rxsip != nil)
 		rxsip.proto = iterproto;
@@ -40501,11 +40523,14 @@ if(root.tag != JsRead->VFUNC){
 
 		symproto = ref JsRead->Obj;
 	symproto.nkind = OK_PLAIN;
+	setplain(symproto, "constructor", mkn(N_SYMBOL, "constructor"));
 	setplain(symproto, "toString", mkn(N_SYM_TOSTRING, "toString"));
 	setplain(symproto, "@@toPrimitive", mkn(N_SYM_TOPRIM, "[Symbol.toPrimitive]"));
 	pfset(symproto, "@@toPrimitive", P_NONENUM | P_NONWRITE, 1);
 	setplain(symproto, "valueOf", mkn(N_SYM_VALUEOF, "valueOf"));
-	setplain(symproto, "constructor", mkn(N_SYMBOL, "constructor"));
+	setplain(symproto, "@@toStringTag", mkstr("Symbol"));
+	pfset(symproto, "@@toStringTag", P_NONENUM | P_NONWRITE, 1);
+
 	accs := ref JsRead->Obj;
 	accs.nkind = OK_ACCESSOR;
 	accs.gfn = mkn(N_SYM_DESC, "get description");
