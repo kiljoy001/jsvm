@@ -14085,45 +14085,63 @@ tdcheckdtpart(s: string)
 # PlainYearMonth from a property bag (calendar-aware, monthCode allowed)
 tdpymv(x: JsRead->V): ref JsRead->Obj
 {
+	# PrepareTemporalFields reads the bag once per field in alphabetical
+	# order: calendar, month, monthCode, year
 	calraw := getprop(x, "calendar");
-	if(calraw.tag == JsRead->VSTR && calraw.s == "")
-		errthrow(E_RANGE, "empty calendar");
-	caly := tdcalinput(x);
-	if(caly == "")
-		caly = "iso8601";
-	yv := getprop(x, "year");
+	tdcheckcal(calraw);
+	caly := "iso8601";
+	if(calraw.tag == JsRead->VSTR){
+		if(calraw.s == "")
+			errthrow(E_RANGE, "empty calendar");
+		caly = tdcalcanon(calraw.s);
+	}else if(calraw.tag == JsRead->VOBJ)
+		caly = tdcalv(calraw.o);
 	mv := getprop(x, "month");
+	mo0 := 0;
+	mhave := 0;
+	if(mv.tag != JsRead->VUNDEF){
+		mo0 = tdint(mv);
+		mhave = 1;
+	}
+	mcv := getprop(x, "monthCode");
+	mcode := 0;
+	mcleap := 0;
+	mchave := 0;
+	if(mcv.tag != JsRead->VUNDEF){
+		(mcode, mcleap) = tdmcodeval(mcv);
+		mchave = 1;
+	}
+	yv := getprop(x, "year");
+	y: int;
 	if(yv.tag == JsRead->VUNDEF){
 		ev := getprop(x, "era");
 		eyv := getprop(x, "eraYear");
 		if(ev.tag == JsRead->VSTR && eyv.tag != JsRead->VUNDEF)
-			yv = mkint(yv2iso(ev.s, tdint(eyv), caly));
+			y = yv2iso(ev.s, tdint(eyv), caly);
 		else
 			typethrow("year and month are required");
-	}
-	if(mv.tag == JsRead->VUNDEF && tdmonthcode(x) <= 0)
-		typethrow("year and month are required");
-	y := tdyear2iso(tdint(yv), caly);
-	mo := 0;
-	if(mv.tag != JsRead->VUNDEF){
-		if(tdmonthcode(x) > 0 && tdmonthcode(x) != tdint(mv))
-			errthrow(E_RANGE, "month and monthCode conflict");
-		mo = tdint(mv);
 	}else
-		mo = tdmonthcode(x);
+		y = tdyear2iso(tdint(yv), caly);
+	if(mhave == 0 && mchave == 0)
+		typethrow("year and month are required");
+	mo := 0;
+	if(mhave != 0){
+		if(mchave != 0 && mcode != mo0)
+			errthrow(E_RANGE, "month and monthCode conflict");
+		mo = mo0;
+	}else
+		mo = mcode;
 	refd := 1;
 	if(tdcalreal(caly) == 1){
-		if(mv.tag == JsRead->VUNDEF && tdmonthcode(x) > 0 &&
+		if(mhave == 0 && mchave != 0 &&
 		   (caly == "hebrew" || caly == "chinese" ||
 		    caly == "dangi")){
-			regm := tdmonthcode(x);
-			islm := tdmonthcode_isL(x);
-			nmm := tchnumof(caly, y, regm, islm);
+			nmm := tchnumof(caly, y, mcode, mcleap);
 			if(nmm == 0){
 				if(tdreject != 0)
 					errthrow(E_RANGE,
 					  "leap month does not exist");
-				nmm = tdmissmonth(caly, y, regm);
+				nmm = tdmissmonth(caly, y, mcode);
 			}
 			mo = nmm;
 		}
@@ -14232,10 +14250,8 @@ tdaspym2(v: JsRead->V): ref JsRead->Obj
 			o.boxed = cc;
 		return o;
 	}
-	if(v.tag == JsRead->VOBJ){
-		tdcheckcal(getprop(v, "calendar"));
+	if(v.tag == JsRead->VOBJ)
 		return tdpymv(v);
-	}
 	typethrow("cannot convert to PlainYearMonth");
 	return nil;
 }
