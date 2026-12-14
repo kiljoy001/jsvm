@@ -3565,7 +3565,8 @@ defpropfun(f: ref JsRead->Func, key: string, desc: ref JsRead->Obj): int
 		typethrow("Invalid property descriptor");
 	hasproto := key == "prototype" &&
 		(hasfprop(f, "prototype") ||
-		 ((f.flags & 1) != 0 && !isgoney(f, "prototype")));
+		 (((f.flags & 1) != 0 || isgen(f)) &&
+		  !isgoney(f, "prototype")));
 	exists := hasfprop(f, key) || key == "name" ||
 		key == "length" || hasproto;
 	oldfl := 0;
@@ -4150,6 +4151,8 @@ getprop(v: JsRead->V, name: string): JsRead->V
 			po.nkind = OK_PLAIN;
 			if(isgen(v.f) && isasync(v.f) && agenproto != nil)
 				po.proto = agenproto;
+			else if(isgen(v.f) && !isasync(v.f) && genproto != nil)
+				po.proto = genproto;
 			if(!isgen(v.f))
 				setplain(po, "constructor", v);
 			pv = mkobj(po);
@@ -7133,7 +7136,9 @@ getindex(v: JsRead->V, key: JsRead->V): JsRead->V
 		v.tag = JsRead->VSTR;
 		v.s = kd.o.boxed;
 		kd = v;
-	}
+	}else if(kd.tag == JsRead->VOBJ || kd.tag == JsRead->VFUNC ||
+	   kd.tag == VNATIVE)
+		kd = mkstr(propekey(kd));
 	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_LIST){
 		if(v.o.takind != 0)
 			tasync(v.o);
@@ -7248,7 +7253,9 @@ setindex(v: JsRead->V, key: JsRead->V, val: JsRead->V)
 		sv.tag = JsRead->VSTR;
 		sv.s = kk.o.boxed;
 		kk = sv;
-	}
+	}else if(kk.tag == JsRead->VOBJ || kk.tag == JsRead->VFUNC ||
+	   kk.tag == VNATIVE)
+		kk = mkstr(propekey(kk));
 	key = kk;
 	o := v.o;
 	if(o.nkind == OK_LIST){
@@ -32286,8 +32293,12 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(recv.tag == JsRead->VFUNC){
 			if(isgoney(recv.f, nm))
 				return mkbool(0);
-			if(nm == "length" || nm == "name" || nm == "prototype")
+			if(nm == "length" || nm == "name")
 				return mkbool(1);
+			if(nm == "prototype")
+				return mkbool(hasfprop(recv.f, "prototype") ||
+					(recv.f.flags & 1) != 0 ||
+					isgen(recv.f));
 			if(getfprop(recv.f, nm).tag != JsRead->VUNDEF)
 				return mkbool(1);
 			return mkbool(0);
@@ -37807,6 +37818,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 						    JsRead->VUNDEF)
 							listpush(ks, mkstr("name"));
 						if(((ov.f.flags & 1) != 0 ||
+						    isgen(ov.f) ||
 						    hasfprop(ov.f, "prototype")) &&
 						   !isgoney(ov.f, "prototype") &&
 						   id == N_OBJ_OWNNAMES)
@@ -38531,7 +38543,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				if(kn != "name" && kn != "length" && kn != "prototype")
 					return mkundef();
 				if(kn == "prototype" && ov.tag == JsRead->VFUNC &&
-				   (ov.f.flags & 1) == 0 &&
+				   (ov.f.flags & 1) == 0 && !isgen(ov.f) &&
 				   !hasfprop(ov.f, "prototype"))
 					return mkundef();
 				setplain(d, "value", getprop(ov, kn));
@@ -44424,7 +44436,7 @@ inv_own(tv: JsRead->V, name: string): int
 			return !isgoney(tv.f, name);
 		if(name == "prototype")
 			return !isgoney(tv.f, name) &&
-				((tv.f.flags & 1) != 0 ||
+				((tv.f.flags & 1) != 0 || isgen(tv.f) ||
 				 hasfprop(tv.f, "prototype"));
 		return getfprop(tv.f, name).tag != JsRead->VUNDEF;
 	}
@@ -45268,7 +45280,7 @@ ownkeysv(v: JsRead->V): ref JsRead->Obj
 		listpush(k, mkstr("length"));
 		listpush(k, mkstr("name"));
 		if(!isgoney(v.f, "prototype") &&
-		   ((v.f.flags & 1) != 0 ||
+		   ((v.f.flags & 1) != 0 || isgen(v.f) ||
 		    hasfprop(v.f, "prototype")))
 			listpush(k, mkstr("prototype"));
 		for(i := 0; i < v.f.nprop; i++)
@@ -47631,6 +47643,61 @@ runframe(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 	return rv;
 }
 
+# CopyDataProperties(target, source, excludedItems)
+copy_data_props(tgt: JsRead->V, src: JsRead->V, exc: JsRead->V)
+{
+	i: int;
+	j: int;
+	if(src.tag == JsRead->VUNDEF || src.tag == JsRead->VNULL)
+		return;
+	sb := src;
+	if(src.tag != JsRead->VOBJ && src.tag != JsRead->VFUNC &&
+	   src.tag != VNATIVE)
+		sb = mkboxprim(src);
+	keys := ownkeysv(sb);
+	for(i = 0; i < keys.nelem; i++){
+		keyv := keys.elems[i];
+		kn := propekey(keyv);
+		skip := 0;
+		if(exc.tag == JsRead->VOBJ &&
+		   exc.o.nkind == OK_LIST){
+			for(j = 0; j < exc.o.nelem; j++)
+				if(propekey(exc.o.elems[j]) == kn){
+					skip = 1;
+					break;
+				}
+		}else if(exc.tag == JsRead->VOBJ &&
+		   exc.o.nkind != OK_SYMBOL && hasplain(exc.o, kn))
+			skip = 1;
+		if(skip != 0)
+			continue;
+		aa := array[2] of JsRead->V;
+		aa[0] = sb;
+		aa[1] = keyv;
+		dv := native(N_OBJ_DESC, curg, currr, mkundef(), aa);
+		if(dv.tag == JsRead->VUNDEF)
+			continue;
+		if(truthy(getprop(dv, "enumerable")) == 0)
+			continue;
+		val := getprop(sb, kn);
+		cdd := ref JsRead->Obj;
+		cdd.nkind = OK_PLAIN;
+		setplain(cdd, "value", val);
+		setplain(cdd, "writable", mkbool(1));
+		setplain(cdd, "enumerable", mkbool(1));
+		setplain(cdd, "configurable", mkbool(1));
+		if(tgt.tag == JsRead->VOBJ &&
+		   tgt.o.nkind == OK_PLAIN){
+			if(defpropobj(tgt.o, kn, cdd) == 0)
+				typethrow("Cannot define property");
+		}else if(tgt.tag == JsRead->VFUNC){
+			if(defpropfun(tgt.f, kn, cdd) == 0)
+				typethrow("Cannot define property");
+		}else
+			setprop(tgt, kn, val);
+	}
+}
+
 # OrdinarySet for a super property reference: the property is read from the
 # super base's prototype chain, but a write lands on the receiver
 superset(base: JsRead->V, name: string, val: JsRead->V, recv: JsRead->V)
@@ -48250,8 +48317,10 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			}
 		K_TO_PROPKEY =>
 			# ToPropertyKey: objects go through ToPrimitive, whose
-			# abrupt completions must propagate
-			fr.stk[fr.sp-1] = mkstr(propekey(topv(fr)));
+			# abrupt completions must propagate; symbols stay symbols
+			if(!(topv(fr).tag == JsRead->VOBJ &&
+			   topv(fr).o.nkind == OK_SYMBOL))
+				fr.stk[fr.sp-1] = mkstr(propekey(topv(fr)));
 		K_IS_UNDEF_OR_NULL =>
 			ov := popv(fr);
 			pushv(fr, mkbool(ov.tag == JsRead->VUNDEF || ov.tag == JsRead->VNULL));
@@ -48428,6 +48497,9 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			cname := "";
 			if(nmv.tag == JsRead->VSTR)
 				cname = nmv.s;
+			else if(nmv.tag == JsRead->VOBJ &&
+			   nmv.o.nkind == OK_SYMBOL)
+				cname = propmethodname(nmv);
 			else if(nmv.tag != JsRead->VUNDEF)
 				cname = strval(toprim(g, rr, nmv, "string"));
 			po := ref JsRead->Obj;
@@ -48501,8 +48573,16 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 		K_SET_NAME_COMPUTED =>
 			nv := fr.stk[fr.sp-2];
 			fv2 := fr.stk[fr.sp-1];
+			nmc := "";
+			if(nv.tag == JsRead->VOBJ &&
+			   nv.o.nkind == OK_SYMBOL)
+				nmc = propmethodname(nv);
+			else if(nv.tag == JsRead->VSTR)
+				nmc = nv.s;
+			else if(nv.tag != JsRead->VUNDEF)
+				nmc = propekey(nv);
 			if(fv2.tag == JsRead->VFUNC)
-				fv2.f.name = strval(nv);
+				fv2.f.name = nmc;
 		K_GET_VAR_REF or K_GET_VAR_REF_CHECK =>
 			pushv(fr, vrefget(fr, op16(fr.f.code, fr.pc)));
 			fr.pc += 2;
@@ -49033,6 +49113,16 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 						val = tacoerce(o.takind, val);
 					o.elems[i] = val;
 				}
+			}else if(ov.tag == JsRead->VOBJ &&
+			   ov.o.nkind == OK_PLAIN){
+				apd := ref JsRead->Obj;
+				apd.nkind = OK_PLAIN;
+				setplain(apd, "value", val);
+				setplain(apd, "writable", mkbool(1));
+				setplain(apd, "enumerable", mkbool(1));
+				setplain(apd, "configurable", mkbool(1));
+				if(defpropobj(ov.o, propekey(key), apd) == 0)
+					typethrow("Cannot define property");
 			}else{
 				setprop(ov, propekey(key), val);
 				if(!setok && curstrict != 0)
@@ -49103,30 +49193,7 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			tgt := fr.stk[fr.sp-1-(mask & 3)];
 			src := fr.stk[fr.sp-1-((mask >> 2) & 7)];
 			exc := fr.stk[fr.sp-1-((mask >> 5) & 7)];
-			if(tgt.tag == JsRead->VOBJ && src.tag == JsRead->VOBJ){
-				so := src.o;
-				if(so.nkind == OK_LIST){
-					for(i := 0; i < so.nelem; i++)
-						setprop(tgt, sys->sprint("%d", i), so.elems[i]);
-				}else if(so.nkind == OK_PLAIN){
-					for(i := 0; i < so.nprop; i++){
-						nm := so.props[i].name;
-						if((so.props[i].flags & P_NONENUM) != 0)
-							continue;
-						skip := 0;
-						if(exc.tag == JsRead->VOBJ &&
-						   exc.o.nkind == OK_LIST){
-							for(j := 0; j < exc.o.nelem; j++)
-								if(strval(exc.o.elems[j]) == nm)
-									skip = 1;
-						}else if(exc.tag == JsRead->VOBJ &&
-						   hasplain(exc.o, nm))
-							skip = 1;
-						if(!skip)
-							setprop(tgt, nm, getprop(src, nm));
-					}
-				}
-			}
+			copy_data_props(tgt, src, exc);
 		K_DEFINE_METHOD =>
 			nm := resolveatom(rr, op32(fr.f.code, fr.pc));
 			fl := int fr.f.code[fr.pc + 4];
@@ -49291,10 +49358,14 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			pv := popv(fr);
 			ov5 := topv(fr);
 			if(ov5.tag == JsRead->VOBJ){
-				if(pv.tag == JsRead->VOBJ)
-					ov5.o.proto = pv.o;
-				else if(pv.tag == JsRead->VNULL)
+				if(pv.tag == JsRead->VNULL){
 					ov5.o.proto = nil;
+					ov5.o.nullproto = 1;
+				}else if(pv.tag == JsRead->VOBJ &&
+				   pv.o.nkind != OK_SYMBOL){
+					ov5.o.proto = pv.o;
+					ov5.o.nullproto = 0;
+				}
 			}
 		K_ADD_LOC =>
 			li := int fr.f.code[fr.pc];
