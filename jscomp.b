@@ -49,6 +49,7 @@ Node: adt {
 	kids:	array of ref Node;
 	n:	int;
 	paren:	int;
+	opt:	int;
 	src:	string;
 };
 
@@ -2363,6 +2364,8 @@ parsePostfix(e: ref Node): ref Node
 	for(;;){
 		if(e == nil) return e;
 		if(cur().k == TK_TMPL && (cur().iv & 2) == 0){
+			if(e.opt != 0)
+				perr = "SyntaxError: tagged template with optional chain";
 			tn := mknode(NK_CALL);
 			tn.a = e;
 			tn.kids = nil;
@@ -2403,6 +2406,14 @@ parsePostfix(e: ref Node): ref Node
 			continue;
 		}
 		if(punc(".") || punc("?.")){
+			isopt := 0;
+			if(punc("?.")){
+				isopt = 1;
+				if(e.k == NK_SUPER)
+					perr = "SyntaxError: optional chain on super";
+				if(e.k == NK_NEW)
+					perr = "SyntaxError: optional chain in new expression";
+			}
 			tp++;
 			if(punc("#")){
 				tp++;
@@ -2413,6 +2424,7 @@ parsePostfix(e: ref Node): ref Node
 				n := mknode(NK_PRIVMEMBER);
 				n.a = e;
 				n.s = "#" + nm;
+				n.opt = e.opt | isopt;
 				e = n;
 				continue;
 			}
@@ -2420,6 +2432,7 @@ parsePostfix(e: ref Node): ref Node
 			n := mknode(NK_MEMBER);
 			n.a = e;
 			n.s = name;
+			n.opt = e.opt | isopt;
 			e = n;
 			continue;
 		}
@@ -2427,6 +2440,7 @@ parsePostfix(e: ref Node): ref Node
 			tp++;
 			n := mknode(NK_INDEX);
 			n.a = e;
+			n.opt = e.opt;
 			spi := noin;
 			noin = 0;
 			n.b = parseExpr();
@@ -2439,6 +2453,7 @@ parsePostfix(e: ref Node): ref Node
 			tp++;
 			n := mknode(NK_CALL);
 			n.a = e;
+			n.opt = e.opt;
 			n.kids = nil;
 			n.n = 0;
 			spc := noin;
