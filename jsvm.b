@@ -26030,15 +26030,24 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		}
 		if(id == N_ITER_ZIP || id == N_ITER_ZIPKEYED){
 			inp := argat(argv, 0);
+			if(inp.tag != JsRead->VOBJ &&
+			   inp.tag != JsRead->VFUNC)
+				typethrow("iterables must be an object");
 			mode := 0;
 			padl := newlist();
 			keysl := newlist();
 			padit: JsRead->V;
 			padit = mkundef();
 			if(argv != nil && len argv >= 2 &&
-			   argv[1].tag == JsRead->VOBJ){
+			   argv[1].tag != JsRead->VUNDEF){
+				if(argv[1].tag != JsRead->VOBJ &&
+				   argv[1].tag != JsRead->VFUNC)
+					typethrow("options must be an object");
 				mv := getprop(argv[1], "mode");
-				if(mv.tag == JsRead->VSTR){
+				if(mv.tag != JsRead->VUNDEF){
+					# mode must be a string; no ToString is performed
+					if(mv.tag != JsRead->VSTR)
+						typethrow("invalid mode");
 					if(mv.s == "longest")
 						mode = 1;
 					else if(mv.s == "strict")
@@ -26077,22 +26086,22 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					(xv, dd) := iterstep(outer);
 					if(dd)
 						break;
+					# GetIteratorFlattenable with reject-strings
 					if(xv.tag != JsRead->VOBJ &&
-					   xv.tag != JsRead->VSTR)
+					   xv.tag != JsRead->VFUNC)
 						typethrow("element is not iterable");
 					iv2 := getprop(xv, "@@iterator");
+					if(iv2.tag != JsRead->VUNDEF &&
+					   iv2.tag != JsRead->VNULL &&
+					   iv2.tag != JsRead->VFUNC &&
+					   iv2.tag != VNATIVE)
+						typethrow("element is not iterable");
 					if(iv2.tag == JsRead->VFUNC ||
 					   iv2.tag == VNATIVE)
 						listpush(itsl,
 							callv(g, rr, iv2, xv, nil));
-					else if(xv.tag == JsRead->VOBJ &&
-					   (getprop(xv, "next").tag ==
-					    JsRead->VFUNC ||
-					    getprop(xv, "next").tag ==
-					    VNATIVE))
-						listpush(itsl, xv);
 					else
-						typethrow("element is not iterable");
+						listpush(itsl, xv);
 					listpush(donesl, mkint(0));
 				}
 			}else{
@@ -26104,19 +26113,18 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					xv2 := getprop(inp, kn);
 					iv3 := getprop(xv2, "@@iterator");
 					listpush(keysl, mkstr(kn));
+					if(iv3.tag != JsRead->VUNDEF &&
+					   iv3.tag != JsRead->VNULL &&
+					   iv3.tag != JsRead->VFUNC &&
+					   iv3.tag != VNATIVE)
+						typethrow("value is not iterable");
 					if(iv3.tag == JsRead->VFUNC ||
 					   iv3.tag == VNATIVE)
 						listpush(itsl,
 							callv(g, rr, iv3,
 								xv2, nil));
-					else if(xv2.tag == JsRead->VOBJ &&
-					   (getprop(xv2, "next").tag ==
-					    JsRead->VFUNC ||
-					    getprop(xv2, "next").tag ==
-					    VNATIVE))
-						listpush(itsl, xv2);
 					else
-						typethrow("value is not iterable");
+						listpush(itsl, xv2);
 					listpush(donesl, mkint(0));
 				}
 			}
@@ -26134,6 +26142,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			ioz.pval = mkobj(st);
 			ioz.nelem = itsl.nelem;
 			ioz.off = 0;
+			if(iterproto != nil)
+				ioz.proto = iterproto;
 			return mkobj(ioz);
 		}
 		if(recv.tag != JsRead->VOBJ && recv.tag != JsRead->VFUNC)
