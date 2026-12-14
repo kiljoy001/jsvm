@@ -51806,8 +51806,15 @@ proxy_desc(ov: JsRead->V, kn: string): JsRead->V
 			   ((fl & P_NONENUM) == 0))
 				typethrow("proxy descriptor invariant");
 			raw := inv_get(tv, kn);
-			if(raw.tag == JsRead->VOBJ &&
-			   raw.o.nkind == OK_ACCESSOR){
+			dacc := hasplain(desc, "get") ||
+				hasplain(desc, "set");
+			ddata := hasplain(desc, "value") ||
+				hasplain(desc, "writable");
+			tacc := raw.tag == JsRead->VOBJ &&
+				raw.o.nkind == OK_ACCESSOR;
+			if((dacc || ddata) && tacc != dacc)
+				typethrow("proxy descriptor invariant");
+			if(tacc){
 				if(hasplain(desc, "get") &&
 				   !sameval(getplain(desc, "get"),
 				    raw.o.gfn))
@@ -51950,6 +51957,11 @@ proxy_define(ov: JsRead->V, key: string, dsc: ref JsRead->Obj,
 			if(dhas(dsc, "enumerable") &&
 			   truthy(dget(dsc, "enumerable")) !=
 			   ((fl & P_NONENUM) == 0))
+				typethrow("proxy defineProperty invariant");
+			ddacc := dhas(dsc, "get") || dhas(dsc, "set");
+			dddata := dhas(dsc, "value") ||
+				dhas(dsc, "writable");
+			if((ddacc || dddata) && isacc != ddacc)
 				typethrow("proxy defineProperty invariant");
 			if(isacc){
 				if(dhas(dsc, "get") &&

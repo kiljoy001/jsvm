@@ -116,6 +116,7 @@ listjoin(a: array of ref Node, n: int, b: array of ref Node, m: int): array of r
 
 toks: array of Tok;
 ntok: int;
+tokcap: int;
 tmplBr: array of int;
 ntmpl: int;
 tp: int;
@@ -180,17 +181,23 @@ isalnum(c: int): int
 
 puttok(k: int, s: string, iv: int, rv: real, nl: int)
 {
-	na := array[ntok + 1] of Tok;
-	for(i := 0; i < ntok; i++)
-		na[i] = toks[i];
-	na[ntok].k = k;
-	na[ntok].s = s;
-	na[ntok].iv = iv;
-	na[ntok].rv = rv;
-	na[ntok].nl = nl;
-	na[ntok].p0 = lexp0;
-	na[ntok].p1 = lexp1;
-	toks = na;
+	if(ntok >= tokcap){
+		nc := tokcap * 2;
+		if(nc < 64)
+			nc = 64;
+		na := array[nc] of Tok;
+		for(i := 0; i < ntok; i++)
+			na[i] = toks[i];
+		toks = na;
+		tokcap = nc;
+	}
+	toks[ntok].k = k;
+	toks[ntok].s = s;
+	toks[ntok].iv = iv;
+	toks[ntok].rv = rv;
+	toks[ntok].nl = nl;
+	toks[ntok].p0 = lexp0;
+	toks[ntok].p1 = lexp1;
 	ntok++;
 }
 
@@ -339,6 +346,7 @@ lex(src: string): string
 {
 	toks = nil;
 	ntok = 0;
+	tokcap = 0;
 	tmplBr = nil;
 	ntmpl = 0;
 	srcs = src;
@@ -1175,7 +1183,7 @@ parseFunctionExpr(asyncf: int): ref Node
 	n.kids = params;
 	n.n = len params;
 	n.a = body;
-	if(tp > 0 && tp - 1 < len toks &&
+	if(tp > 0 && tp - 1 < ntok &&
 	   start0 <= toks[tp-1].p1)
 		n.src = srcs[start0:toks[tp-1].p1];
 	if(name != "")
@@ -1222,7 +1230,7 @@ parseFunctionDecl(asyncf: int): ref Node
 	fnode.kids = params;
 	fnode.n = len params;
 	fnode.a = body;
-	if(tp > 0 && tp - 1 < len toks &&
+	if(tp > 0 && tp - 1 < ntok &&
 	   start0 <= toks[tp-1].p1)
 		fnode.src = srcs[start0:toks[tp-1].p1];
 	if(gen != 0)
