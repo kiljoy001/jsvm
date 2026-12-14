@@ -227,7 +227,7 @@ N_THENJOB, N_PROMISE_TRY, N_PROMISE_WITH_RESOLVERS, N_PROMISE_ALLKEYED,
 N_PROMISE_ALLSETTLEDKEYED,
 N_DATE_LOCALEDATE, N_DATE_LOCALETIME,
 N_DATE_TOSTRING,
-N_SAB_BYTELEN, N_AGEN_NEXT, N_AGEN_RETURN, N_AGEN_THROW: con iota;
+N_SAB_BYTELEN, N_AGEN_NEXT, N_AGEN_RETURN, N_AGEN_THROW, N_REG_INPUT_SET: con iota;
 
 # Temporal instance classes (Obj.cls for OK_PLAIN instances)
 TD_NONE, TD_PDATE, TD_PTIME, TD_DATETIME, TD_DURATION, TD_INSTANT,
@@ -5755,13 +5755,42 @@ getprop(v: JsRead->V, name: string): JsRead->V
 		}
 		if(name != "@@species"){
 			svp := getfprop(v.f, "@@super");
-			if(svp.tag == JsRead->VOBJ ||
-			   svp.tag == JsRead->VFUNC ||
-			   svp.tag == VNATIVE){
-				rvp := getprop(svp, name);
-				if(rvp.tag != JsRead->VUNDEF)
-					return rvp;
+			rvp: JsRead->V;
+			rvp = mkundef();
+			if(svp.tag == JsRead->VOBJ)
+				rvp = getproprecv(svp.o, v, name);
+			else if(svp.tag == JsRead->VFUNC){
+				if(hasfprop(svp.f, name)){
+					rawp := getfprop(svp.f, name);
+					if(rawp.tag == JsRead->VOBJ &&
+					   rawp.o.nkind == OK_ACCESSOR){
+						if(rawp.o.gfn.tag == JsRead->VFUNC ||
+						   rawp.o.gfn.tag == VNATIVE)
+							rvp = callv(curg, currr,
+								rawp.o.gfn, v, nil);
+					}else
+						rvp = rawp;
+				}else
+					rvp = getprop(svp, name);
+			}else if(svp.tag == VNATIVE){
+				if(nativeprops != nil && svp.b >= 0 &&
+				   svp.b < len nativeprops &&
+				   nativeprops[svp.b] != nil &&
+				   hasplain(nativeprops[svp.b], name)){
+					rawp := getplain(nativeprops[svp.b], name);
+					if(rawp.tag == JsRead->VOBJ &&
+					   rawp.o.nkind == OK_ACCESSOR){
+						if(rawp.o.gfn.tag == JsRead->VFUNC ||
+						   rawp.o.gfn.tag == VNATIVE)
+							rvp = callv(curg, currr,
+								rawp.o.gfn, v, nil);
+					}else
+						rvp = rawp;
+				}else
+					rvp = getprop(svp, name);
 			}
+			if(rvp.tag != JsRead->VUNDEF)
+				return rvp;
 		}
 		# Function.prototype may be patched by the program
 		if(name != "prototype" && funcproto != nil){
@@ -7461,6 +7490,110 @@ plainsetproto(o: ref JsRead->Obj, v: JsRead->V, name: string,
 	return 0;
 }
 
+setfnproto(v: JsRead->V, name: string, val: JsRead->V): int
+{
+	cur: JsRead->V;
+	cur = v;
+	for(d := 0; d < 512; d++){
+		nxt := getprotoofv(cur);
+		if(nxt.tag != JsRead->VOBJ &&
+		   nxt.tag != JsRead->VFUNC &&
+		   nxt.tag != VNATIVE)
+			return 0;
+		if(nxt.tag == JsRead->VOBJ){
+			q := nxt.o;
+			if(q.nkind == OK_PROXY){
+				if(!proxy_set_rcv(mkobj(q), name, val, v)){
+					setok = 0;
+					if(curstrict != 0)
+						typethrow("attempt to set a readonly property");
+				}
+				return 1;
+			}
+			if(hasplain(q, name)){
+				raw := getplain(q, name);
+				if(raw.tag == JsRead->VOBJ &&
+				   raw.o.nkind == OK_ACCESSOR){
+					if(raw.o.sfn.tag == JsRead->VFUNC ||
+					   raw.o.sfn.tag == VNATIVE)
+						callv(curg, currr,
+							raw.o.sfn, v,
+							array[1] of {* => val});
+					else{
+						setok = 0;
+						if(curstrict != 0)
+							typethrow("property has no setter");
+					}
+					return 1;
+				}
+				if((pfget(q, name) & P_NONWRITE) != 0){
+					setok = 0;
+					if(curstrict != 0)
+						typethrow("attempt to set a readonly property");
+					return 1;
+				}
+				return 0;
+			}
+		}else if(nxt.tag == JsRead->VFUNC){
+			if(hasfprop(nxt.f, name)){
+				raw := getfprop(nxt.f, name);
+				if(raw.tag == JsRead->VOBJ &&
+				   raw.o.nkind == OK_ACCESSOR){
+					if(raw.o.sfn.tag == JsRead->VFUNC ||
+					   raw.o.sfn.tag == VNATIVE)
+						callv(curg, currr,
+							raw.o.sfn, v,
+							array[1] of {* => val});
+					else{
+						setok = 0;
+						if(curstrict != 0)
+							typethrow("property has no setter");
+					}
+					return 1;
+				}
+				if((fpfget(nxt.f, name) & P_NONWRITE) != 0){
+					setok = 0;
+					if(curstrict != 0)
+						typethrow("attempt to set a readonly property");
+					return 1;
+				}
+				return 0;
+			}
+		}else if(nxt.tag == VNATIVE){
+			if(nativeprops != nil && nxt.b >= 0 &&
+			   nxt.b < len nativeprops &&
+			   nativeprops[nxt.b] != nil &&
+			   hasplain(nativeprops[nxt.b], name)){
+				raw := getplain(nativeprops[nxt.b], name);
+				if(raw.tag == JsRead->VOBJ &&
+				   raw.o.nkind == OK_ACCESSOR){
+					if(raw.o.sfn.tag == JsRead->VFUNC ||
+					   raw.o.sfn.tag == VNATIVE)
+						callv(curg, currr,
+							raw.o.sfn, v,
+							array[1] of {* => val});
+					else{
+						setok = 0;
+						if(curstrict != 0)
+							typethrow("property has no setter");
+					}
+					return 1;
+				}
+				if((propflags(nativeprops[nxt.b], name) &
+				    P_NONWRITE) != 0){
+					setok = 0;
+					if(curstrict != 0)
+						typethrow("attempt to set a readonly property");
+					return 1;
+				}
+				return 0;
+			}
+		}
+		cur = nxt;
+	}
+	return 0;
+}
+
 setprop(v: JsRead->V, name: string, val: JsRead->V)
 {
 	setok = 1;
@@ -7583,50 +7716,8 @@ setprop(v: JsRead->V, name: string, val: JsRead->V)
 			return;
 		}
 		if(!hasfprop(v.f, name)){
-			pq := vprotoof(v);
-			for(pd := 0; pd < 512 && pq != nil; pd++){
-				if(pq.nkind == OK_PROXY){
-					if(!proxy_set_rcv(mkobj(pq), name,
-					   val, v)){
-						setok = 0;
-						if(curstrict != 0)
-							typethrow("attempt to set a readonly property");
-					}
-					return;
-				}
-				if(hasplain(pq, name)){
-					pvv := getplain(pq, name);
-					if(pvv.tag == JsRead->VOBJ &&
-					   pvv.o.nkind == OK_ACCESSOR){
-						if(pvv.o.sfn.tag == JsRead->VFUNC ||
-						   pvv.o.sfn.tag == VNATIVE)
-							callv(curg, currr,
-								pvv.o.sfn, v,
-								array[1] of {* => val});
-						else{
-							setok = 0;
-							if(curstrict != 0)
-								typethrow("property has no setter");
-						}
-						return;
-					}
-					if((pfget(pq, name) & P_NONWRITE) != 0){
-						setok = 0;
-						if(curstrict != 0)
-							typethrow("attempt to set a readonly property");
-						return;
-					}
-					break;
-				}
-				if(pq.nullproto != 0)
-					break;
-				if(pq.proto != nil)
-					pq = pq.proto;
-				else if(pq == objproto)
-					break;
-				else
-					pq = objproto;
-			}
+			if(setfnproto(v, name, val) != 0)
+				return;
 		}
 		setfprop(v.f, name, val);
 		return;
@@ -37138,6 +37229,12 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			}
 		}
 	}
+	if(id == N_REG_INPUT_SET){
+		if(recv.tag != VNATIVE || recv.b != N_REGEX_CTOR)
+			typethrow("not the RegExp constructor");
+		rxinput = symstr(argat(argv, 0));
+		return mkundef();
+	}
 	if(id >= N_REG_D1 && id <= N_REG_RIGHT){
 		if(recv.tag != VNATIVE || recv.b != N_REGEX_CTOR)
 			typethrow("not the RegExp constructor");
@@ -56290,15 +56387,15 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			if(nv.tag == JsRead->VOBJ &&
 			   nv.o.nkind == OK_SYMBOL){
 				bx := nv.o.boxed;
-				if(len bx >= 6 && bx[0:6] == "#priv:"){
+				if(len bx >= 7 && bx[0:7] == "@@priv:"){
 					last := -1;
-					for(pi := 6; pi < len bx; pi++)
+					for(pi := 7; pi < len bx; pi++)
 						if(bx[pi] == ':')
 							last = pi;
-					if(last > 6)
-						nmc = bx[6:last];
+					if(last > 7)
+						nmc = bx[7:last];
 					else
-						nmc = bx[6:];
+						nmc = bx[7:];
 				}else
 					nmc = propmethodname(nv);
 			}else if(nv.tag == JsRead->VSTR)
@@ -57011,7 +57108,7 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			privcount++;
 			so2 := ref JsRead->Obj;
 			so2.nkind = OK_SYMBOL;
-			so2.boxed = "#priv:" + nm + ":" + sys->sprint("%d", privcount);
+			so2.boxed = "@@priv:" + nm + ":" + sys->sprint("%d", privcount);
 			pushv(fr, mkobj(so2));
 		K_DEFINE_PRIVATE_FIELD =>
 			val := popv(fr);
@@ -58956,8 +59053,12 @@ if(root.tag != JsRead->VFUNC){
 		ra := ref JsRead->Obj;
 		ra.nkind = OK_ACCESSOR;
 		ra.gfn = mknative(N_REG_INPUT + ri / 2);
+		if(ri < 2)
+			ra.sfn = mknative(N_REG_INPUT_SET);
 		setplain(rgnp, ralias[ri], mkobj(ra));
 		nat("get " + ralias[ri], N_REG_INPUT + ri / 2);
+		if(ri < 2)
+			nat("set " + ralias[ri], N_REG_INPUT_SET);
 	}
 	rleft := ref JsRead->Obj;
 	rleft.nkind = OK_ACCESSOR;
