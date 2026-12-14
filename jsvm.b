@@ -2618,21 +2618,42 @@ array_mutator(id: int, recv: JsRead->V, argv: array of JsRead->V): JsRead->V
 				dc = n - st;
 		}
 		rem := newlist();
-		for(i = 0; i < dc; i++)
-			listpush(rem, getindex(recv, mkint(st + i)));
+		for(i = 0; i < dc; i++){
+			if(arrpresenti(recv, st + i))
+				listpush(rem, getindex(recv,
+					mkint(st + i)));
+			else{
+				setplain(rem, holekey(i), mkbool(1));
+				listpush(rem, mkundef());
+			}
+		}
 		if(ni < dc){
-			for(i = st; i < n - dc; i++)
-				arrsetindex(recv, mkint(i + ni),
-					getindex(recv, mkint(i + dc)));
+			for(i = st; i < n - dc; i++){
+				src0 := i + dc;
+				dst0 := i + ni;
+				if(arrpresenti(recv, src0))
+					arrsetindex(recv, mkint(dst0),
+						getindex(recv,
+						 mkint(src0)));
+				else if(delprop(recv,
+				   mkint(dst0)) == 0)
+					typethrow("Cannot delete property");
+			}
 			for(i = n; i > n - dc + ni; i--)
-				if(delprop(recv, mkstr(
-				   sys->sprint("%d", i - 1))) == 0)
+				if(delprop(recv, mkint(i - 1)) == 0)
 					typethrow("Cannot delete property");
 		}else if(ni > dc){
-			for(i = n - dc; i > st; i--)
-				arrsetindex(recv,
-					mkint(i - 1 + ni - dc),
-					getindex(recv, mkint(i - 1)));
+			for(i = n - dc; i > st; i--){
+				src1 := i + dc - 1;
+				dst1 := i + ni - 1;
+				if(arrpresenti(recv, src1))
+					arrsetindex(recv, mkint(dst1),
+						getindex(recv,
+						 mkint(src1)));
+				else if(delprop(recv,
+				   mkint(dst1)) == 0)
+					typethrow("Cannot delete property");
+			}
 		}
 		for(i = 0; i < ni; i++)
 			arrsetindex(recv, mkint(st + i), argv[i + 2]);
@@ -5578,6 +5599,24 @@ getproprecv(p: ref JsRead->Obj, recv: JsRead->V, name: string): JsRead->V
 			return mkundef();
 		}
 		return pv;
+	}
+	if(p.nkind == OK_LIST){
+		if(p.takind != 0)
+			return getprop(mkobj(p), name);
+		if(name == "length")
+			return getprop(mkobj(p), name);
+		ni := arrayname(name);
+		if(ni >= 0 &&
+		   (hasplain(p, elemkey(ni)) ||
+		    (ni < p.nelem && !hasplain(p, holekey(ni)))))
+			return getprop(mkobj(p), name);
+	}
+	if(p.nkind == OK_BOX && p.pval.tag == JsRead->VSTR){
+		if(name == "length")
+			return mkint(len p.pval.s);
+		bi := arrayname(name);
+		if(bi >= 0 && bi < len p.pval.s)
+			return mkstr(p.pval.s[bi:bi+1]);
 	}
 	if(p.nullproto != 0)
 		return mkundef();
@@ -20866,9 +20905,9 @@ rxesc(s: string, i: int): (int, int)
 	if(e == 'c' && i + 1 < len s){
 		cc := int s[i+1];
 		if((cc >= 'a' && cc <= 'z') ||
-		   (cc >= 'A' && cc <= 'Z') ||
-		   (cc >= '0' && cc <= '9') || cc == '_')
+		   (cc >= 'A' && cc <= 'Z'))
 			return (cc % 32, i + 2);
+		return ('c', nx);
 	}
 	if(e == 'n') return ('\n', nx);
 	if(e == 't') return ('\t', nx);
@@ -21642,12 +21681,24 @@ rxchecksyntax(pat: string, flags: int)
 							e == 'w' || e == 'W' ||
 							e == 'p' || e == 'P';
 						if(cesc){
-							if(nj + 1 < len pat &&
+							vop := 0;
+							if((flags & 128) != 0 &&
+							   nj + 2 < len pat &&
+							   pat[nj] == '-' &&
+							   pat[nj+1] == '-')
+								vop = 1;
+							if(!vop && nj + 1 < len pat &&
 							   pat[nj] == '-' &&
 							   pat[nj+1] != ']')
 								errthrow(E_SYNTAX,
 								  "invalid class range");
-							if(j > i + 1 &&
+							vop = 0;
+							if((flags & 128) != 0 &&
+							   j >= i + 2 &&
+							   pat[j-1] == '-' &&
+							   pat[j-2] == '-')
+								vop = 1;
+							if(!vop && j > i + 1 &&
 							   pat[j-1] == '-')
 								errthrow(E_SYNTAX,
 								  "invalid class range");
@@ -33109,7 +33160,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 	}
 	if(id == N_REGEX_COMPILE){
 		if(recv.tag != JsRead->VOBJ ||
-		   recv.o.nkind != OK_REGEX)
+		   recv.o.nkind != OK_REGEX ||
+		   (recv.o != regexproto && recv.o.proto != regexproto))
 			typethrow("compile requires a RegExp");
 		src := "";
 		fl := "";
@@ -47593,10 +47645,22 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(slen >= n || pad == "")
 				return mkstr(s);
 			need := n - slen;
+			plen := u16len(pad);
+			if(plen <= 0)
+				return mkstr(s);
+			reps := need / plen;
+			remu := need % plen;
 			fill := "";
-			while(u16len(fill) < need)
-				fill += pad;
-			fill = u16prefix(fill, need);
+			chunk := pad;
+			while(reps > 0){
+				if((reps & 1) != 0)
+					fill += chunk;
+				if(reps > 1)
+					chunk += chunk;
+				reps = reps >> 1;
+			}
+			if(remu > 0)
+				fill += u16prefix(pad, remu);
 			if(id == N_STR_PADSTART)
 				return mkstr(fill + s);
 			return mkstr(s + fill);
@@ -59050,6 +59114,12 @@ if(root.tag != JsRead->VFUNC){
 	natlen[N_ARR_COPYWITHIN] = 2;
 	natlen[N_ARR_SLICE] = 2;
 	natlen[N_ARR_SPLICE] = 2;
+	natlen[N_GEN_NEXT] = 1;
+	natlen[N_GEN_RETURN] = 1;
+	natlen[N_GEN_THROW] = 1;
+	natlen[N_AGEN_NEXT] = 1;
+	natlen[N_AGEN_RETURN] = 1;
+	natlen[N_AGEN_THROW] = 1;
 	natlen[N_ARR_TOSPLICED] = 2;
 	natlen[N_ARR_WITH] = 2;
 	natlen[N_ARR_POP] = 0;
