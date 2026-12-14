@@ -302,8 +302,10 @@ regexallowed(): int
 		return 0;
 	}
 	if(lt.k == TK_PUNC){
+		if(lt.s == "}")
+			return lt.iv;
 		if(lt.s == ")" || lt.s == "]" || lt.s == "++" ||
-		   lt.s == "--" || lt.s == "}")
+		   lt.s == "--")
 			return 0;
 		return 1;
 	}
@@ -323,6 +325,13 @@ lex(src: string): string
 	nl := 0;
 	bol := 1;
 	n := len src;
+	bt := array[256] of int;
+	nbt := 0;
+	if(n >= 2 && src[0] == '#' && src[1] == '!'){
+		while(i < n && src[i] != '\n' && src[i] != '\r' &&
+		      src[i] != 16r2028 && src[i] != 16r2029)
+			i++;
+	}
 	while(i < n){
 		c := src[i];
 		# Unicode whitespace (src is indexed by code point here)
@@ -350,18 +359,21 @@ lex(src: string): string
 		}
 		# Annex B HTML-like comments: <!-- anywhere, --> at line start
 		if(c == '<' && haspre(i, "<!--")){
-			while(i < n && src[i] != '\n')
+			while(i < n && src[i] != '\n' && src[i] != '\r' &&
+			      src[i] != 16r2028 && src[i] != 16r2029)
 				i++;
 			continue;
 		}
 		if(c == '-' && bol != 0 && haspre(i, "-->")){
-			while(i < n && src[i] != '\n')
+			while(i < n && src[i] != '\n' && src[i] != '\r' &&
+			      src[i] != 16r2028 && src[i] != 16r2029)
 				i++;
 			continue;
 		}
 		bol = 0;
 		if(c == '/' && haspre(i, "//")){
-			while(i < n && src[i] != '\n')
+			while(i < n && src[i] != '\n' && src[i] != '\r' &&
+			      src[i] != 16r2028 && src[i] != 16r2029)
 				i++;
 			continue;
 		}
@@ -608,7 +620,38 @@ lex(src: string): string
 		got := 0;
 		for(pi := 0; pi < len pl; pi++){
 			if(haspre(i, pl[pi])){
-				puttok(TK_PUNC, pl[pi], 0, 0.0, nl);
+				piv := 0;
+				if(pl[pi] == "{"){
+					blk := 0;
+					if(ntok == 0)
+						blk = 1;
+					else{
+						lt := toks[ntok-1];
+						if(lt.k == TK_PUNC &&
+						   (lt.s == ")" || lt.s == ";" ||
+						    lt.s == "}" || lt.s == "{"))
+							blk = 1;
+						else if(lt.k == TK_ID &&
+						   (lt.s == "else" ||
+						    lt.s == "do" ||
+						    lt.s == "try" ||
+						    lt.s == "finally"))
+							blk = 1;
+						else if(lt.k == TK_ID &&
+						   ntok >= 2 &&
+						   toks[ntok-2].s == "class")
+							blk = 1;
+					}
+					if(nbt < 256)
+						bt[nbt++] = blk;
+					piv = blk;
+				}else if(pl[pi] == "}"){
+					if(nbt > 0){
+						nbt--;
+						piv = bt[nbt];
+					}
+				}
+				puttok(TK_PUNC, pl[pi], piv, 0.0, nl);
 				if(ntmpl > 0){
 					if(pl[pi] == "{")
 						tmplBr[ntmpl-1] =
@@ -5444,6 +5487,16 @@ genFunc(c: ref CC, n: ref Node): JsRead->V
 	oldev := evallow;
 	if(n.k != NK_ARROW)
 		evallow = evallow | 16r40 | 16r200;
+	flen := 0;
+	countfl := 1;
+	for(fi := 0; fi < n.n; fi++){
+		fk := n.kids[fi];
+		if(fk.iv == 1 ||
+		   (fk.a != nil && fk.a.k == NK_ASSIGN))
+			countfl = 0;
+		else if(countfl != 0)
+			flen++;
+	}
 	fc := ccnew(c);
 	fc.direct = c.direct;
 	fc.strict = c.strict;
@@ -5539,6 +5592,7 @@ genFunc(c: ref CC, n: ref Node): JsRead->V
 	if(n.k == NK_ARROW)
 		nm0 = "";
 	f := buildfunc(fc, nm0);
+	f.ndef = flen;
 	if((n.iv & F_GEN) != 0)
 		f.flags = f.flags | (1 << 4);
 	if((n.iv & F_ASYNC) != 0)

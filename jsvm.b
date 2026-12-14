@@ -8924,6 +8924,41 @@ parsedatestr(s: string): real
 	return dclip(msv);
 }
 
+u16len(s: string): int
+{
+	n := 0;
+	for(i := 0; i < len s; i++){
+		if(int s[i] > 16rFFFF)
+			n += 2;
+		else
+			n++;
+	}
+	return n;
+}
+
+u16prefix(s: string, n: int): string
+{
+	out := "";
+	cnt := 0;
+	for(i := 0; i < len s && cnt < n; i++){
+		c := int s[i];
+		if(c > 16rFFFF){
+			hi := 16rD800 + ((c - 16r10000) >> 10);
+			if(cnt + 2 <= n){
+				out += s[i:i+1];
+				cnt += 2;
+			}else{
+				out = utf8app(out, hi);
+				cnt++;
+			}
+		}else{
+			out = utf8app(out, c);
+			cnt++;
+		}
+	}
+	return out;
+}
+
 strcmp2(a: string, b: string): int
 {
 	n := len a;
@@ -24512,9 +24547,9 @@ intlcanonlist(v: JsRead->V): ref JsRead->Obj
 		n = 65536;
 	for(i := 0; i < n; i++){
 		pk := sys->sprint("%d", i);
-		if(!hasprop(v, pk, 0))
-			continue;
 		kv := getprop(v, pk);
+		if(kv.tag == JsRead->VUNDEF)
+			continue;
 		tag := "";
 		if(kv.tag == JsRead->VSTR)
 			tag = kv.s;
@@ -25441,6 +25476,154 @@ intllistinit(o: ref JsRead->Obj, opts: JsRead->V)
 	o.pval = mkobj(no);
 }
 
+intldispinit(o: ref JsRead->Obj, opts: JsRead->V)
+{
+	if(opts.tag == JsRead->VUNDEF)
+		typethrow("options is required");
+	ov := intltoopts(opts, 0);
+	intlgetoptstr(ov, "localeMatcher", "lookup|best fit",
+		"best fit");
+	sty := intlgetoptstr(ov, "style", "narrow|short|long", "long");
+	tv := intloptraw(ov, "type");
+	if(tv.tag == JsRead->VUNDEF)
+		typethrow("type is required");
+	typ := intlcoerces(tv);
+	if(!intlallowed("language|region|script|currency|calendar|dateTimeField",
+	   typ))
+		errthrow(E_RANGE, "invalid type option");
+	fb := intlgetoptstr(ov, "fallback", "code|none", "code");
+	ld := intlgetoptstr(ov, "languageDisplay",
+		"dialect|standard", "standard");
+	no := ref JsRead->Obj;
+	no.nkind = OK_PLAIN;
+	setplain(no, "@@norm", mkbool(1));
+	setplain(no, "style", mkstr(sty));
+	setplain(no, "type", mkstr(typ));
+	setplain(no, "fallback", mkstr(fb));
+	setplain(no, "languageDisplay", mkstr(ld));
+	o.pval = mkobj(no);
+}
+
+intldisp_alpha(s: string): int
+{
+	if(len s == 0)
+		return 0;
+	for(i := 0; i < len s; i++){
+		c := int s[i];
+		if(!((c >= 'a' && c <= 'z') ||
+		     (c >= 'A' && c <= 'Z')))
+			return 0;
+	}
+	return 1;
+}
+
+intldisp_digits(s: string): int
+{
+	if(len s == 0)
+		return 0;
+	for(i := 0; i < len s; i++)
+		if(int s[i] < '0' || int s[i] > '9')
+			return 0;
+	return 1;
+}
+
+intldisp_langok(code: string): int
+{
+	if(code == "")
+		return 0;
+	for(i0 := 0; i0 < len code; i0++)
+		if(code[i0] == '_' || code[i0] == ' ')
+			return 0;
+	segs := array[64] of string;
+	ns := 0;
+	st := 0;
+	for(i1 := 0; i1 <= len code; i1++){
+		if(i1 == len code || code[i1] == '-'){
+			if(i1 == st || ns >= 64)
+				return 0;
+			segs[ns++] = code[st:i1];
+			st = i1 + 1;
+		}
+	}
+	if(ns == 0)
+		return 0;
+	idx := 0;
+	l0 := segs[0];
+	if(l0 == "root")
+		return 0;
+	ll := len l0;
+	if(!intldisp_alpha(l0) ||
+	   !((ll >= 2 && ll <= 3) || (ll >= 5 && ll <= 8)))
+		return 0;
+	idx = 1;
+	if(idx < ns && len segs[idx] == 4 &&
+	   intldisp_alpha(segs[idx])){
+		idx++;
+		if(idx < ns && len segs[idx] == 4 &&
+		   intldisp_alpha(segs[idx]))
+			return 0;
+	}
+	if(idx < ns &&
+	   ((len segs[idx] == 2 && intldisp_alpha(segs[idx])) ||
+	    (len segs[idx] == 3 && intldisp_digits(segs[idx])))){
+		idx++;
+		if(idx < ns &&
+		   ((len segs[idx] == 2 &&
+		     intldisp_alpha(segs[idx])) ||
+		    (len segs[idx] == 3 &&
+		     intldisp_digits(segs[idx]))))
+			return 0;
+	}
+	for(; idx < ns; idx++){
+		sg := segs[idx];
+		sl := len sg;
+		okv := 0;
+		if(intl_allalnum(sg)){
+			if(sl >= 5 && sl <= 8)
+				okv = 1;
+			else if(sl == 4 && int sg[0] >= '0' &&
+			        int sg[0] <= '9')
+				okv = 1;
+		}
+		if(okv == 0)
+			return 0;
+		lsg := strlower(sg);
+		for(j := 1; j < idx; j++)
+			if(strlower(segs[j]) == lsg)
+				return 0;
+	}
+	return 1;
+}
+
+intldisp_calok(code: string): int
+{
+	if(code == "")
+		return 0;
+	st := 0;
+	for(i := 0; i <= len code; i++){
+		if(i == len code || code[i] == '-'){
+			sl := i - st;
+			if(sl < 3 || sl > 8)
+				return 0;
+			for(j := st; j < i; j++){
+				c := int code[j];
+				if(!((c >= 'a' && c <= 'z') ||
+				     (c >= 'A' && c <= 'Z') ||
+				     (c >= '0' && c <= '9')))
+					return 0;
+			}
+			st = i + 1;
+		}
+	}
+	return 1;
+}
+
+intldisp_dtfok(code: string): int
+{
+	oklist := "|era|year|quarter|month|weekOfYear|weekday|day|dayPeriod|hour|minute|second|timeZoneName|";
+	return indexof(oklist, "|" + code + "|") >= 0;
+}
+
 intllistparts(g: ref G, rr: ref JsRead->R, o: ref JsRead->Obj,
               lv: JsRead->V): ref JsRead->Obj
 {
@@ -26120,6 +26303,8 @@ intlnew(cls: int, argv: array of JsRead->V): JsRead->V
 		intlrtfinit(o, opts);
 	else if(cls == IN_SEG)
 		intlseginit(o, opts);
+	else if(cls == IN_DISP)
+		intldispinit(o, opts);
 	return mkobj(o);
 }
 
@@ -29061,8 +29246,13 @@ intlresolved(o: ref JsRead->Obj): JsRead->V
 		setplain(r, "granularity", mkstr(intlstr(o, "granularity", "grapheme")));
 	}else if(o.cls == IN_DISP){
 		setplain(r, "style", mkstr(intlstr(o, "style", "long")));
-		setplain(r, "type", mkstr(intlstr(o, "type", "language")));
+		dtyp := intlstr(o, "type", "language");
+		setplain(r, "type", mkstr(dtyp));
 		setplain(r, "fallback", mkstr(intlstr(o, "fallback", "code")));
+		if(dtyp == "language")
+			setplain(r, "languageDisplay",
+				mkstr(intlstr(o, "languageDisplay",
+					"standard")));
 	}else if(o.cls == IN_DUR){
 		setplain(r, "numberingSystem",
 			mkstr(intlstr(o, "numberingSystem", "latn")));
@@ -29836,7 +30026,8 @@ evalsrctrivial(src: string): int
 		}
 		if(c == '/' && i + 1 < n && src[i+1] == '/'){
 			i += 2;
-			while(i < n && src[i] != '\n')
+			while(i < n && src[i] != '\n' && src[i] != '\r' &&
+			      src[i] != 16r2028 && src[i] != 16r2029)
 				i++;
 			continue;
 		}
@@ -35495,8 +35686,33 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				return mkundef();
 			}
 			if(id == N_DISP_OF){
-				intlthis(recv, IN_DISP);
-				return mkstr(strval(argat(argv, 0)));
+				odn := intlthis(recv, IN_DISP);
+				code := intlcoerces(argat(argv, 0));
+				dtyp := intlstr(odn, "type", "language");
+				dok := 1;
+				if(dtyp == "language")
+					dok = intldisp_langok(code);
+				else if(dtyp == "region"){
+					if(len code == 2)
+						dok = intldisp_alpha(code);
+					else if(len code == 3)
+						dok = intldisp_digits(code);
+					else
+						dok = 0;
+				}else if(dtyp == "script")
+					dok = len code == 4 &&
+						intldisp_alpha(code);
+				else if(dtyp == "currency")
+					dok = len code == 3 &&
+						intldisp_alpha(code);
+				else if(dtyp == "calendar")
+					dok = intldisp_calok(code);
+				else if(dtyp == "dateTimeField")
+					dok = intldisp_dtfok(code);
+				if(dok == 0)
+					errthrow(E_RANGE,
+					  "invalid display name code");
+				return mkstr(code);
 			}
 			if(id == N_DUR_FORMAT)
 				return mkstr(intldurationstr(intlthis(recv, IN_DUR), argat(argv, 0)));
@@ -37158,21 +37374,25 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		return mkstr(nm + ": " + ms);
 	}
 	if(id == N_SUPERR_CTOR){
-		errv := argat(argv, 0);
-		supv := argat(argv, 1);
-		msg := "";
-		if(argv != nil && len argv >= 3 &&
-		   argv[2].tag != JsRead->VUNDEF)
-			msg = strval(argv[2]);
+		spe := subproto();
 		o := ref JsRead->Obj;
 		o.nkind = OK_PLAIN;
-		setplain(o, "@@err", mkbool(1));
-		setplain(o, "name", mkstr("SuppressedError"));
-		setplain(o, "message", mkstr(msg));
-		setplain(o, "error", errv);
-		setplain(o, "suppressed", supv);
-		if(superrproto != nil)
+		o.etype = E_ERROR;
+		if(spe != nil)
+			o.proto = spe;
+		else if(superrproto != nil)
 			o.proto = superrproto;
+		setplain(o, "@@err", mkbool(1));
+		msgv := argat(argv, 2);
+		if(msgv.tag != JsRead->VUNDEF){
+			ms := symstr(msgv);
+			setplain(o, "message", mkstr(ms));
+			pfset(o, "message", P_NONENUM, 1);
+		}
+		setplain(o, "error", argat(argv, 0));
+		pfset(o, "error", P_NONENUM, 1);
+		setplain(o, "suppressed", argat(argv, 1));
+		pfset(o, "suppressed", P_NONENUM, 1);
 		return mkobj(o);
 	}
 	if(id == N_DS_CTOR || id == N_ADS_CTOR){
@@ -40870,9 +41090,56 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		   recv.o.nkind == OK_SYMBOL)
 			typethrow("cannot convert a Symbol to a string");
 		sxw := strval(toprim(g, rr, recv, "string"));
-		if(id == N_STR_ISWELL)
-			return mkbool(1);
-		return mkstr(sxw);
+		wi := 0;
+		if(id == N_STR_ISWELL){
+			okw2 := 1;
+			while(wi < len sxw){
+				wc := int sxw[wi];
+				if(wc >= 16rD800 && wc <= 16rDBFF){
+					if(wi + 1 < len sxw){
+						wc2 := int sxw[wi+1];
+						if(wc2 >= 16rDC00 &&
+						   wc2 <= 16rDFFF){
+							wi += 2;
+							continue;
+						}
+					}
+					okw2 = 0;
+					wi++;
+				}else if(wc >= 16rDC00 &&
+				         wc <= 16rDFFF){
+					okw2 = 0;
+					wi++;
+				}else
+					wi++;
+			}
+			return mkbool(okw2);
+		}
+		wout := "";
+		wi = 0;
+		while(wi < len sxw){
+			wc := int sxw[wi];
+			if(wc >= 16rD800 && wc <= 16rDBFF){
+				if(wi + 1 < len sxw){
+					wc2 := int sxw[wi+1];
+					if(wc2 >= 16rDC00 &&
+					   wc2 <= 16rDFFF){
+						wout += sxw[wi:wi+2];
+						wi += 2;
+						continue;
+					}
+				}
+				wout = utf8app(wout, 16rFFFD);
+				wi++;
+			}else if(wc >= 16rDC00 && wc <= 16rDFFF){
+				wout = utf8app(wout, 16rFFFD);
+				wi++;
+			}else{
+				wout += sxw[wi:wi+1];
+				wi++;
+			}
+		}
+		return mkstr(wout);
 	}
 	if(id >= N_STR_SUBSTR && id <= N_STR_CODEPOINT){
 		if(recv.tag == JsRead->VUNDEF || recv.tag == JsRead->VNULL)
@@ -41308,7 +41575,16 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			i := tointarg(argat(argv, 0), 0);
 			if(i < 0 || i >= len sx)
 				return mkundef();
-			return mkint(int sx[i]);
+			cp := int sx[i];
+			if(cp >= 16rD800 && cp <= 16rDBFF &&
+			   i + 1 < len sx){
+				cp2 := int sx[i+1];
+				if(cp2 >= 16rDC00 && cp2 <= 16rDFFF)
+					cp = 16r10000 +
+						((cp - 16rD800) << 10) +
+						(cp2 - 16rDC00);
+			}
+			return mkint(cp);
 		}
 	}
 	if(id == N_DATE_TOJSON){
@@ -41475,9 +41751,14 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(sv0.tag == JsRead->VUNDEF ||
 			   sv0.tag == JsRead->VNULL)
 				typethrow("Object operation on non-object");
-			if(sv0.tag != JsRead->VOBJ)
+			ka0: ref JsRead->Obj;
+			if(sv0.tag == JsRead->VOBJ)
+				ka0 = objkeysall(sv0.o);
+			else if(sv0.tag == JsRead->VFUNC ||
+			        sv0.tag == VNATIVE)
+				ka0 = ownkeysv(sv0);
+			else
 				return mkobj(newlist());
-			ka0 := objkeysall(sv0.o);
 			so0 := newlist();
 			for(si0 := 0; si0 < ka0.nelem; si0++)
 				if(ka0.elems[si0].tag == JsRead->VOBJ &&
@@ -41799,7 +42080,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 								listpush(ks, mkstr(nm));
 							}
 					}
-					return mkobj(ks);
+					return mkobj(sortownkeys(ks));
 				}
 				if(ov.tag == JsRead->VFUNC){
 					listpush(ks, mkstr("length"));
@@ -41873,6 +42154,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				if(ov.tag == VNATIVE){
 					if(ov.b >= N_TYPEERROR &&
 					   ov.b <= N_URIERROR)
+						return mknative(N_ERROR);
+					if(ov.b == N_SUPERR_CTOR)
 						return mknative(N_ERROR);
 					return mkobj(funcproto);
 				}
@@ -41970,6 +42253,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 						if(ov.tag == VNATIVE &&
 						   ov.b >= N_TYPEERROR &&
 						   ov.b <= N_URIERROR)
+							return mknative(N_ERROR);
+						if(ov.tag == VNATIVE &&
+						   ov.b == N_SUPERR_CTOR)
 							return mknative(N_ERROR);
 						return mkobj(funcproto);
 					}
@@ -45536,12 +45822,14 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(argv != nil && len argv >= 2 &&
 			   argv[1].tag != JsRead->VUNDEF)
 				pad = symstr(argv[1]);
-			if(len s >= n || pad == "")
+			slen := u16len(s);
+			if(slen >= n || pad == "")
 				return mkstr(s);
+			need := n - slen;
 			fill := "";
-			while(len fill < n - len s)
+			while(u16len(fill) < need)
 				fill += pad;
-			fill = fill[0:n-len s];
+			fill = u16prefix(fill, need);
 			if(id == N_STR_PADSTART)
 				return mkstr(fill + s);
 			return mkstr(s + fill);
@@ -50076,6 +50364,34 @@ arrpresenti(v: JsRead->V, i: int): int
 	return hasprop(v, sys->sprint("%d", i), 0);
 }
 
+sortownkeys(ks: ref JsRead->Obj): ref JsRead->Obj
+{
+	il := newlist();
+	sl := newlist();
+	for(i := 0; i < ks.nelem; i++){
+		kv := ks.elems[i];
+		if(kv.tag == JsRead->VSTR && ownkeyidx(kv.s) != 0)
+			listpush(il, kv);
+		else
+			listpush(sl, kv);
+	}
+	for(ix := 1; ix < il.nelem; ix++){
+		curk := strval(il.elems[ix]);
+		jy := ix - 1;
+		for(; jy >= 0 &&
+		   ownkeyless(strval(il.elems[jy]), curk) == 0;
+		   jy--)
+			il.elems[jy+1] = il.elems[jy];
+		il.elems[jy+1] = mkstr(curk);
+	}
+	out := newlist();
+	for(ix = 0; ix < il.nelem; ix++)
+		listpush(out, il.elems[ix]);
+	for(ix = 0; ix < sl.nelem; ix++)
+		listpush(out, sl.elems[ix]);
+	return out;
+}
+
 ownkeysv(v: JsRead->V): ref JsRead->Obj
 {
 	if(v.tag == JsRead->VOBJ)
@@ -50083,12 +50399,13 @@ ownkeysv(v: JsRead->V): ref JsRead->Obj
 	k := newlist();
 	i: int;
 	if(v.tag == JsRead->VFUNC){
-		listpush(k, mkstr("length"));
-		listpush(k, mkstr("name"));
+		strk := newlist();
+		listpush(strk, mkstr("length"));
+		listpush(strk, mkstr("name"));
 		if(!isgoney(v.f, "prototype") &&
 		   ((v.f.flags & 1) != 0 || isgen(v.f) ||
 		    hasfprop(v.f, "prototype")))
-			listpush(k, mkstr("prototype"));
+			listpush(strk, mkstr("prototype"));
 		syms := newlist();
 		for(i = 0; i < v.f.nprop; i++){
 			nm := v.f.props[i].name;
@@ -50100,8 +50417,11 @@ ownkeysv(v: JsRead->V): ref JsRead->Obj
 			else if(is_wkpropname(nm))
 				listpush(syms, wksym(nm));
 			else if(!(len nm >= 2 && nm[0:2] == "@@"))
-				listpush(k, mkstr(nm));
+				listpush(strk, mkstr(nm));
 		}
+		strk = sortownkeys(strk);
+		for(i = 0; i < strk.nelem; i++)
+			listpush(k, strk.elems[i]);
 		for(i = 0; i < syms.nelem; i++)
 			listpush(k, syms.elems[i]);
 	}else if(v.tag == VNATIVE){
@@ -51320,8 +51640,11 @@ getprotoofv(cur: JsRead->V): JsRead->V
 			return mkobj(agfproto);
 		return mkobj(funcproto);
 	}
-	if(cur.tag == VNATIVE)
+	if(cur.tag == VNATIVE){
+		if(cur.b == N_SUPERR_CTOR)
+			return mknative(N_ERROR);
 		return mkobj(funcproto);
+	}
 	if(cur.tag == JsRead->VOBJ){
 		o := cur.o;
 		if(o.nullproto != 0 || o == objproto)
@@ -57623,9 +57946,13 @@ if(root.tag != JsRead->VFUNC){
 
 	superrproto = ref JsRead->Obj;
 	superrproto.nkind = OK_PLAIN;
+	if(errorproto != nil)
+		superrproto.proto = errorproto;
 	setplain(superrproto, "name", mkstr("SuppressedError"));
 	setplain(superrproto, "message", mkstr(""));
 	setplain(superrproto, "@@toStringTag", mkstr("Error"));
+	setplain(superrproto, "constructor",
+		mkn(N_SUPERR_CTOR, "SuppressedError"));
 	setg(g, "SuppressedError", mkn(N_SUPERR_CTOR, "SuppressedError"));
 	supc := getnatprop(N_SUPERR_CTOR);
 	setplain(supc, "prototype", mkobj(superrproto));
