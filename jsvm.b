@@ -12350,10 +12350,56 @@ wbmulbig(g: ref JsRead->Big, m: big): ref JsRead->Big
 	return wbmk(g.neg, lo, hi);
 }
 
+# wide multiplication (both operands up to 2 decimal limbs of 1e18)
+wbmul(a: ref JsRead->Big, b: ref JsRead->Big): ref JsRead->Big
+{
+	(a2, a1, a0) := wblimbs9(a);
+	(b2, b1, b0) := wblimbs9(b);
+	aa := array[3] of big;
+	aa[0] = a0; aa[1] = a1; aa[2] = a2;
+	bb := array[3] of big;
+	bb[0] = b0; bb[1] = b1; bb[2] = b2;
+	prod := array[6] of big;
+	for(i := 0; i < 6; i++)
+		prod[i] = big 0;
+	for(i = 0; i < 3; i++)
+		for(j := 0; j < 3; j++)
+			prod[i+j] += aa[i] * bb[j];
+	carry := big 0;
+	for(i = 0; i < 6; i++){
+		t := prod[i] + carry;
+		prod[i] = t % big 1000000000;
+		carry = t / big 1000000000;
+	}
+	lo := prod[0] + prod[1] * big 1000000000;
+	hi := prod[2] + prod[3] * big 1000000000 +
+		prod[4] * big 1000000000000000000;
+	neg := 0;
+	if(a.neg != b.neg)
+		neg = 1;
+	return wbmk(neg, lo, hi);
+}
+
+# a wide value as a BigInt value, narrowed when it fits in int64
+wbv(g: ref JsRead->Big): JsRead->V
+{
+	v: JsRead->V;
+	v.tag = JsRead->VBIG;
+	if(g.limbs[1] == big 0 &&
+	   g.limbs[0] <= big 9223372036854775807){
+		v.bigv = g.limbs[0];
+		if(g.neg != 0)
+			v.bigv = -v.bigv;
+		return v;
+	}
+	v.bigv = big 0;
+	v.g = g;
+	return v;
+}
+
 wbfromrealint(v: real): ref JsRead->Big
 {
-	x := v;
-	if(x < 0.0)
+	x := v;	if(x < 0.0)
 		x = -x;
 	# %.0f prints the exact decimal value of the integer double
 	s := sys->sprint("%.0f", x);
@@ -34837,8 +34883,15 @@ arith(g: ref G, rr: ref JsRead->R, k: int, a: JsRead->V, b: JsRead->V): JsRead->
 			return mkbig(x + y);
 		if(k == K_SUB)
 			return mkbig(x - y);
-		if(k == K_MUL)
-			return mkbig(x * y);
+		if(k == K_MUL){
+			ag := a.g;
+			bg := b.g;
+			if(ag == nil || ag.w == 0)
+				ag = wbfrombig(a.bigv);
+			if(bg == nil || bg.w == 0)
+				bg = wbfrombig(b.bigv);
+			return wbv(wbmul(ag, bg));
+		}
 		if(k == K_DIV){
 			if(y == big 0)
 				errthrow(E_RANGE, "Division by zero");
@@ -36453,11 +36506,13 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				n := int tobig(bv);
 				if(n < 0)
 					errthrow(E_RANGE, "Exponent must be non-negative");
-				base := tobig(av);
-				r := big 1;
+				bw2 := av.g;
+				if(bw2 == nil || bw2.w == 0)
+					bw2 = wbfrombig(tobig(av));
+				rw := wbfrombig(big 1);
 				for(k := 0; k < n; k++)
-					r = r * base;
-				pushv(fr, mkbig(r));
+					rw = wbmul(rw, bw2);
+				pushv(fr, wbv(rw));
 			}else{
 				x := numval(toprim(g, rr, av, "number"));
 				n := int numval(toprim(g, rr, bv, "number"));
