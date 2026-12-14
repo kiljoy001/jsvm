@@ -1571,6 +1571,8 @@ parseFor(): ref Node
 		tp++;
 		noin = 1;
 		hasinit := 0;
+		missinit := 0;
+		seenfor: array of string = nil;
 		vn := mknode(NK_VAR);
 		vn.s = k;
 		vn.kids = nil;
@@ -1579,9 +1581,25 @@ parseFor(): ref Node
 			if(punc("[") || punc("{")){
 				pat := parseBindingPattern();
 				if(perr != "") return n;
+				pns := patNames(nil, pat);
+				for(pi := 0; pi < len pns; pi++){
+					if(k != "var" &&
+					   namein(seenfor, len seenfor,
+						pns[pi]) != 0){
+						perr = "SyntaxError: duplicate lexical binding";
+						return n;
+					}
+					seenfor = addname(seenfor,
+						len seenfor, pns[pi]);
+				}
 				d := mknode(NK_DECL);
 				d.s = "";
 				d.a = pat;
+				if(eatp("=")){
+					d.b = parseAssign();
+					hasinit = 1;
+				}else
+					missinit = 1;
 				vn.kids = listadd(vn.kids, vn.n, d);
 				vn.n++;
 				if(!eatp(","))
@@ -1591,13 +1609,20 @@ parseFor(): ref Node
 			name := expectid();
 			if(kwd(name))
 				perr = "SyntaxError: reserved word as identifier";
+			if(k != "var" &&
+			   namein(seenfor, len seenfor, name) != 0){
+				perr = "SyntaxError: duplicate lexical binding";
+				return n;
+			}
+			seenfor = addname(seenfor, len seenfor, name);
 			d := mknode(NK_DECL);
 			d.s = name;
 			d.a = mkid(name);
 			if(eatp("=")){
 				d.b = parseAssign();
 				hasinit = 1;
-			}
+			}else if(k == "const")
+				missinit = 1;
 			vn.kids = listadd(vn.kids, vn.n, d);
 			vn.n++;
 			if(!eatp(",")) break;
@@ -1614,6 +1639,10 @@ parseFor(): ref Node
 			n.d = wrapDecl(parseStatement());
 			n.s = op;
 			n.k = NK_FORIN;
+			return n;
+		}
+		if(missinit != 0){
+			perr = "SyntaxError: missing initializer in for declaration";
 			return n;
 		}
 	}else{

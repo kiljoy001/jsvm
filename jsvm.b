@@ -37407,8 +37407,14 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			recv.o.refkind = 1;
 		return mkundef();
 	}
-	if(id == N_IN_OP)
-		return mkbool(hasprop(argat(argv, 1), strval(argat(argv, 0)), 0));
+	if(id == N_IN_OP){
+		ovin := argat(argv, 1);
+		if(!(ovin.tag == JsRead->VOBJ &&
+		     ovin.o.nkind != OK_SYMBOL) &&
+		   ovin.tag != JsRead->VFUNC && ovin.tag != VNATIVE)
+			typethrow("Right-hand side of 'in' is not an object");
+		return mkbool(hasprop(ovin, strval(argat(argv, 0)), 0));
+	}
 	if(id == N_OBJ_HASOWN){
 		ov := argat(argv, 0);
 		if(ov.tag == JsRead->VUNDEF || ov.tag == JsRead->VNULL)
@@ -38719,8 +38725,11 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			hasplain(v.o, "@@err"));
 	}
 	if(id == N_ERR_TOSTRING){
-		if(recv.tag != JsRead->VOBJ ||
-		   recv.o.nkind == OK_SYMBOL)
+		if((recv.tag != JsRead->VOBJ &&
+		    recv.tag != JsRead->VFUNC &&
+		    recv.tag != VNATIVE) ||
+		   (recv.tag == JsRead->VOBJ &&
+		    recv.o.nkind == OK_SYMBOL))
 			typethrow("this is not an object");
 		nv := getprop(recv, "name");
 		nm := "Error";
@@ -43800,6 +43809,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					if(ov.tag == VNATIVE && kn != "name" &&
 					   kn != "length" && kn != "prototype" &&
 					   (objproto == nil || !hasplain(objproto, kn)) &&
+					   (funcproto == nil || !hasplain(funcproto, kn)) &&
 					   getprop(ov, kn).tag != JsRead->VUNDEF){
 						dd2 := ref JsRead->Obj;
 						dd2.nkind = OK_PLAIN;
@@ -51659,8 +51669,15 @@ hasprop(v: JsRead->V, name: string, depth: int): int
 		return getprop(v, name).tag != JsRead->VUNDEF;
 	}
 	if(v.tag == JsRead->VOBJ){
-		if(v.o.nkind == OK_GLOBAL && find(curg, name) >= 0)
-			return 1;
+		if(v.o.nkind == OK_GLOBAL){
+			giw := find(curg, name);
+			if(giw >= 0){
+				if(curg.lexw != nil && giw < len curg.lexw &&
+				   curg.lexw[giw] != 0)
+					return 0;
+				return 1;
+			}
+		}
 		if(v.o.nkind == OK_BOUND){
 			if(hasplain(v.o, name))
 				return 1;
@@ -55762,6 +55779,10 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 		K_IN =>
 			ov := popv(fr);
 			kv := popv(fr);
+			if(!(ov.tag == JsRead->VOBJ &&
+			     ov.o.nkind != OK_SYMBOL) &&
+			   ov.tag != JsRead->VFUNC && ov.tag != VNATIVE)
+				typethrow("Right-hand side of 'in' is not an object");
 			pushv(fr, mkbool(hasprop(ov, propekey(kv), 0)));
 		K_PUT_ARRAY_EL =>
 			val := popv(fr);
@@ -56203,12 +56224,7 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 					# point closes the iterator (7.4.6)
 					forofpush(g, fr);
 				}else{
-					nv := getprop(xv, "next");
-					if(nv.tag != JsRead->VFUNC && nv.tag != VNATIVE)
-						typethrow("value is not iterable");
-					pushv(fr, xv);
-					pushv(fr, nv);
-					forofpush(g, fr);
+					typethrow("value is not iterable");
 				}
 			}else
 				typethrow("value is not iterable");
@@ -56674,8 +56690,7 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 							pos++;
 						}
 					}else{
-						listsetat(o, pos, enum);
-						pos++;
+						typethrow("value is not iterable");
 					}
 				}
 			}
