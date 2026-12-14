@@ -354,6 +354,7 @@ curgobj: ref JsRead->Obj;
 lastfield: string;
 curg: ref G;
 currr: ref JsRead->R;
+atomwaiters: list of ref JsRead->Obj;
 moddir: string;
 modspec: array of string;
 modns: array of JsRead->V;
@@ -7596,6 +7597,337 @@ u8tohex(recv: JsRead->V): JsRead->V
 		hout += hexh[b/16:b/16+1] + hexh[b%16:b%16+1];
 	}
 	return mkstr(hout);
+}
+
+atomta(v: JsRead->V, waitable: int): ref JsRead->Obj
+{
+	if(v.tag != JsRead->VOBJ || v.o.nkind != OK_LIST ||
+	   v.o.takind == 0)
+		typethrow("not a typed array");
+	k := v.o.takind;
+	ok := 0;
+	if(waitable != 0){
+		if(k == TA_INT32 || k == TA_BIGINT64)
+			ok = 1;
+	}else if((k >= TA_INT8 && k <= TA_UINT32 &&
+	          k != TA_UINT8C) ||
+	         k == TA_BIGINT64 || k == TA_BIGUINT64)
+		ok = 1;
+	if(ok == 0)
+		typethrow("not an integer typed array");
+	o := v.o;
+	tasync(o);
+	if(o.pval.tag == JsRead->VOBJ &&
+	   o.pval.o.nkind == OK_ABUF &&
+	   o.pval.o.tstr == "detached")
+		typethrow("ArrayBuffer is detached");
+	return o;
+}
+
+atomshared(o: ref JsRead->Obj): int
+{
+	return o.pval.tag == JsRead->VOBJ &&
+		o.pval.o.nkind == OK_ABUF &&
+		o.pval.o.tstr == "shared";
+}
+
+atomidx(v: JsRead->V, o: ref JsRead->Obj): int
+{
+	tasync(o);
+	ln := talen(o);
+	if(v.tag == JsRead->VUNDEF){
+		if(ln <= 0)
+			errthrow(E_RANGE, "index out of range");
+		return 0;
+	}
+	if(v.tag == JsRead->VBIG)
+		typethrow("cannot convert a BigInt to a number");
+	x := numval(toprim(curg, currr, v, "number"));
+	if(isnanx(x)){
+		if(ln <= 0)
+			errthrow(E_RANGE, "index out of range");
+		return 0;
+	}
+	if(isinfx(x) || x >= 9007199254740991.0 ||
+	   x < -9007199254740991.0)
+		errthrow(E_RANGE, "index out of range");
+	t := truncr(x);
+	if(t < 0 || t >= ln)
+		errthrow(E_RANGE, "index out of range");
+	return t;
+}
+
+atomval(k: int, v: JsRead->V): JsRead->V
+{
+	if(k == TA_BIGINT64 || k == TA_BIGUINT64)
+		return mkbig(tobigstrict(v));
+	return tacoerce(k, v);
+}
+
+atomtobig(k: int, v: JsRead->V): big
+{
+	if(k == TA_BIGINT64 || k == TA_BIGUINT64){
+		if(v.tag == JsRead->VBIG)
+			return biglow64(v);
+		return big 0;
+	}
+	x := numval(v);
+	if(isnanx(x) || isinfx(x))
+		return big 0;
+	return real2big(x);
+}
+
+atommask(k: int, b: big): big
+{
+	if(k == TA_INT8 || k == TA_UINT8)
+		return b & big 16rFF;
+	if(k == TA_INT16 || k == TA_UINT16)
+		return b & big 16rFFFF;
+	if(k == TA_INT32 || k == TA_UINT32)
+		return b & big 16rFFFFFFFF;
+	return b;
+}
+
+atomsigned(k: int, b: big): big
+{
+	if(k == TA_INT8)
+		return b & big 16rFF;
+	if(k == TA_INT16)
+		return b & big 16rFFFF;
+	if(k == TA_INT32)
+		return b & big 16rFFFFFFFF;
+	return b;
+}
+
+atomfrombig(k: int, b: big): JsRead->V
+{
+	if(k == TA_BIGINT64 || k == TA_BIGUINT64){
+		if(k == TA_BIGUINT64 && b < big 0)
+			return mkbig64u(b);
+		return mkbig(b);
+	}
+	if((k == TA_INT32 || k == TA_UINT32)){
+		if(k == TA_INT32 && b >= big 16r80000000)
+			b = b - big 16r100000000;
+		if(k == TA_UINT32 && b >= big 16r80000000)
+			return mkreal(real b);
+		return mkint(int b);
+	}
+	if(k == TA_INT8){
+		b = b & big 16rFF;
+		if(b >= big 128)
+			b = b - big 256;
+		return mkint(int b);
+	}
+	if(k == TA_UINT8)
+		return mkint(int (b & big 16rFF));
+	if(k == TA_INT16){
+		b = b & big 16rFFFF;
+		if(b >= big 32768)
+			b = b - big 65536;
+		return mkint(int b);
+	}
+	return mkint(int (b & big 16rFFFF));
+}
+
+atomvEq(k: int, a: JsRead->V, b: JsRead->V): int
+{
+	if(k == TA_BIGINT64 || k == TA_BIGUINT64)
+		return biglow64(a) == biglow64(b);
+	if((a.tag == JsRead->VBIG) || (b.tag == JsRead->VBIG))
+		return 0;
+	return numval(a) == numval(b);
+}
+
+atomtoint(v: JsRead->V, o: ref JsRead->Obj, wait: int): int
+{
+	# validates timeout/count style argument; returns 0 for non-positive,
+	# -1 for +Infinity/NaN, positive truncated value
+	if(v.tag == JsRead->VUNDEF)
+		return -1;
+	x := numval(toprim(curg, currr, v, "number"));
+	if(isnanx(x))
+		return -1;
+	if(isinfx(x)){
+		if(x < 0.0)
+			return 0;
+		return -1;
+	}
+	if(x <= 0.0)
+		return 0;
+	if(x >= 1000000000.0)
+		return 1000000000;
+	return truncr(x);
+}
+
+atomics_native(g: ref G, rr: ref JsRead->R, id: int,
+	argv: array of JsRead->V): JsRead->V
+{
+	if(id == N_ATOMICS_PAUSE){
+		pv := argat(argv, 0);
+		if(pv.tag != JsRead->VUNDEF){
+			okp := 0;
+			if(pv.tag == JsRead->VINT)
+				okp = 1;
+			else if(pv.tag == JsRead->VREAL){
+				rp := pv.r;
+				if(!isnanx(rp) && !isinfx(rp) &&
+				   mt != nil && mt->floor(rp) == rp)
+					okp = 1;
+			}
+			if(okp == 0)
+				typethrow("illegal iterationNumber");
+		}
+		return mkundef();
+	}
+	if(id == N_ATOMICS_ISLOCKFREE){
+		v0 := argat(argv, 0);
+		if(v0.tag == JsRead->VBIG)
+			typethrow("cannot convert a BigInt to a number");
+		x0 := numval(toprim(g, rr, v0, "number"));
+		return mkbool(x0 == 1.0 || x0 == 2.0 ||
+			x0 == 4.0 || x0 == 8.0);
+	}
+	waitable := 0;
+	if(id == N_ATOMICS_WAIT || id == N_ATOMICS_NOTIFY ||
+	   id == N_ATOMICS_WAITASYNC)
+		waitable = 1;
+	o := atomta(argat(argv, 0), waitable);
+	k := o.takind;
+	if(id == N_ATOMICS_WAIT || id == N_ATOMICS_WAITASYNC){
+		if(atomshared(o) == 0)
+			typethrow("not a SharedArrayBuffer");
+		i := atomidx(argat(argv, 1), o);
+		vconv := atomval(k, argat(argv, 2));
+		tmo := atomtoint(argat(argv, 3), o, 1);
+		cur := taelem(o, i);
+		if(atomvEq(k, cur, vconv) == 0){
+			if(id == N_ATOMICS_WAIT)
+				return mkstr("not-equal");
+			resne := ref JsRead->Obj;
+			resne.nkind = OK_PLAIN;
+			setplain(resne, "async", mkbool(0));
+			setplain(resne, "value", mkstr("not-equal"));
+			return mkobj(resne);
+		}
+		if(id == N_ATOMICS_WAIT)
+			return mkstr("timed-out");
+		res := ref JsRead->Obj;
+		res.nkind = OK_PLAIN;
+		if(tmo == 0){
+			setplain(res, "async", mkbool(0));
+			setplain(res, "value", mkstr("timed-out"));
+			return mkobj(res);
+		}
+		pr := newpromise();
+		w := ref JsRead->Obj;
+		w.nkind = OK_PLAIN;
+		setplain(w, "@@buf", o.pval);
+		setplain(w, "@@addr", mkint(o.off +
+			i * tabytes(k)));
+		setplain(w, "@@p", pr);
+		atomwaiters = w :: atomwaiters;
+		setplain(res, "async", mkbool(1));
+		setplain(res, "value", pr);
+		return mkobj(res);
+	}
+	if(id == N_ATOMICS_NOTIFY){
+		i := atomidx(argat(argv, 1), o);
+		cnt := atomtoint(argat(argv, 2), o, 0);
+		if(atomshared(o) == 0)
+			return mkint(0);
+		if(cnt == 0)
+			return mkint(0);
+		addr := o.off + i * tabytes(k);
+		woken := 0;
+		nl2: list of ref JsRead->Obj = nil;
+		rl2: list of ref JsRead->Obj = nil;
+		for(l := atomwaiters; l != nil; l = tl l){
+			w := hd l;
+			match := 0;
+			if(cnt < 0 || woken < cnt){
+				bv := getplain(w, "@@buf");
+				if(bv.tag == JsRead->VOBJ &&
+				   o.pval.tag == JsRead->VOBJ &&
+				   bv.o == o.pval.o &&
+				   int numval(getplain(w,
+				    "@@addr")) == addr){
+					match = 1;
+					woken++;
+				}
+			}
+			if(match != 0)
+				rl2 = w :: rl2;
+			else
+				nl2 = w :: nl2;
+		}
+		atomwaiters = nl2;
+		for(l = rl2; l != nil; l = tl l){
+			w := hd l;
+			resolvep(getplain(w, "@@p"), mkstr("ok"));
+		}
+		return mkint(woken);
+	}
+	i := atomidx(argat(argv, 1), o);
+	if(id == N_ATOMICS_LOAD)
+		return taelem(o, i);
+	if(id == N_ATOMICS_STORE){
+		sv := argat(argv, 2);
+		if(k == TA_BIGINT64 || k == TA_BIGUINT64){
+			v := atomval(k, sv);
+			taset1(o, i, v);
+			return v;
+		}
+		x := numval(toprim(curg, currr, sv, "number"));
+		stored := tacoerce(k, mkreal(x));
+		taset1(o, i, stored);
+		if(isnanx(x))
+			return mkint(0);
+		if(isinfx(x))
+			return mkreal(x);
+		if(x > -2147483648.0 && x < 2147483648.0)
+			return mkint(truncr(x));
+		sgn := 1.0;
+		if(x < 0.0){
+			sgn = -1.0;
+			x = -x;
+		}
+		if(mt != nil)
+			x = mt->floor(x);
+		return mkreal(sgn * x);
+	}
+	if(id == N_ATOMICS_CMPXCHG){
+		exp := atomval(k, argat(argv, 2));
+		repl := atomval(k, argat(argv, 3));
+		cur := taelem(o, i);
+		if(atomvEq(k, cur, exp))
+			taset1(o, i, repl);
+		return cur;
+	}
+	v := atomval(k, argat(argv, 2));
+	cur := taelem(o, i);
+	oldb := atomtobig(k, cur);
+	vb := atomtobig(k, v);
+	resb := vb;
+	if(id == N_ATOMICS_ADD)
+		resb = oldb + vb;
+	else if(id == N_ATOMICS_SUB)
+		resb = oldb - vb;
+	else if(id == N_ATOMICS_AND)
+		resb = atommask(k, oldb) & atommask(k, vb);
+	else if(id == N_ATOMICS_OR)
+		resb = atommask(k, oldb) | atommask(k, vb);
+	else if(id == N_ATOMICS_XOR)
+		resb = atommask(k, oldb) ^ atommask(k, vb);
+	else
+		resb = vb;
+	if(k == TA_BIGINT64 || k == TA_BIGUINT64){
+		resb = resb;
+	}else
+		resb = atommask(k, resb);
+	nv := atomfrombig(k, resb);
+	taset1(o, i, nv);
+	return cur;
 }
 
 # BigInt in the given radix (2..36)
@@ -31100,105 +31432,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			spec.o.elems[i7s] = recv.o.elems[lo + i7s];
 		return spec;
 	}
-	if(id >= N_ATOMICS_ADD && id <= N_ATOMICS_PAUSE){
-		if(id == N_ATOMICS_PAUSE)
-			return mkundef();
-		if(id == N_ATOMICS_ISLOCKFREE){
-			n := int numval(toprim(g, rr, argat(argv, 0), "number"));
-			return mkbool(n == 1 || n == 2 || n == 4 || n == 8);
-		}
-		tv: JsRead->V;
-		base := 0;
-		if(recv.tag == JsRead->VOBJ && recv.o.nkind == OK_LIST &&
-		   recv.o.takind != 0)
-			tv = recv;
-		else{
-			tv = argat(argv, 0);
-			base = 1;
-		}
-		if(tv.tag != JsRead->VOBJ || tv.o.nkind != OK_LIST ||
-		   tv.o.takind == 0)
-			typethrow("not a typed array");
-		o := tv.o;
-		k := o.takind;
-		if(k == TA_FLOAT32 || k == TA_FLOAT64 || k == TA_BIGINT64 ||
-		   k == TA_BIGUINT64)
-			typethrow("not an integer typed array");
-		i := int numval(toprim(g, rr, argat(argv, base), "number"));
-		if(i < 0 || i >= o.nelem)
-			errthrow(E_RANGE, "index out of range");
-		bb := tahasbuf(o);
-		cur := o.elems[i];
-		if(bb != nil)
-			cur = tadec1(bb, o.off + i * tabytes(k), k);
-		if(id == N_ATOMICS_LOAD)
-			return cur;
-		if(id == N_ATOMICS_STORE){
-			v := tacoerce(k, argat(argv, base+1));
-			o.elems[i] = v;
-			if(bb != nil)
-				taenc1(bb, o.off + i * tabytes(k), k, v);
-			return v;
-		}
-		if(id == N_ATOMICS_WAIT){
-			expected := tacoerce(k, argat(argv, base+1));
-			if(veq(cur, expected))
-				return mkstr("timed-out");
-			return mkstr("not-equal");
-		}
-		if(id == N_ATOMICS_NOTIFY)
-			return mkint(0);
-		if(id == N_ATOMICS_WAITASYNC){
-			expected := tacoerce(k, argat(argv, base+1));
-			res := ref JsRead->Obj;
-			res.nkind = OK_PLAIN;
-			if(!veq(cur, expected)){
-				setplain(res, "async", mkbool(0));
-				setplain(res, "value", mkstr("not-equal"));
-				return mkobj(res);
-			}
-			if(argv != nil && len argv > base+2){
-				setplain(res, "async", mkbool(0));
-				setplain(res, "value", mkstr("timed-out"));
-				return mkobj(res);
-			}
-			setplain(res, "async", mkbool(1));
-			setplain(res, "value", newpromise());
-			return mkobj(res);
-		}
-		old := cur;
-		if(id == N_ATOMICS_CMPXCHG){
-			exp := tacoerce(k, argat(argv, base+1));
-			if(veq(old, exp)){
-				nv := tacoerce(k, argat(argv, base+2));
-				o.elems[i] = nv;
-				if(bb != nil)
-					taenc1(bb, o.off + i * tabytes(k),
-						k, nv);
-			}
-			return old;
-		}
-		v := tacoerce(k, argat(argv, base+1));
-		x := int numval(old);
-		y := int numval(v);
-		if(id == N_ATOMICS_ADD)
-			x = x + y;
-		else if(id == N_ATOMICS_SUB)
-			x = x - y;
-		else if(id == N_ATOMICS_AND)
-			x = x & y;
-		else if(id == N_ATOMICS_OR)
-			x = x | y;
-		else if(id == N_ATOMICS_XOR)
-			x = x ^ y;
-		else
-			x = y;
-		nv2 := tacoerce(k, mkint(x));
-		o.elems[i] = nv2;
-		if(bb != nil)
-			taenc1(bb, o.off + i * tabytes(k), k, nv2);
-		return old;
-	}
+	if(id >= N_ATOMICS_ADD && id <= N_ATOMICS_PAUSE)
+		return atomics_native(g, rr, id, argv);
 	if(id == N_BIGINT_CTOR){
 		# BigInt has [[Construct]] but throws for any NewTarget
 		if(wasctor)
@@ -50307,6 +50542,12 @@ if(root.tag != JsRead->VFUNC){
 	setplain(atom, "waitAsync", mkn(N_ATOMICS_WAITASYNC, "waitAsync"));
 	setplain(atom, "pause", mkn(N_ATOMICS_PAUSE, "pause"));
 	setplain(atom, "@@toStringTag", mkstr("Atomics"));
+	pfset(atom, "@@toStringTag", P_NONENUM | P_NONWRITE, 1);
+	atomnames := array[] of {"add", "sub", "and", "or", "xor",
+		"exchange", "compareExchange", "load", "store",
+		"isLockFree", "wait", "notify", "waitAsync", "pause"};
+	for(ain := 0; ain < len atomnames; ain++)
+		pfset(atom, atomnames[ain], P_NONENUM, 1);
 	setg(g, "Atomics", mkobj(atom));
 	setg(g, "DataView", mknative(N_DVIEW_CTOR));
 	dvproto = ref JsRead->Obj;
