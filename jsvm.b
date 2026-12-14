@@ -21568,7 +21568,13 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			mmw0 := 0;
 			if(mvw0.tag != JsRead->VUNDEF)
 				mmw0 = tdint(mvw0);
-			mcw0 := tdmonthcode(x);
+			mcvw0 := getprop(x, "monthCode");
+			mcstrw0 := "";
+			mchavew0 := 0;
+			if(mcvw0.tag != JsRead->VUNDEF){
+				mcstrw0 = tdmcodestr(mcvw0);
+				mchavew0 = 1;
+			}
 			ywv0 := getprop(x, "year");
 			yyw0 := 0;
 			if(ywv0.tag != JsRead->VUNDEF)
@@ -21585,14 +21591,22 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			   opts9.tag != JsRead->VFUNC)
 				typethrow("options must be an object");
 			tdsetoverflow(opts9);
-			if(hw == 0 && mmw0 == 0 && mcw0 <= 0 &&
+			if(hw == 0 && mmw0 == 0 && mchavew0 == 0 &&
 			   ywv0.tag == JsRead->VUNDEF)
 				typethrow("at least one property must be provided");
+			mcw0 := -1;
+			mclw0 := 0;
+			if(mchavew0 != 0)
+				(mcw0, mclw0) = tdmcodeparse(mcstrw0);
 			# a month and monthCode that disagree are rejected after
 			# the options have been read
 			if(mcw0 > 0 && mmw0 != 0 && mcw0 != mmw0)
 				errthrow(E_RANGE, "month and monthCode conflict");
 			calpw := tdcalv(recv.o);
+			# a monthCode must be valid for the calendar
+			if(mcw0 > 0 && (mcw0 > tdmaxmonth(calpw) ||
+			   (mclw0 != 0 && tdleapcal(calpw) == 0)))
+				errthrow(E_RANGE, "invalid monthCode");
 			if(calpw != "iso8601" && calpw != "gregory" &&
 			   calpw != "japanese" && calpw != "buddhist" &&
 			   calpw != "roc"){
