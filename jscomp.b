@@ -272,6 +272,8 @@ scantmpl(src: string, st: int): (string, int, int, string)
 						hv := hexval(src[i+k]);
 						if(hv < 0)
 							break;
+						if(h > (16r10FFFF - hv) / 16)
+							return ("", 0, i, "SyntaxError: invalid Unicode escape sequence");
 						h = h * 16 + hv;
 						k++;
 						ok = 1;
@@ -279,7 +281,8 @@ scantmpl(src: string, st: int): (string, int, int, string)
 					if(ok && i + k < n && src[i+k] == '}'){
 						out += sys->sprint("%c", h);
 						i += k;
-					}
+					}else
+						return ("", 0, i, "SyntaxError: invalid Unicode escape sequence");
 				}else{
 					ok = 1;
 					for(j := 0; j < 4; j++){
@@ -680,6 +683,8 @@ lex(src: string): string
 							while(i + k < n && src[i+k] != '}'){
 								hv := hexval(src[i+k]);
 								if(hv < 0) break;
+								if(h > (16r10FFFF - hv) / 16)
+									return "SyntaxError: invalid Unicode escape sequence";
 								h = h * 16 + hv;
 								k++;
 								ok = 1;

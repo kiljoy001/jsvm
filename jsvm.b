@@ -21009,6 +21009,8 @@ rxupper(c: int): int
 		return 16r38E;
 	if(c == 16r3CE)
 		return 16r38F;
+	if(c >= 16r10428 && c <= 16r1044F)
+		return c - 40;
 	if(c == 16r3D0)
 		return 16r392;
 	if(c == 16r3D1)
@@ -21066,6 +21068,10 @@ rxcanon(c: int, uni: int): int
 			return 16r1E61;
 		if(c == 16r1FBE)
 			return 16r3B9;
+		if(c >= 16r10400 && c <= 16r10427)
+			return c + 40;
+		if(c >= 16r10428 && c <= 16r1044F)
+			return c;
 		if(c == 16r17F || c == 's' || c == 'S')
 			return 's';
 		if(c == 16r212A || c == 'k' || c == 'K')
@@ -21176,12 +21182,13 @@ rxesc(s: string, i: int): (int, int)
 			return (h1 * 16 + h2, i + 3);
 	}
 	if(e == 'u'){
-		if(i + 1 < len s && s[i+1] == '{'){
+		if(i + 1 < len s && s[i+1] == '{' &&
+		   (rxflags & (16 | 128)) != 0){
 			v := 0;
 			j := i + 2;
 			ok := 0;
 			while(j < len s && s[j] != '}'){
-				if(s[j] == '0'){
+				if(s[j] == '0' && v == 0){
 					j++;
 					ok = 1;
 					continue;
@@ -21406,6 +21413,13 @@ rxclass(s: string, i: int): (string, int)
 	}
 	if(i < len s && s[i] == ']')
 		i++;
+	if((rxflags & 2) != 0){
+		for(k = 'a'; k <= 'z'; k++)
+			if(set[k] == '1' || set[k-32] == '1'){
+				set[k] = '1';
+				set[k-32] = '1';
+			}
+	}
 	rxcoff = coff;
 	rxcntv = ccnt;
 	rxcneg = neg;
