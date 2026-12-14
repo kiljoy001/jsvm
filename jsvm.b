@@ -19729,42 +19729,42 @@ intlcurrencydigits(cur: string): int
 	return 2;
 }
 
-intlunitdisp(o: ref JsRead->Obj, unit: string, disp: string): (string, string, string)
+intlunitdisp(o: ref JsRead->Obj, unit: string, disp: string): (string, string, string, string)
 {
 	lang := intllang(o.tstr, 0);
-	# returns (before, space, after) around the number
+	# returns (before, beforeSpace, afterSpace, after)
 	if(unit == "percent")
-		return ("", "", "%");
+		return ("", "", "", "%");
 	if(unit == "kilometer-per-hour"){
 		if(disp == "long"){
 			if(lang == "de")
-				return ("", " ", "Kilometer pro Stunde");
+				return ("", "", " ", "Kilometer pro Stunde");
 			if(lang == "ja")
-				return ("時速 ", " ", "キロメートル");
+				return ("時速", " ", " ", "キロメートル");
 			if(lang == "ko")
-				return ("시속 ", "", "킬로미터");
+				return ("시속", " ", "", "킬로미터");
 			if(lang == "zh")
-				return ("每小時 ", " ", "公里");
-			return ("", " ", "kilometers per hour");
+				return ("每小時", " ", " ", "公里");
+			return ("", "", " ", "kilometers per hour");
 		}
 		if(lang == "ja"){
 			if(disp == "narrow")
-				return ("", "", "km/h");
-			return ("", " ", "km/h");
+				return ("", "", "", "km/h");
+			return ("", "", " ", "km/h");
 		}
 		if(lang == "zh"){
 			if(disp == "narrow")
-				return ("", "", "公里/小時");
-			return ("", " ", "公里/小時");
+				return ("", "", "", "公里/小時");
+			return ("", "", " ", "公里/小時");
 		}
 		if(lang == "ko")
-			return ("", "", "km/h");
+			return ("", "", "", "km/h");
 		if(disp == "narrow"){
 			if(lang == "de")
-				return ("", " ", "km/h");
-			return ("", "", "km/h");
+				return ("", "", " ", "km/h");
+			return ("", "", "", "km/h");
 		}
-		return ("", " ", "km/h");
+		return ("", "", " ", "km/h");
 	}
 	if(disp == "long"){
 		out := "";
@@ -19775,11 +19775,95 @@ intlunitdisp(o: ref JsRead->Obj, unit: string, disp: string): (string, string, s
 			else
 				out += c;
 		}
-		return ("", " ", out);
+		return ("", "", " ", out);
 	}
 	if(disp == "narrow")
-		return ("", "", unit);
-	return ("", " ", unit);
+		return ("", "", "", unit);
+	return ("", "", " ", unit);
+}
+
+intlnbspstr(): string
+{
+	return sys->sprint("%c", 160);
+}
+
+intlcompactinfo(lang: string, disp: string, e: int): (int, string, string)
+{
+	if(lang == "en"){
+		if(e < 3)
+			return (0, "", "");
+		p := (e / 3) * 3;
+		if(p == 3){
+			if(disp == "long")
+				return (3, "thousand", " ");
+			return (3, "K", "");
+		}
+		if(p == 6){
+			if(disp == "long")
+				return (6, "million", " ");
+			return (6, "M", "");
+		}
+		if(p == 9){
+			if(disp == "long")
+				return (9, "billion", " ");
+			return (9, "B", "");
+		}
+		if(disp == "long")
+			return (12, "trillion", " ");
+		return (12, "T", "");
+	}
+	if(lang == "de"){
+		if(disp == "short"){
+			if(e < 6)
+				return (0, "", "");
+			p := (e / 3) * 3;
+			if(p == 6)
+				return (6, "Mio.", intlnbspstr());
+			if(p == 9)
+				return (9, "Mrd.", intlnbspstr());
+			return (12, "Bio.", intlnbspstr());
+		}
+		if(e < 3)
+			return (0, "", "");
+		p := (e / 3) * 3;
+		if(p == 3)
+			return (3, "Tausend", " ");
+		if(p == 6)
+			return (6, "Millionen", " ");
+		if(p == 9)
+			return (9, "Milliarden", " ");
+		return (12, "Billionen", " ");
+	}
+	if(lang == "ja"){
+		if(e >= 8)
+			return (8, "億", "");
+		if(e >= 4)
+			return (4, "万", "");
+		return (0, "", "");
+	}
+	if(lang == "ko"){
+		if(e >= 8)
+			return (8, "억", "");
+		if(e >= 4)
+			return (4, "만", "");
+		if(e >= 3)
+			return (3, "천", "");
+		return (0, "", "");
+	}
+	if(lang == "zh"){
+		if(e >= 8)
+			return (8, "億", "");
+		if(e >= 4)
+			return (4, "萬", "");
+		return (0, "", "");
+	}
+	if(e >= 3){
+		p := (e / 3) * 3;
+		if(disp == "long")
+			return (p, "thousand", " ");
+		return (p, "K", "");
+	}
+	return (0, "", "");
 }
 
 intlnumformatparts(o: ref JsRead->Obj, xv: JsRead->V): ref JsRead->Obj
@@ -19798,6 +19882,7 @@ intlnumformatparts(o: ref JsRead->Obj, xv: JsRead->V): ref JsRead->Obj
 	currencyDisplay := intlstr(o, "currencyDisplay", "symbol");
 	unit := intlstr(o, "unit", "");
 	unitDisplay := intlstr(o, "unitDisplay", "short");
+	compactDisplay := intlstr(o, "compactDisplay", "short");
 	lang := intllang(o.tstr, 0);
 	region := intllang(o.tstr, 2);
 	(fsep, gsep, gt) := intlnumlocale(o);
@@ -19857,12 +19942,48 @@ intlnumformatparts(o: ref JsRead->Obj, xv: JsRead->V): ref JsRead->Obj
 	isZero := 0;
 	intp := "0";
 	frac := "";
+	hasExp := 0;
+	expVal := 0;
+	compactSuffix := "";
+	compactSep := "";
 	if(isNan || isInf){
 	}# else finite compute below
 	else{
 		(dg, e) := intldecdigits(ax);
+		if(notation == "scientific" || notation == "engineering"){
+			if(dg != "0"){
+				if(notation == "engineering"){
+					if(e >= 0)
+						expVal = (e / 3) * 3;
+					else
+						expVal = -(((-e) + 2) / 3) * 3;
+				}else
+					expVal = e;
+				e = e - expVal;
+			}
+			hasExp = 1;
+		}
+		compactOn := notation == "compact";
+		if(compactOn){
+			sp := 0;
+			csfx := "";
+			csep := "";
+			(sp, csfx, csep) = intlcompactinfo(lang,
+				compactDisplay, e);
+			compactSuffix = csfx;
+			compactSep = csep;
+			e = e - sp;
+			hasS = 1;
+			minsig = 1;
+			if(e + 1 > 2)
+				maxsig = e + 1;
+			else
+				maxsig = 2;
+		}
 		useSig := 0;
-		if(hasS){
+		if(compactOn)
+			useSig = 1;
+		else if(hasS){
 			if(minfOpt.tag != JsRead->VUNDEF ||
 			   maxfOpt.tag != JsRead->VUNDEF){
 				if(priority == "auto")
@@ -19955,7 +20076,7 @@ intlnumformatparts(o: ref JsRead->Obj, xv: JsRead->V): ref JsRead->Obj
 		if(currencySign == "accounting" && lang != "de")
 			useAccounting = 1;
 		if(lang == "de"){
-			suffixCur = " ";
+			suffixCur = intlnbspstr();
 			curBefore = 0;
 		}else{
 			prefixCur = curDisp;
@@ -19963,10 +20084,13 @@ intlnumformatparts(o: ref JsRead->Obj, xv: JsRead->V): ref JsRead->Obj
 		}
 	}
 	# parts assembly for non-finite
+	nanStr := "NaN";
+	if(lang == "zh")
+		nanStr = "非數值";
 	if(isNan){
 		if(want == "+")
 			intladdpart(parts, "plusSign", "+");
-		intladdpart(parts, "nan", "NaN");
+		intladdpart(parts, "nan", nanStr);
 		return parts;
 	}
 	if(isInf){
@@ -19982,12 +20106,17 @@ intlnumformatparts(o: ref JsRead->Obj, xv: JsRead->V): ref JsRead->Obj
 		intp = zerosn(minint - len intp) + intp;
 	# unit before text precedes the sign for some locales
 	unitBefore := "";
+	unitBspace := "";
 	unitSpace := "";
 	unitAfter := "";
 	if(style == "unit"){
-		(unitBefore, unitSpace, unitAfter) = intlunitdisp(o, unit, unitDisplay);
-		if(unitBefore != "")
-			intladdpart(parts, "literal", unitBefore);
+		(unitBefore, unitBspace, unitSpace, unitAfter) = intlunitdisp(o,
+			unit, unitDisplay);
+		if(unitBefore != ""){
+			intladdpart(parts, "unit", unitBefore);
+			if(unitBspace != "")
+				intladdpart(parts, "literal", unitBspace);
+		}
 	}
 	# accounting negative wraps all
 	acctOpen := 0;
@@ -20014,6 +20143,21 @@ intlnumformatparts(o: ref JsRead->Obj, xv: JsRead->V): ref JsRead->Obj
 	if(len frac > 0){
 		intladdpart(parts, "decimal", fsep);
 		intladdpart(parts, "fraction", frac);
+	}
+	if(hasExp != 0){
+		intladdpart(parts, "exponentSeparator", "E");
+		if(expVal < 0){
+			intladdpart(parts, "exponentMinusSign", "-");
+			intladdpart(parts, "exponentInteger",
+				inttostr(-expVal, 10));
+		}else
+			intladdpart(parts, "exponentInteger",
+				inttostr(expVal, 10));
+	}
+	if(notation == "compact" && compactSuffix != ""){
+		if(compactSep != "")
+			intladdpart(parts, "literal", compactSep);
+		intladdpart(parts, "compact", compactSuffix);
 	}
 	if(style == "currency" && curBefore == 0){
 		if(suffixCur != "")
