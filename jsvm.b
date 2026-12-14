@@ -92,7 +92,9 @@ N_PROMISE_RESOLVE_S, N_PROMISE_REJECT_S, N_PROMISE_ALL, N_PROMISE_RACE,
 N_PROMISE_ALLSETTLED, N_PROMISE_ANY, N_COMBF, N_COMBR,
 N_PROMISECAP_EXEC, N_SPECIES_GET,
 N_DS_CTOR, N_ADS_CTOR, N_DS_USE, N_DS_ADOPT, N_DS_DEFER, N_DS_MOVE,
-N_DS_DISPOSE, N_ADS_DISPOSEASYNC, N_DS_DISPOSED, N_SUPERR_CTOR,
+N_DS_DISPOSE, N_ADS_DISPOSEASYNC, N_DS_DISPOSED, N_ADS_USE, N_ADS_ADOPT,
+N_ADS_DEFER, N_ADS_MOVE, N_ADS_DISPOSED, N_DS_STEP, N_DS_STEPERR,
+N_SUPERR_CTOR,
 N_ERR_TOSTRING, N_ERROR_ISERROR, N_JSON_RAWJSON, N_JSON_ISRAWJSON,
 N_ITER_ZIP, N_ITER_ZIPKEYED, N_MAP_GROUPBY,
 N_WMAP_SET, N_WMAP_GET, N_WMAP_HAS, N_WMAP_DELETE,
@@ -114,6 +116,7 @@ N_TA_SUBARRAY, N_TA_SET, N_TA_SLICE, N_TA_TAG,
 N_ITER_CTOR, N_ITER_FROM, N_ITER_CONCAT, N_ITER_MAP, N_ITER_FILTER,
 N_ITER_TAKE, N_ITER_DROP, N_ITER_FLATMAP, N_ITER_REDUCE, N_ITER_TOARRAY,
 N_ITER_FOREACH, N_ITER_SOME, N_ITER_EVERY, N_ITER_FIND,
+N_ITER_TT_GET, N_ITER_TT_SET, N_ITER_CTOR_GET, N_ITER_CTOR_SET,
 N_BIGINT_CTOR, N_BIGINT_ASINT, N_BIGINT_ASUINT, N_BIGINT_VALUEOF,
 N_TYPEDARRAY_CTOR, N_TA_FROM, N_TA_OF,
 N_ARR_SHIFT, N_ARR_UNSHIFT,
@@ -690,20 +693,88 @@ setloc_has(o: ref JsRead->Obj, v: JsRead->V): int
 }
 
 # resource stack helpers
-ds_entry(v: JsRead->V, m: JsRead->V): JsRead->V
+ds_entry(v: JsRead->V, m: JsRead->V, mode: int): JsRead->V
 {
 	e := newlist();
 	listpush(e, v);
 	listpush(e, m);
+	listpush(e, mkint(mode));
 	return mkobj(e);
 }
 
-ds_push(o: ref JsRead->Obj, v: JsRead->V, m: JsRead->V)
+ds_push(o: ref JsRead->Obj, v: JsRead->V, m: JsRead->V, mode: int)
 {
 	el := getplain(o, "@@dse");
 	if(el.tag != JsRead->VOBJ)
 		return;
-	listpush(el.o, ds_entry(v, m));
+	listpush(el.o, ds_entry(v, m, mode));
+}
+
+ads_error(S: ref JsRead->Obj, ev: JsRead->V)
+{
+	if(!hasplain(S, "@@err"))
+		setplain(S, "@@err", ev);
+	else
+		setplain(S, "@@err",
+			ds_throw_chain(ev, getplain(S, "@@err")));
+}
+
+ads_continue(S: ref JsRead->Obj)
+{
+	el := getplain(S, "@@dse");
+	idx := int numval(getplain(S, "@@idx"));
+	while(el.tag == JsRead->VOBJ && idx >= 0){
+		e := el.o.elems[idx];
+		idx--;
+		setplain(S, "@@idx", mkint(idx));
+		if(e.tag != JsRead->VOBJ || e.o.nkind != OK_LIST ||
+		   e.o.nelem < 2)
+			continue;
+		vv := e.o.elems[0];
+		mv := e.o.elems[1];
+		mode := 0;
+		if(e.o.nelem >= 3)
+			mode = int numval(e.o.elems[2]);
+		if(mode == 3){
+			cont := bindfn(mknative(N_DS_STEP),
+				mkobj(S));
+			attach(mkundef(), cont, mkundef(), mkundef());
+			return;
+		}
+		res: JsRead->V;
+		threw := 0;
+		{
+			if(mode == 0)
+				res = callv(curg, currr, mv, vv, nil);
+			else if(mode == 1){
+				onea := array[1] of JsRead->V;
+				onea[0] = vv;
+				res = callv(curg, currr, mv, mkundef(),
+					onea);
+			}else
+				res = callv(curg, currr, mv, mkundef(),
+					nil);
+		} exception ex {
+		"js: throw" =>
+			ev := throwval;
+			throwval.tag = JsRead->VUNDEF;
+			ads_error(S, ev);
+			threw = 1;
+		"*" =>
+			raise ex;
+		}
+		if(threw != 0)
+			continue;
+		cont := bindfn(mknative(N_DS_STEP), mkobj(S));
+		errc := bindfn(mknative(N_DS_STEPERR), mkobj(S));
+		attach(res, cont, errc, mkundef());
+		return;
+	}
+	p := getplain(S, "@@p");
+	if(hasplain(S, "@@err"))
+		rejectp(p, getplain(S, "@@err"));
+	else
+		resolvep(p, mkundef());
 }
 
 ds_throw_chain(e: JsRead->V, errv: JsRead->V): JsRead->V
@@ -735,10 +806,19 @@ ds_dispose(o: ref JsRead->Obj, async: int): JsRead->V
 				continue;
 			vv := e.o.elems[0];
 			mv := e.o.elems[1];
+			mode := 0;
+			if(e.o.nelem >= 3)
+				mode = int numval(e.o.elems[2]);
 			{
-				onea := array[1] of JsRead->V;
-				onea[0] = vv;
-				callv(curg, currr, mv, mkundef(), onea);
+				if(mode == 0)
+					callv(curg, currr, mv, vv, nil);
+				else if(mode == 1){
+					onea := array[1] of JsRead->V;
+					onea[0] = vv;
+					callv(curg, currr, mv, mkundef(),
+						onea);
+				}else
+					callv(curg, currr, mv, mkundef(), nil);
 			} exception ex {
 			"js: throw" =>
 				if(errv.tag == JsRead->VUNDEF)
@@ -31293,11 +31373,16 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					}
 					listpush(no, v);
 				}
-			}else if(x.tag == JsRead->VOBJ){
-				iv := getprop(x, "@@iterator");
+			}else{
+				xv := x;
+				if(x.tag != JsRead->VOBJ &&
+				   x.tag != JsRead->VFUNC &&
+				   x.tag != VNATIVE)
+					xv = mkboxprim(x);
+				iv := getprop(xv, "@@iterator");
 				if(getmeth(iv) != 0){
 					itar = 1;
-					it := callv(g, rr, iv, x, nil);
+					it := callv(g, rr, iv, xv, nil);
 					lastit = it;
 					nv := getprop(it, "next");
 					# an abrupt completion closes the iterator
@@ -31321,9 +31406,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 						raise ex9;
 					}
 				}else{
-					n := int numval(getprop(x, "length"));
+					n := int numval(getprop(xv, "length"));
 					for(i = 0; i < n; i++){
-						v := getindex(x, mkint(i));
+						v := getindex(xv, mkint(i));
 						if(havemf){
 							two := array[2] of JsRead->V;
 							two[0] = v;
@@ -31981,58 +32066,79 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			o.proto = spd2;
 		return mkobj(o);
 	}
-	if(id == N_DS_USE){
-		if(recv.tag != JsRead->VOBJ || !hasplain(recv.o, "@@dse"))
+	if(id == N_DS_USE || id == N_ADS_USE){
+		expAsync := 0;
+		if(id == N_ADS_USE)
+			expAsync = 1;
+		if(recv.tag != JsRead->VOBJ || !hasplain(recv.o, "@@dse") ||
+		   truthy(getplain(recv.o, "@@dsa")) != expAsync)
 			typethrow("not a DisposableStack");
 		if(truthy(getplain(recv.o, "@@dsp")))
-			typethrow("DisposableStack already disposed");
+			errthrow(E_REF, "DisposableStack already disposed");
 		v := argat(argv, 0);
-		if(v.tag == JsRead->VUNDEF || v.tag == JsRead->VNULL)
+		if(v.tag == JsRead->VUNDEF || v.tag == JsRead->VNULL){
+			if(expAsync != 0)
+				ds_push(recv.o, v, mkundef(), 3);
 			return v;
+		}
 		if(v.tag != JsRead->VOBJ && v.tag != JsRead->VFUNC)
 			typethrow("value is not an object");
 		m := mkundef();
-		if(truthy(getplain(recv.o, "@@dsa")))
+		if(expAsync != 0){
 			m = getprop(v, "@@asyncDispose");
-		if(m.tag != JsRead->VFUNC && m.tag != VNATIVE)
+			if(!callable(m))
+				m = getprop(v, "@@dispose");
+		}else
 			m = getprop(v, "@@dispose");
-		if(m.tag != JsRead->VFUNC && m.tag != VNATIVE)
+		if(!callable(m))
 			typethrow("value is not disposable");
-		ds_push(recv.o, v, m);
+		ds_push(recv.o, v, m, 0);
 		return v;
 	}
-	if(id == N_DS_ADOPT){
-		if(recv.tag != JsRead->VOBJ || !hasplain(recv.o, "@@dse"))
+	if(id == N_DS_ADOPT || id == N_ADS_ADOPT){
+		expAsync := 0;
+		if(id == N_ADS_ADOPT)
+			expAsync = 1;
+		if(recv.tag != JsRead->VOBJ || !hasplain(recv.o, "@@dse") ||
+		   truthy(getplain(recv.o, "@@dsa")) != expAsync)
 			typethrow("not a DisposableStack");
 		if(truthy(getplain(recv.o, "@@dsp")))
-			typethrow("DisposableStack already disposed");
+			errthrow(E_REF, "DisposableStack already disposed");
 		v := argat(argv, 0);
 		m := argat(argv, 1);
 		if(!callable(m))
 			typethrow("onDispose is not callable");
-		ds_push(recv.o, v, m);
+		ds_push(recv.o, v, m, 1);
 		return v;
 	}
-	if(id == N_DS_DEFER){
-		if(recv.tag != JsRead->VOBJ || !hasplain(recv.o, "@@dse"))
+	if(id == N_DS_DEFER || id == N_ADS_DEFER){
+		expAsync := 0;
+		if(id == N_ADS_DEFER)
+			expAsync = 1;
+		if(recv.tag != JsRead->VOBJ || !hasplain(recv.o, "@@dse") ||
+		   truthy(getplain(recv.o, "@@dsa")) != expAsync)
 			typethrow("not a DisposableStack");
 		if(truthy(getplain(recv.o, "@@dsp")))
-			typethrow("DisposableStack already disposed");
+			errthrow(E_REF, "DisposableStack already disposed");
 		m := argat(argv, 0);
 		if(!callable(m))
 			typethrow("onDispose is not callable");
-		ds_push(recv.o, mkundef(), m);
+		ds_push(recv.o, mkundef(), m, 2);
 		return mkundef();
 	}
-	if(id == N_DS_MOVE){
-		if(recv.tag != JsRead->VOBJ || !hasplain(recv.o, "@@dse"))
+	if(id == N_DS_MOVE || id == N_ADS_MOVE){
+		expAsync := 0;
+		if(id == N_ADS_MOVE)
+			expAsync = 1;
+		if(recv.tag != JsRead->VOBJ || !hasplain(recv.o, "@@dse") ||
+		   truthy(getplain(recv.o, "@@dsa")) != expAsync)
 			typethrow("not a DisposableStack");
 		if(truthy(getplain(recv.o, "@@dsp")))
-			typethrow("DisposableStack already disposed");
+			errthrow(E_REF, "DisposableStack already disposed");
 		iso := ref JsRead->Obj;
 		iso.nkind = OK_PLAIN;
 		iso.proto = dsproto;
-		if(truthy(getplain(recv.o, "@@dsa"))){
+		if(expAsync != 0){
 			iso.proto = adsproto;
 			setplain(iso, "@@dsa", mkbool(1));
 		}else
@@ -32044,7 +32150,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		return mkobj(iso);
 	}
 	if(id == N_DS_DISPOSE){
-		if(recv.tag != JsRead->VOBJ || !hasplain(recv.o, "@@dse"))
+		if(recv.tag != JsRead->VOBJ || !hasplain(recv.o, "@@dse") ||
+		   truthy(getplain(recv.o, "@@dsa")))
 			typethrow("not a DisposableStack");
 		return ds_dispose(recv.o, 0);
 	}
@@ -32074,22 +32181,47 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		return p;
 	}
 	if(id == N_ADS_DISPOSEASYNC){
-		if(recv.tag != JsRead->VOBJ || !hasplain(recv.o, "@@dse"))
-			typethrow("not an AsyncDisposableStack");
 		p := newpromise();
-		{
-			ds_dispose(recv.o, 1);
-			resolvep(p, mkundef());
-		} exception ex {
-		"js: throw" =>
-			rejectp(p, throwval);
-		* =>
-			raise ex;
+		if(recv.tag != JsRead->VOBJ || !hasplain(recv.o, "@@dse") ||
+		   !truthy(getplain(recv.o, "@@dsa"))){
+			rejectp(p, mkerr(E_TYPE,
+				"not an AsyncDisposableStack"));
+			return p;
 		}
+		if(truthy(getplain(recv.o, "@@dsp"))){
+			resolvep(p, mkundef());
+			return p;
+		}
+		setplain(recv.o, "@@dsp", mkbool(1));
+		el := getplain(recv.o, "@@dse");
+		if(el.tag != JsRead->VOBJ)
+			el = mkobj(newlist());
+		S := ref JsRead->Obj;
+		S.nkind = OK_PLAIN;
+		setplain(S, "@@p", p);
+		setplain(S, "@@dse", el);
+		setplain(S, "@@idx", mkint(el.o.nelem - 1));
+		ads_continue(S);
 		return p;
 	}
-	if(id == N_DS_DISPOSED){
-		if(recv.tag != JsRead->VOBJ || !hasplain(recv.o, "@@dse"))
+	if(id == N_DS_STEP){
+		if(recv.tag == JsRead->VOBJ && hasplain(recv.o, "@@p"))
+			ads_continue(recv.o);
+		return mkundef();
+	}
+	if(id == N_DS_STEPERR){
+		if(recv.tag == JsRead->VOBJ && hasplain(recv.o, "@@p")){
+			ads_error(recv.o, argat(argv, 0));
+			ads_continue(recv.o);
+		}
+		return mkundef();
+	}
+	if(id == N_DS_DISPOSED || id == N_ADS_DISPOSED){
+		expAsync := 0;
+		if(id == N_ADS_DISPOSED)
+			expAsync = 1;
+		if(recv.tag != JsRead->VOBJ || !hasplain(recv.o, "@@dse") ||
+		   truthy(getplain(recv.o, "@@dsa")) != expAsync)
 			typethrow("not a DisposableStack");
 		return mkbool(truthy(getplain(recv.o, "@@dsp")));
 	}
@@ -33134,8 +33266,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return mkundef();
 		}
 	}
-	if((id >= N_ITER_CTOR && id <= N_ITER_FIND) || id == N_ITER_ZIP ||
-   id == N_ITER_ZIPKEYED){
+	if((id >= N_ITER_CTOR && id <= N_ITER_FIND) ||
+	   id == N_ITER_ZIP || id == N_ITER_ZIPKEYED ||
+	   id == N_ITER_TT_GET || id == N_ITER_TT_SET ||
+	   id == N_ITER_CTOR_GET || id == N_ITER_CTOR_SET){
 		nlim: int;
 		nlim = 0;
 		if(id == N_ITER_CTOR){
@@ -33389,6 +33523,36 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				ioz.proto = iterproto;
 			return mkobj(ioz);
 		}
+		if(id == N_ITER_TT_GET)
+			return mkstr("Iterator");
+		if(id == N_ITER_CTOR_GET)
+			return getg(curg, "Iterator");
+		if(id == N_ITER_TT_SET || id == N_ITER_CTOR_SET){
+			if(isobjv(recv) == 0)
+				typethrow("this is not an object");
+			if(recv.tag == JsRead->VOBJ &&
+			   recv.o == iterproto)
+				typethrow("cannot set Iterator.prototype property");
+			nm := "@@toStringTag";
+			if(id == N_ITER_CTOR_SET)
+				nm = "constructor";
+			if(recv.tag == JsRead->VOBJ){
+				if(hasplain(recv.o, nm)){
+					raws := getplain(recv.o, nm);
+					if(raws.tag == JsRead->VOBJ &&
+					   raws.o.nkind == OK_ACCESSOR)
+						typethrow("cannot redefine accessor");
+					if((pfget(recv.o, nm) &
+					    P_NONWRITE) != 0)
+						typethrow("property is read-only");
+					setplain(recv.o, nm,
+						argat(argv, 0));
+				}else
+					setplain(recv.o, nm, argat(argv, 0));
+				return mkundef();
+			}
+			typethrow("this is not an object");
+		}
 		if(recv.tag != JsRead->VOBJ && recv.tag != JsRead->VFUNC)
 			typethrow("this is not an object");
 		# symbol primitives are boxed here but are not Objects
@@ -33397,22 +33561,31 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			typethrow("this is not an object");
 		# argument validation happens before the iterator is looked up
 		if(id == N_ITER_TAKE || id == N_ITER_DROP){
-			nv0 := numval(toprim(g, rr, argat(argv, 0), "number"));
-			if(isnanx(nv0))
-				errthrow(E_RANGE, "limit must not be NaN");
-			if(isinfx(nv0)){
-				if(nv0 < 0.0)
-					errthrow(E_RANGE, "limit must be positive");
-				nlim = 1000000000;
-			}else if(nv0 <= -1000000.0 || nv0 >= 1000000.0){
-				if(nv0 < 0.0)
-					errthrow(E_RANGE, "limit must be positive");
-				nlim = 1000000000;
-			}else{
-				loi := truncr(nv0);
-				if(loi < 0)
-					errthrow(E_RANGE, "limit must be positive");
-				nlim = loi;
+			{
+				nv0 := numval(toprim(g, rr,
+					argat(argv, 0), "number"));
+				if(isnanx(nv0))
+					errthrow(E_RANGE, "limit must not be NaN");
+				if(isinfx(nv0)){
+					if(nv0 < 0.0)
+						errthrow(E_RANGE, "limit must be positive");
+					nlim = 1000000000;
+				}else if(nv0 <= -1000000.0 || nv0 >= 1000000.0){
+					if(nv0 < 0.0)
+						errthrow(E_RANGE, "limit must be positive");
+					nlim = 1000000000;
+				}else{
+					loi := truncr(nv0);
+					if(loi < 0)
+						errthrow(E_RANGE, "limit must be positive");
+					nlim = loi;
+				}
+			} exception e {
+			"*" =>
+				saved := throwval;
+				iterclosequiet(recv);
+				throwval = saved;
+				raise e;
 			}
 		}
 		if(id == N_ITER_MAP || id == N_ITER_FILTER ||
@@ -37333,13 +37506,53 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			no := ref JsRead->Obj;
 			no.nkind = OK_PLAIN;
 			src := argat(argv, 0);
-			if(src.tag == JsRead->VOBJ && src.o.nkind == OK_LIST)
-				for(i = 0; i < src.o.nelem; i++){
-					pair := src.o.elems[i];
-					if(pair.tag == JsRead->VOBJ && pair.o.nkind == OK_LIST &&
-					   pair.o.nelem >= 2)
-						setplain(no, strval(pair.o.elems[0]), pair.o.elems[1]);
+			if(src.tag == JsRead->VUNDEF ||
+			   src.tag == JsRead->VNULL)
+				typethrow("Object.fromEntries argument is not iterable");
+			iv := getprop(src, "@@iterator");
+			if(callable(iv) == 0)
+				typethrow("value is not iterable");
+			iterator := callv(curg, currr, iv, src, nil);
+			if(isobjv(iterator) == 0)
+				typethrow("iterator is not an object");
+			nv := getprop(iterator, "next");
+			if(callable(nv) == 0)
+				typethrow("iterator next is not a function");
+			for(;;){
+				nextres := callv(curg, currr, nv,
+					iterator, nil);
+				if(isobjv(nextres) == 0)
+					typethrow("iterator result is not an object");
+				if(truthy(getprop(nextres, "done")))
+					break;
+				item := getprop(nextres, "value");
+				if(isobjv(item) == 0){
+					iterclosequiet(iterator);
+					typethrow("iterator entry is not an object");
 				}
+				{
+					kv := getprop(item, "0");
+					vv := getprop(item, "1");
+					key := propekey(kv);
+					dsc := ref JsRead->Obj;
+					dsc.nkind = OK_PLAIN;
+					setplain(dsc, "value", vv);
+					setplain(dsc, "writable",
+						mkbool(1));
+					setplain(dsc, "enumerable",
+						mkbool(1));
+					setplain(dsc, "configurable",
+						mkbool(1));
+					if(defpropobj(no, key, dsc) == 0)
+						typethrow("cannot define property");
+				} exception e {
+				"*" =>
+					saved := throwval;
+					iterclosequiet(iterator);
+					throwval = saved;
+					raise e;
+				}
+			}
 			return mkobj(no);
 		}
 	}
@@ -49434,12 +49647,22 @@ if(root.tag != JsRead->VFUNC){
 	setplain(iterproto, "some", mkn(N_ITER_SOME, "some"));
 	setplain(iterproto, "every", mkn(N_ITER_EVERY, "every"));
 	setplain(iterproto, "find", mkn(N_ITER_FIND, "find"));
-	setplain(iterproto, "constructor", mkn(N_ITER_CTOR, "constructor"));
-	setplain(iterproto, "@@iterator", mknative(N_VALUEOF));
+	ittg := ref JsRead->Obj;
+	ittg.nkind = OK_ACCESSOR;
+	ittg.gfn = mkn(N_ITER_TT_GET, "get [Symbol.toStringTag]");
+	ittg.sfn = mkn(N_ITER_TT_SET, "set [Symbol.toStringTag]");
+	setplain(iterproto, "@@toStringTag", mkobj(ittg));
+	pfset(iterproto, "@@toStringTag", P_NONENUM, 1);
+	itcg := ref JsRead->Obj;
+	itcg.nkind = OK_ACCESSOR;
+	itcg.gfn = mkn(N_ITER_CTOR_GET, "get constructor");
+	itcg.sfn = mkn(N_ITER_CTOR_SET, "set constructor");
+	setplain(iterproto, "constructor", mkobj(itcg));
+	pfset(iterproto, "constructor", P_NONENUM, 1);
+	setplain(iterproto, "@@iterator",
+		mkn(N_VALUEOF, "[Symbol.iterator]"));
 	setplain(iterproto, "@@dispose", mkn(N_ITER_DISPOSE, "[Symbol.dispose]"));
 	natlen[N_ITER_DISPOSE] = 0;
-	setplain(iterproto, "@@toStringTag", mkstr("Iterator"));
-	pfset(iterproto, "@@toStringTag", P_NONENUM | P_NONWRITE, 1);
 	inhide := array[] of {"map", "filter", "take", "drop", "flatMap",
 		"reduce", "toArray", "forEach", "some", "every", "find",
 		"constructor", "@@iterator"};
@@ -50291,35 +50514,52 @@ if(root.tag != JsRead->VFUNC){
 	setplain(dsproto, "adopt", mkn(N_DS_ADOPT, "adopt"));
 	setplain(dsproto, "defer", mkn(N_DS_DEFER, "defer"));
 	setplain(dsproto, "move", mkn(N_DS_MOVE, "move"));
-	setplain(dsproto, "dispose", mkn(N_DS_DISPOSE, "dispose"));
-	setplain(dsproto, "@@dispose", mkn(N_DS_DISPOSE, "[Symbol.dispose]"));
+	dsdf := mkn(N_DS_DISPOSE, "dispose");
+	setplain(dsproto, "dispose", dsdf);
+	setplain(dsproto, "@@dispose", dsdf);
 	setplain(dsproto, "constructor", mkn(N_DS_CTOR, "DisposableStack"));
 	setplain(dsproto, "@@toStringTag", mkstr("DisposableStack"));
 	pfset(dsproto, "@@toStringTag", P_NONENUM | P_NONWRITE, 1);
+	pfset(dsproto, "use", P_NONENUM, 1);
+	pfset(dsproto, "adopt", P_NONENUM, 1);
+	pfset(dsproto, "defer", P_NONENUM, 1);
+	pfset(dsproto, "move", P_NONENUM, 1);
+	pfset(dsproto, "dispose", P_NONENUM, 1);
+	pfset(dsproto, "@@dispose", P_NONENUM, 1);
+	pfset(dsproto, "constructor", P_NONENUM, 1);
 	dsg := ref JsRead->Obj;
 	dsg.nkind = OK_ACCESSOR;
 	dsg.gfn = mkn(N_DS_DISPOSED, "get disposed");
 	setplain(dsproto, "disposed", mkobj(dsg));
+	pfset(dsproto, "disposed", P_NONENUM, 1);
 	setg(g, "DisposableStack", mkn(N_DS_CTOR, "DisposableStack"));
 	dsc := getnatprop(N_DS_CTOR);
 	setplain(dsc, "prototype", mkobj(dsproto));
 
 	adsproto = ref JsRead->Obj;
 	adsproto.nkind = OK_PLAIN;
-	setplain(adsproto, "use", mkn(N_DS_USE, "use"));
-	setplain(adsproto, "adopt", mkn(N_DS_ADOPT, "adopt"));
-	setplain(adsproto, "defer", mkn(N_DS_DEFER, "defer"));
-	setplain(adsproto, "move", mkn(N_DS_MOVE, "move"));
-	setplain(adsproto, "disposeAsync", mkn(N_ADS_DISPOSEASYNC, "disposeAsync"));
-	setplain(adsproto, "@@asyncDispose",
-		mkn(N_ADS_DISPOSEASYNC, "[Symbol.asyncDispose]"));
+	setplain(adsproto, "use", mkn(N_ADS_USE, "use"));
+	setplain(adsproto, "adopt", mkn(N_ADS_ADOPT, "adopt"));
+	setplain(adsproto, "defer", mkn(N_ADS_DEFER, "defer"));
+	setplain(adsproto, "move", mkn(N_ADS_MOVE, "move"));
+	adsdf := mkn(N_ADS_DISPOSEASYNC, "disposeAsync");
+	setplain(adsproto, "disposeAsync", adsdf);
+	setplain(adsproto, "@@asyncDispose", adsdf);
 	setplain(adsproto, "constructor", mkn(N_ADS_CTOR, "AsyncDisposableStack"));
 	setplain(adsproto, "@@toStringTag", mkstr("AsyncDisposableStack"));
 	pfset(adsproto, "@@toStringTag", P_NONENUM | P_NONWRITE, 1);
+	pfset(adsproto, "use", P_NONENUM, 1);
+	pfset(adsproto, "adopt", P_NONENUM, 1);
+	pfset(adsproto, "defer", P_NONENUM, 1);
+	pfset(adsproto, "move", P_NONENUM, 1);
+	pfset(adsproto, "disposeAsync", P_NONENUM, 1);
+	pfset(adsproto, "@@asyncDispose", P_NONENUM, 1);
+	pfset(adsproto, "constructor", P_NONENUM, 1);
 	adsg := ref JsRead->Obj;
 	adsg.nkind = OK_ACCESSOR;
-	adsg.gfn = mkn(N_DS_DISPOSED, "get disposed");
+	adsg.gfn = mkn(N_ADS_DISPOSED, "get disposed");
 	setplain(adsproto, "disposed", mkobj(adsg));
+	pfset(adsproto, "disposed", P_NONENUM, 1);
 	setg(g, "AsyncDisposableStack", mkn(N_ADS_CTOR, "AsyncDisposableStack"));
 	adsc := getnatprop(N_ADS_CTOR);
 	setplain(adsc, "prototype", mkobj(adsproto));
