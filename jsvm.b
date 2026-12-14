@@ -5765,6 +5765,8 @@ getprop(v: JsRead->V, name: string): JsRead->V
 		if(v.b == N_GENF_CTOR || v.b == N_AF_CTOR ||
 		   v.b == N_AGF_CTOR)
 			return mknative(N_FUNCTION);
+		if(v.b >= N_TA_INT8 && v.b <= N_TA_BIGUINT64)
+			return mknative(N_TYPEDARRAY_CTOR);
 		return mkobj(funcproto);
 	}
 	if(v.tag == JsRead->VUNDEF)
@@ -54348,6 +54350,8 @@ getprotoofv(cur: JsRead->V): JsRead->V
 		if(cur.b == N_GENF_CTOR || cur.b == N_AF_CTOR ||
 		   cur.b == N_AGF_CTOR)
 			return mknative(N_FUNCTION);
+		if(cur.b >= N_TA_INT8 && cur.b <= N_TA_BIGUINT64)
+			return mknative(N_TYPEDARRAY_CTOR);
 		return mkobj(funcproto);
 	}
 	if(cur.tag == JsRead->VOBJ){
