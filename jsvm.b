@@ -28455,6 +28455,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				for(k := 0; k < len annexgnames; k++)
 					if(annexgnames[k] == kn)
 						cf = 1;
+				if(curgobj != nil &&
+				   hasplain(curgobj, "@@imp:" + kn))
+					cf = 1;
 				setplain(d, "configurable", mkbool(cf));
 				return mkobj(d);
 			}
@@ -28964,6 +28967,11 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				for(k := 0; k < len annexgnames; k++)
 					if(annexgnames[k] == kn)
 						cf = 1;
+				# a property created by sloppy assignment to an
+				# unresolvable reference is configurable
+				if(curgobj != nil &&
+				   hasplain(curgobj, "@@imp:" + kn))
+					cf = 1;
 				setplain(dv, "configurable", mkbool(cf));
 				return mkobj(dv);
 			}
@@ -36600,6 +36608,11 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				if(curgobj != nil && curgobj.frozen != 0 &&
 				   find(g, nm) < 0)
 					typethrow("Cannot add a global variable");
+				# sloppy assignment to an unresolvable reference
+				# creates a configurable global property
+				if(curgobj != nil && find(g, nm) < 0)
+					setplain(curgobj, "@@imp:" + nm,
+						mkbool(1));
 				setg(g, nm, nv);
 				gi = find(g, nm);
 				if(gi >= 0 && a >= 0 && a < GCMAX){
