@@ -23415,6 +23415,10 @@ rxmatchat(text: string, pos: int, ai: int): int
 			adv8 := 0;
 			empty8 := 0;
 			for(ai8 := 0; ai8 < nalt8; ai8++){
+				for(sz = 0; sz < ngs8; sz++){
+					rxsave[bs8m+sz] = -1;
+					rxend[bs8m+sz] = -1;
+				}
 				rxn = saveN8;
 				saveG8 := rxnogroup;
 				rxnogroup = nogrp8;
