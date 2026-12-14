@@ -6860,15 +6860,15 @@ setprop(v: JsRead->V, name: string, val: JsRead->V)
 				return;
 			}
 		}
+		if(!hasplain(o, name) &&
+		   plainsetproto(o, v, name, val) != 0)
+			return;
 		if(!hasplain(o, name) && o.frozen != 0){
 			setok = 0;
 			if(curstrict != 0)
 				typethrow("object is not extensible");
 			return;
 		}
-		if(!hasplain(o, name) &&
-		   plainsetproto(o, v, name, val) != 0)
-			return;
 		setplain(o, name, val);
 		return;
 	}
@@ -7206,19 +7206,22 @@ setprop(v: JsRead->V, name: string, val: JsRead->V)
 				qp = qp.proto;
 			}
 		}
+		if(pv.tag == JsRead->VUNDEF &&
+		   plainsetproto(o, v, name, val) != 0)
+			return;
 		if(!hasplain(o, name) && o.frozen != 0){
 			setok = 0;
 			if(curstrict != 0)
 				typethrow("object is not extensible");
 			return;
 		}
-		if(pv.tag == JsRead->VUNDEF &&
-		   plainsetproto(o, v, name, val) != 0)
-			return;
 		setplain(o, name, val);
 		if(isbuiltinproto(o) && (pfget(o, name) & P_NONENUM) == 0)
 			pfset(o, name, P_USER, 1);
 	* =>
+		if(!hasplain(o, name) &&
+		   plainsetproto(o, v, name, val) != 0)
+			return;
 		if(!hasplain(o, name) && o.frozen != 0){
 			setok = 0;
 			if(curstrict != 0)
@@ -27765,6 +27768,8 @@ hexval(s: string): int
 doeval(g: ref G, rr: ref JsRead->R, src: string, mode: int,
        recv: JsRead->V): JsRead->V
 {
+	if(evalsrctrivial(src) != 0)
+		return mkundef();
 	if(jc == nil){
 		jc = load JsComp JsComp->PATH;
 		if(jc != nil){
@@ -27827,33 +27832,144 @@ doeval(g: ref G, rr: ref JsRead->R, src: string, mode: int,
 	}
 }
 
+fisqjs(f: ref JsRead->Func): int
+{
+	if(f == nil)
+		return 0;
+	return (f.flags & (1 << 15)) != 0;
+}
+
+floccount(f: ref JsRead->Func): int
+{
+	if(f == nil)
+		return 0;
+	if(fisqjs(f) != 0){
+		n := len f.locals - f.nargs;
+		if(n < 0)
+			n = 0;
+		return n;
+	}
+	return len f.locals;
+}
+
+flocname(f: ref JsRead->Func, slot: int): string
+{
+	if(f == nil)
+		return "";
+	if(fisqjs(f) != 0){
+		j := f.nargs + slot;
+		if(j >= 0 && j < len f.locals)
+			return f.locals[j].name;
+		return "";
+	}
+	if(slot >= 0 && slot < len f.locals)
+		return f.locals[slot].name;
+	return "";
+}
+
+dynslotget(fr: ref Frame, idx: int): JsRead->V
+{
+	if(idx < fr.f.nargs)
+		return argget(fr, idx);
+	if(fisqjs(fr.f) != 0)
+		return locget(fr, idx - fr.f.nargs);
+	return locget(fr, idx);
+}
+
+dynslotset(fr: ref Frame, idx: int, v: JsRead->V)
+{
+	if(idx < fr.f.nargs){
+		argset(fr, idx, v);
+		return;
+	}
+	if(fisqjs(fr.f) != 0)
+		locset(fr, idx - fr.f.nargs, v);
+	else
+		locset(fr, idx, v);
+}
+
 frame_varenv(fr: ref Frame): ref JsRead->Obj
 {
 	if(fr == nil || fr.f == nil)
 		return nil;
-	for(i := 0; i < len fr.f.locals; i++){
-		nm := fr.f.locals[i].name;
+	f := fr.f;
+	ns := floccount(f);
+	varbest: ref JsRead->Obj;
+	argbest: ref JsRead->Obj;
+	varbest = nil;
+	argbest = nil;
+	for(i := 0; i < ns; i++){
+		nm := flocname(f, i);
 		if(nm == "<var>" || nm == "<arg_var>"){
 			v := locget(fr, i);
 			if(v.tag == JsRead->VOBJ && v.o != nil &&
-			   v.o.nkind == OK_PLAIN)
-				return v.o;
+			   v.o.nkind == OK_PLAIN){
+				if(nm == "<arg_var>")
+					argbest = v.o;
+				else if(varbest == nil)
+					varbest = v.o;
+			}
 		}
 	}
-	return nil;
+	if(argbest != nil)
+		return argbest;
+	return varbest;
 }
 
 dynfind(fr: ref Frame, name: string): int
 {
 	if(fr == nil)
 		return -1;
+	f := fr.f;
+	i: int;
+	for(i = 0; i < f.nargs && i < len f.locals; i++)
+		if(f.locals[i].name == name)
+			return i;
 	# block scopes may allocate several locals with the same name; the
 	# innermost (last allocated) one is the active binding
 	best := -1;
-	for(i := 0; i < len fr.f.locals; i++)
-		if(fr.f.locals[i].name == name)
-			best = i;
+	ns := floccount(f);
+	for(i = 0; i < ns; i++)
+		if(flocname(f, i) == name)
+			best = f.nargs + i;
 	return best;
+}
+
+evalsrctrivial(src: string): int
+{
+	i := 0;
+	n := len src;
+	while(i < n){
+		c := src[i];
+		if(c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
+		   c == '\f' || c == '\v'){
+			i++;
+			continue;
+		}
+		if(c == '/' && i + 1 < n && src[i+1] == '/'){
+			i += 2;
+			while(i < n && src[i] != '\n')
+				i++;
+			continue;
+		}
+		if(c == '/' && i + 1 < n && src[i+1] == '*'){
+			i += 2;
+			found := 0;
+			while(i + 1 < n){
+				if(src[i] == '*' && src[i+1] == '/'){
+					i += 2;
+					found = 1;
+					break;
+				}
+				i++;
+			}
+			if(found == 0)
+				return 0;
+			continue;
+		}
+		return 0;
+	}
+	return 1;
 }
 
 tabigsortcmp(a: JsRead->V, b: JsRead->V): int
@@ -40442,6 +40558,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 	}
 	if(id == N_GFNCHK){
 		# CreateGlobalFunctionBinding fails on non-configurable globals
+		if(curfr != nil && (curfr.f.jsmode & 2) != 0 &&
+		   evalparent != nil && evalparent.f != rootfunc)
+			return mkundef();
 		nm := "";
 		if(argv != nil && len argv >= 1)
 			nm = propekey(argv[0]);
@@ -40463,11 +40582,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			rootish = 1;
 		if(rootish == 0 || find(g, nm) < 0){
 			idx := dynfind(evalparent, nm);
-			if(idx >= 0){
-				if(idx < evalparent.f.nargs)
-					return argget(evalparent, idx);
-				return locget(evalparent, idx);
-			}
+			if(idx >= 0)
+				return dynslotget(evalparent, idx);
 			if(evalparent != nil && evalparent.dynenv != nil &&
 			   hasplain(evalparent.dynenv, nm))
 				return getplain(evalparent.dynenv, nm);
@@ -40486,11 +40602,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			rootish = 1;
 		if(rootish == 0 || find(g, nm) < 0){
 			idx := dynfind(evalparent, nm);
-			if(idx >= 0){
-				if(idx < evalparent.f.nargs)
-					return argget(evalparent, idx);
-				return locget(evalparent, idx);
-			}
+			if(idx >= 0)
+				return dynslotget(evalparent, idx);
 			if(evalparent != nil && evalparent.dynenv != nil &&
 			   hasplain(evalparent.dynenv, nm))
 				return getplain(evalparent.dynenv, nm);
@@ -40518,12 +40631,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			rootish = 1;
 		if(rootish == 0 || find(g, nm) < 0)
 			idx = dynfind(evalparent, nm);
-		if(idx >= 0){
-			if(idx < evalparent.f.nargs)
-				argset(evalparent, idx, v);
-			else
-				locset(evalparent, idx, v);
-		}else{
+		if(idx >= 0)
+			dynslotset(evalparent, idx, v);
+		else{
 			if((rootish == 0 || find(g, nm) < 0) &&
 			   evalparent != nil && evalparent.dynenv != nil &&
 			   hasplain(evalparent.dynenv, nm))
@@ -46785,6 +46895,16 @@ ordinary_set_receiver_block(tv: JsRead->V, name: string,
 		if(found == 0){
 			q := tv.o;
 			for(d := 0; d < 512 && q != nil; d++){
+				if(q.nkind == OK_LIST && q.takind != 0 &&
+				   tacanon(name) != 0){
+					tcq := tacanon(name);
+					ai := arrayname(name);
+					if(!(tcq > 0 && ai >= 0 &&
+					   ai < talen(q) &&
+					   tasetok(q, ai) != 0))
+						return 1;
+					return define_receiver(rcv, name, val);
+				}
 				if(q.nkind == OK_LIST &&
 				   q.takind == 0 && arrayname(name) >= 0){
 					ai := arrayname(name);

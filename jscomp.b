@@ -5065,6 +5065,19 @@ compile(r: ref JsRead->R, src: string, mode: int,
 	}
 	blockRename(prog);
 	collectDecls(c, prog);
+	if(st == 0){
+		# global function bindings are all-or-nothing: fail before
+		# defining any of them if one is not configurable
+		for(gi := 0; gi < prog.n; gi++){
+			gk := prog.kids[gi];
+			if(gk == nil || gk.k != NK_FUNCDECL)
+				continue;
+			emitopatom(c, "get_var", atomid(rc, "__gfnchk"));
+			pushstr(c, gk.s);
+			emitop(c, "call1");
+			emitop(c, "drop");
+		}
+	}
 	if(mode == 1 && st == 0){
 		for(vi := 0; vi < c.nvar; vi++){
 			vn := c.vars[vi];
@@ -5092,19 +5105,6 @@ compile(r: ref JsRead->R, src: string, mode: int,
 		emitopatom(c, "get_var", atomid(rc, "__tdz"));
 		putloc(c, addvar(c, c.lexnames[i]));
 	}
-	if(mode == 0 && st == 0){
-		# global function bindings are all-or-nothing: fail before
-		# defining any of them if one is not configurable
-		for(gi := 0; gi < prog.n; gi++){
-			gk := prog.kids[gi];
-			if(gk == nil || gk.k != NK_FUNCDECL)
-				continue;
-			emitopatom(c, "get_var", atomid(rc, "__gfnchk"));
-			pushstr(c, gk.s);
-			emitop(c, "call1");
-			emitop(c, "drop");
-		}
-	}
 	# eval completion value lives in a scratch local
 	retv := addvar(c, " <ret>");
 	c.retloc = retv;
@@ -5114,5 +5114,6 @@ compile(r: ref JsRead->R, src: string, mode: int,
 	getloc(c, retv);
 	emitop(c, "return");
 	f := buildfunc(c, "<eval>");
+	f.jsmode = st | ((mode & 1) << 1);
 	return (f, "");
 }
