@@ -2126,6 +2126,9 @@ propekey(v: JsRead->V): string
 		return v.o.boxed;
 	if(v.tag == JsRead->VOBJ || v.tag == JsRead->VFUNC){
 		p := toprim(curg, currr, v, "string");
+		# ToPropertyKey keeps a Symbol result
+		if(p.tag == JsRead->VOBJ && p.o.nkind == OK_SYMBOL)
+			return p.o.boxed;
 		if(p.tag == JsRead->VOBJ || p.tag == JsRead->VFUNC)
 			typethrow("Cannot convert object to property key");
 		return strval(p);
