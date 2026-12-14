@@ -4416,20 +4416,33 @@ gen(c: ref CC, n: ref Node)
 		cp := addcp(c, fv);
 		emitop(c, "fclosure");
 		emit32(c, cp);
-		storeName(c, n.s, 0);
-		if(n.iv == 1){
-			nmx := n.s;
-			if(n.d != nil)
-				nmx = n.d.s;
-			# copy the stored function object out (the name may be
-			# aliased to a block-local inside a catch or block)
-			emitopatom(c, "get_var", atomid(rc, "__dynset"));
-			pushstr(c, nmx);
-			loadName(c, n.s);
+		if(c.iseval != 0 && c.strict == 0 &&
+		   c.blockdepth == 0 && n.iv == 0){
+			tt := newtemp(c);
+			putloc(c, tt);
+			emitopatom(c, "get_var",
+				atomid(rc, "__dyngfn"));
+			pushstr(c, n.s);
+			getloc(c, tt);
 			emitop(c, "call2");
 			emitop(c, "drop");
-		}else if(c.blockdepth == 0 && c.strict == 0)
-			emitdynfunc(c, n.s);
+		}else{
+			storeName(c, n.s, 0);
+			if(n.iv == 1){
+				nmx := n.s;
+				if(n.d != nil)
+					nmx = n.d.s;
+				# copy the stored function object out (the name may be
+				# aliased to a block-local inside a catch or block)
+				emitopatom(c, "get_var",
+					atomid(rc, "__dynset"));
+				pushstr(c, nmx);
+				loadName(c, n.s);
+				emitop(c, "call2");
+				emitop(c, "drop");
+			}else if(c.blockdepth == 0 && c.strict == 0)
+				emitdynfunc(c, n.s);
+		}
 	NK_CLASSDECL =>
 		genExpr(c, n.a);
 		storeName(c, n.s, 0);

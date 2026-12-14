@@ -5772,6 +5772,19 @@ getprop(v: JsRead->V, name: string): JsRead->V
 	if(v.tag == JsRead->VNULL)
 		typethrow("null has no properties");
 	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_GLOBAL){
+		if(curgobj != nil && hasplain(curgobj, name)){
+			pvg0 := getplain(curgobj, name);
+			if(pvg0.tag == JsRead->VOBJ &&
+			   pvg0.o.nkind == OK_ACCESSOR){
+				gv0 := pvg0.o.gfn;
+				if(gv0.tag == JsRead->VFUNC ||
+				   gv0.tag == VNATIVE)
+					return callv(curg, currr, gv0,
+						v, nil);
+				return mkundef();
+			}
+			return pvg0;
+		}
 		gvv := getg(curg, name);
 		if(gvv.tag != JsRead->VUNDEF)
 			return gvv;
@@ -7730,6 +7743,13 @@ setprop(v: JsRead->V, name: string, val: JsRead->V)
 		return;
 	}
 	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_GLOBAL){
+		if(name == "NaN" || name == "Infinity" ||
+		   name == "undefined"){
+			setok = 0;
+			if(curstrict != 0)
+				typethrow("attempt to set a readonly property");
+			return;
+		}
 		if(curgobj != nil && hasplain(curgobj, name)){
 			pvg := getplain(curgobj, name);
 			if(pvg.tag == JsRead->VOBJ &&
@@ -31678,6 +31698,19 @@ frame_varenv(fr: ref Frame): ref JsRead->Obj
 	return varbest;
 }
 
+dynrootish(f: ref Frame): int
+{
+	if(f == nil || f.f == rootfunc)
+		return 1;
+	for(q := f; q != nil; q = q.evalup){
+		if(q.f == rootfunc)
+			return 1;
+		if(q.f == nil || (q.f.flags & (1 << 7)) == 0)
+			break;
+	}
+	return 0;
+}
+
 dynbase(): ref Frame
 {
 	if(curfr != nil && curfr.f != nil){
@@ -38525,7 +38558,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return mkbool(hasplain(recv.o, nm));
 		}
 		if(recv.tag == JsRead->VOBJ && recv.o.nkind == OK_GLOBAL)
-			return mkbool(find(curg, nm) >= 0);
+			return mkbool((curgobj != nil &&
+				hasplain(curgobj, nm)) ||
+				find(curg, nm) >= 0);
 		if(recv.tag == JsRead->VSTR){
 			if(nm == "length")
 				return mkbool(1);
@@ -44096,11 +44131,18 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				kn := propekey(argat(argv, 1));
 				if(curgobj != nil && hasplain(curgobj, kn)){
 					fl := pfget(curgobj, kn);
+					rawg := getplain(curgobj, kn);
 					dd := ref JsRead->Obj;
 					dd.nkind = OK_PLAIN;
-					setplain(dd, "value", getplain(curgobj, kn));
-					setplain(dd, "writable",
-						mkbool((fl & P_NONWRITE) == 0));
+					if(rawg.tag == JsRead->VOBJ &&
+					   rawg.o.nkind == OK_ACCESSOR){
+						setplain(dd, "get", rawg.o.gfn);
+						setplain(dd, "set", rawg.o.sfn);
+					}else{
+						setplain(dd, "value", rawg);
+						setplain(dd, "writable",
+							mkbool((fl & P_NONWRITE) == 0));
+					}
 					setplain(dd, "enumerable",
 						mkbool((fl & P_NONENUM) == 0));
 					setplain(dd, "configurable",
@@ -44833,9 +44875,16 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				dv.nkind = OK_PLAIN;
 				if(hasplain(ov.o, kn)){
 					fl := pfget(ov.o, kn);
-					setplain(dv, "value", getplain(ov.o, kn));
-					setplain(dv, "writable",
-						mkbool((fl & P_NONWRITE) == 0));
+					rawg := getplain(ov.o, kn);
+					if(rawg.tag == JsRead->VOBJ &&
+					   rawg.o.nkind == OK_ACCESSOR){
+						setplain(dv, "get", rawg.o.gfn);
+						setplain(dv, "set", rawg.o.sfn);
+					}else{
+						setplain(dv, "value", rawg);
+						setplain(dv, "writable",
+							mkbool((fl & P_NONWRITE) == 0));
+					}
 					setplain(dv, "enumerable",
 						mkbool((fl & P_NONENUM) == 0));
 					setplain(dv, "configurable",
@@ -45519,7 +45568,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 	if(id == N_GFNCHK){
 		# CreateGlobalFunctionBinding fails on non-configurable globals
 		if(curfr != nil && (curfr.f.jsmode & 2) != 0 &&
-		   evalparent != nil && evalparent.f != rootfunc)
+		   curfr.evalup != nil && curfr.evalup.f != rootfunc)
 			return mkundef();
 		nm := "";
 		if(argv != nil && len argv >= 1)
@@ -45547,9 +45596,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		(wk0, wv0) := dynwith(base0, nm);
 		if(wk0 != 0)
 			return wv0;
-		rootish := 0;
-		if(base0 == nil || base0.f == rootfunc)
-			rootish = 1;
+		rootish := dynrootish(base0);
 		if(rootish == 0 || find(g, nm) < 0 ||
 		   (evalrootscope != 0 && nevalvis > 0)){
 			(lk, lf, li) := dynlocate(base0, nm);
@@ -45573,9 +45620,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		(wk1, wv1) := dynwith(base1, nm);
 		if(wk1 != 0)
 			return wv1;
-		rootish := 0;
-		if(base1 == nil || base1.f == rootfunc)
-			rootish = 1;
+		rootish := dynrootish(base1);
 		if(rootish == 0 || find(g, nm) < 0 ||
 		   (evalrootscope != 0 && nevalvis > 0)){
 			(lk, lf, li) := dynlocate(base1, nm);
@@ -45619,9 +45664,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		lk := 0;
 		lf: ref Frame = nil;
 		li := -1;
-		rootish := 0;
-		if(base2 == nil || base2.f == rootfunc)
-			rootish = 1;
+		rootish := dynrootish(base2);
 		if(rootish == 0 || find(g, nm) < 0 ||
 		   (evalrootscope != 0 && nevalvis > 0))
 			(lk, lf, li) = dynlocate(base2, nm);
@@ -45640,7 +45683,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		else if(lk == 3)
 			vrefset(lf, li, v);
 		else{
-			if(curgobj != nil && find(g, nm) < 0 &&
+			if(id != N_DYNGFN && curgobj != nil &&
+			   find(g, nm) < 0 &&
 			   hasprop(mkobj(curgobj), nm, 0)){
 				setok = 1;
 				setprop(mkobj(curgobj), nm, v);
@@ -52692,6 +52736,8 @@ hasprop(v: JsRead->V, name: string, depth: int): int
 	}
 	if(v.tag == JsRead->VOBJ){
 		if(v.o.nkind == OK_GLOBAL){
+			if(curgobj != nil && hasplain(curgobj, name))
+				return 1;
 			giw := find(curg, name);
 			if(giw >= 0){
 				if(curg.lexw != nil && giw < len curg.lexw &&
