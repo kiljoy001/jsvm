@@ -17767,6 +17767,90 @@ tdroundsecsap(sec: big, nsec: int, unit: big, mode: string): big
 	return (q + big up) * unit;
 }
 
+tdroundsdiff(ds: big, dn: int, unit: big, mode: string): (big, int)
+{
+	if(unit <= big 0)
+		return (ds, dn);
+	if(unit >= big 1000000000){
+		su := unit / big 1000000000;
+		rsec := tdroundsecs(ds, dn, su, mode);
+		return (rsec, 0);
+	}
+	U := int unit;
+	remB := (ds % big U) * big 1000000000 + big dn;
+	remB = remB % big U;
+	if(remB < big 0)
+		remB = remB + big U;
+	rem := int remB;
+	neg := ds < big 0;
+	dnFloor := dn - rem;
+	dsFloor := ds;
+	if(dnFloor < 0){
+		dnFloor = dnFloor + 1000000000;
+		dsFloor = dsFloor - big 1;
+	}
+	if(rem == 0)
+		return (ds, dn);
+	up := 0;
+	if(mode == "ceil")
+		up = 1;
+	else if(mode == "floor")
+		up = 0;
+	else if(mode == "trunc"){
+		if(neg)
+			up = 1;
+		else
+			up = 0;
+	}else if(mode == "expand"){
+		if(neg)
+			up = 0;
+		else
+			up = 1;
+	}
+	else if(mode == "halfCeil")
+		up = 2 * rem >= U;
+	else if(mode == "halfFloor")
+		up = 2 * rem > U;
+	else if(mode == "halfTrunc"){
+		if(2 * rem > U)
+			up = 1;
+		else if(2 * rem == U){
+			if(neg)
+				up = 1;
+		}
+	}else if(mode == "halfExpand"){
+		if(2 * rem > U)
+			up = 1;
+		else if(2 * rem == U){
+			if(!neg)
+				up = 1;
+		}
+	}else if(mode == "halfEven"){
+		if(2 * rem > U)
+			up = 1;
+		else if(2 * rem == U){
+			twoU := big (2 * U);
+			rd := dsFloor % twoU;
+			if(rd < big 0)
+				rd = rd + twoU;
+			rm2 := (rd * big 1000000000 + big dnFloor) % twoU;
+			up = int (rm2 / big U) != 0;
+		}
+	}else{
+		if(2 * rem >= U)
+			up = 1;
+	}
+	if(up == 0)
+		return (dsFloor, dnFloor);
+	dn2 := dnFloor + U;
+	ds2 := dsFloor;
+	if(dn2 >= 1000000000){
+		dn2 = dn2 - 1000000000;
+		ds2 = ds2 + big 1;
+	}
+	return (ds2, dn2);
+}
+
 tdmkdursec(sec: big, nsec: int, lr: int, sr: int): ref Dur
 {
 	r := ref Dur;
@@ -17786,32 +17870,58 @@ tdmkdursec(sec: big, nsec: int, lr: int, sr: int): ref Dur
 		x = x + big 1;
 		n = n - 1000000000;
 	}
-	days := x / big 86400;
-	rem := x - days * big 86400;
-	h := rem / big 3600;
-	rem = rem - h * big 3600;
-	mi := rem / big 60;
-	se := rem - mi * big 60;
-	if(lr >= 7)
-		r.d = big (sg * int days);
-	else
-		h = h + days * big 24;
-	if(lr >= 6)
-		r.h = big (sg * int h);
-	else
-		mi = mi + h * big 60;
-	if(lr >= 5)
-		r.mi = big (sg * int mi);
-	else
-		se = se + mi * big 60;
-	if(lr >= 4)
-		r.s = big (sg * int se);
-	if(lr >= 3)
-		r.ms = big (sg * (n / 1000000));
-	if(lr >= 2)
-		r.us = big (sg * ((n / 1000) % 1000));
-	if(lr >= 1)
-		r.ns = big (sg * (n % 1000));
+	if(lr >= 4){
+		days := x / big 86400;
+		rem := x - days * big 86400;
+		h := rem / big 3600;
+		rem = rem - h * big 3600;
+		mi := rem / big 60;
+		se := rem - mi * big 60;
+		if(lr < 7)
+			h = h + days * big 24;
+		if(lr < 6){
+			mi = mi + h * big 60;
+			h = big 0;
+		}
+		if(lr < 5){
+			se = se + mi * big 60;
+			mi = big 0;
+		}
+		if(lr >= 7 && sr <= 7)
+			r.d = tfdurfp(big sg * days);
+		if(lr >= 6 && sr <= 6)
+			r.h = tfdurfp(big sg * h);
+		if(lr >= 5 && sr <= 5)
+			r.mi = tfdurfp(big sg * mi);
+		if(lr >= 4 && sr <= 4)
+			r.s = tfdurfp(big sg * se);
+		if(sr <= 3)
+			r.ms = tfdurfp(big sg * big (n / 1000000));
+		if(sr <= 2)
+			r.us = tfdurfp(big sg *
+				big ((n / 1000) % 1000));
+		if(sr <= 1)
+			r.ns = tfdurfp(big sg * big (n % 1000));
+	}else if(lr == 3){
+		msv := x * big 1000 + big (n / 1000000);
+		if(sr <= 3)
+			r.ms = tfdurfp(big sg * msv);
+		if(sr <= 2)
+			r.us = tfdurfp(big sg *
+				big ((n / 1000) % 1000));
+		if(sr <= 1)
+			r.ns = tfdurfp(big sg * big (n % 1000));
+	}else if(lr == 2){
+		usv := x * big 1000000 + big (n / 1000);
+		if(sr <= 2)
+			r.us = tfdurfp(big sg * usv);
+		if(sr <= 1)
+			r.ns = tfdurfp(big sg * big (n % 1000));
+	}else{
+		nsv := x * big 1000000000 + big n;
+		if(sr <= 1)
+			r.ns = tfdurfp(big sg * nsv);
+	}
 	return r;
 }
 
@@ -35761,6 +35871,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			o := tdnew(TD_INSTANT);
 			o.tsec = sec; o.tnsec = nsec;
 			o.tstr = "UTC";
+			if(sec == big 8640000000000 && nsec != 0)
+				errthrow(E_RANGE, "instant out of range");
 			return tdctor_set(mkobj(o), sptd);
 		}
 		if(id == N_TD_PDATE_FROM){
@@ -35838,11 +35950,14 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		}
 		if(id == N_TD_INSTANT_FROM){
 			x := argat(argv, 0);
-			if(tdis(x, TD_INSTANT))
-				return x;
-			(sec, nsec) := tdasinstantv(x);
 			o := tdnew(TD_INSTANT);
-			o.tsec = sec; o.tnsec = nsec;
+			if(tdis(x, TD_INSTANT)){
+				o.tsec = x.o.tsec;
+				o.tnsec = x.o.tnsec;
+			}else{
+				(sec, nsec) := tdasinstantv(x);
+				o.tsec = sec; o.tnsec = nsec;
+			}
 			o.tstr = "UTC";
 			return mkobj(o);
 		}
@@ -35850,8 +35965,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(recv.tag != JsRead->VOBJ || recv.o.cls != TD_INSTANT)
 				typethrow("not an Instant");
 			ir := tdreaddur(argat(argv, 0));
-			if(ir.y != big 0 || ir.mo != big 0 || ir.w != big 0)
-				errthrow(E_RANGE, "years, months, and weeks are not allowed");
+			if(ir.y != big 0 || ir.mo != big 0 || ir.w != big 0 ||
+			   ir.d != big 0)
+				errthrow(E_RANGE,
+					"years, months, weeks, and days are not allowed");
 			isg := 1;
 			if(id == N_TD_INST_SUB)
 				isg = -1;
@@ -35900,10 +36017,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			iopts := argat(argv, 1);
 			tdobjopts(iopts);
 			ilargest := tdnormunit(tdoptstr(iopts, "largestUnit", "auto"));
-			ismallest := tdnormunit(tdoptstr(iopts, "smallestUnit", "nanosecond"));
-			ilargest = tdautolargest(ilargest, ismallest, "second");
 			iinc := tdoptinc(iopts);
 			imode := tdoptstr(iopts, "roundingMode", "trunc");
+			ismallest := tdnormunit(tdoptstr(iopts, "smallestUnit", "nanosecond"));
+			ilargest = tdautolargest(ilargest, ismallest, "second");
 			if(id == N_TD_INST_SINCE)
 				imode = tdnegmode(imode);
 			ilr := tdunitrank(ilargest);
@@ -35912,6 +36029,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				errthrow(E_RANGE, "invalid unit");
 			if(ilr > 6 || isr > 6)
 				errthrow(E_RANGE, "largestUnit must be hour or smaller");
+			iinc = tdcheckinc(iinc, ismallest);
 			ds := bsec - recv.o.tsec;
 			dn := bnsec - recv.o.tnsec;
 			if(dn < 0){
@@ -35922,19 +36040,16 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				dn = dn - 1000000000;
 				ds = ds + big 1;
 			}
-			if(ds < big 9000000000 && ds > big -9000000000){
-				idiff := ds * big 1000000000 + big dn;
-				idiff = tdroundto(idiff, tdunitns(ismallest) * big iinc, imode);
+			unit := tdunitns(ismallest) * big iinc;
+			(rds, rdn) := tdroundsdiff(ds, dn, unit, imode);
+			if(rds < big 9000000000 && rds > big -9000000000){
+				idiff := rds * big 1000000000 + big rdn;
 				dvv := tdmkdur(tdmkdurns(idiff, ilr, isr));
 				if(id == N_TD_INST_SINCE)
 					dvv = tdnegv(dvv);
 				return dvv;
 			}
-			if(isr < 4)
-				isr = 4;
-			unit := tdunitns(ismallest) / big 1000000000 * big iinc;
-			rd := tdroundsecs(ds, dn, unit, imode);
-			dvv2 := tdmkdur(tdmkdursec(rd, 0, ilr, isr));
+			dvv2 := tdmkdur(tdmkdursec(rds, rdn, ilr, isr));
 			if(id == N_TD_INST_SINCE)
 				dvv2 = tdnegv(dvv2);
 			return dvv2;
@@ -37100,7 +37215,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					ro.tns = rf2 % 1000;
 				}else if(o.cls == TD_ZDT || o.cls == TD_INSTANT){
 					if(unit >= big 1000000000){
-						rsec = tdroundsecs(o.tsec, o.tnsec,
+						rsec = tdroundsecsap(o.tsec, o.tnsec,
 							unit / big 1000000000, rmode);
 						rnsec = 0;
 					}else{
@@ -37592,17 +37707,14 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(mt != nil && mv != mt->floor(mv))
 				errthrow(E_RANGE,
 					"epoch milliseconds must be an integer");
-			secx := mv / 1000.0;
-			seci := tdtrunc(secx);
-			nsecx := tdtrunc((secx - real seci) * 1000000.0);
-			if(nsecx < 0){
-				nsecx = nsecx + 1000000;
-				seci = seci - 1;
-			}
-			secb := big seci;
+			msb := real2big(mv);
+			secb := tfloorb(msb, big 1000);
+			remb := msb - secb * big 1000;
 			tdvalidsec(secb);
+			if(secb == big 8640000000000 && remb > big 0)
+				errthrow(E_RANGE, "instant out of range");
 			o := tdnew(TD_INSTANT);
-			o.tsec = secb; o.tnsec = nsecx * 1000;
+			o.tsec = secb; o.tnsec = int remb * 1000000;
 			o.tstr = "UTC";
 			return mkobj(o);
 		}
@@ -37610,6 +37722,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			x := tdtobig(argat(argv, 0));
 			(secb, nsecb) := v2ep(x);
 			tdvalidsec(secb);
+			if(secb == big 8640000000000 && nsecb != 0)
+				errthrow(E_RANGE, "instant out of range");
 			o := tdnew(TD_INSTANT);
 			o.tsec = secb; o.tnsec = nsecb;
 			o.tstr = "UTC";
