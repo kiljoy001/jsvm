@@ -26119,10 +26119,12 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					   iv2.tag != VNATIVE)
 						typethrow("element is not iterable");
 					if(iv2.tag == JsRead->VFUNC ||
-					   iv2.tag == VNATIVE)
-						listpush(itsl,
-							callv(g, rr, iv2, xv, nil));
-					else
+					   iv2.tag == VNATIVE){
+						itv2 := callv(g, rr, iv2, xv, nil);
+						if(isobjv(itv2) == 0)
+							typethrow("iterator is not an object");
+						listpush(itsl, itv2);
+					}else
 						listpush(itsl, xv);
 					listpush(donesl, mkint(0));
 				}
@@ -26141,11 +26143,13 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					   iv3.tag != VNATIVE)
 						typethrow("value is not iterable");
 					if(iv3.tag == JsRead->VFUNC ||
-					   iv3.tag == VNATIVE)
-						listpush(itsl,
-							callv(g, rr, iv3,
-								xv2, nil));
-					else
+					   iv3.tag == VNATIVE){
+						itv3 := callv(g, rr, iv3,
+							xv2, nil);
+						if(isobjv(itv3) == 0)
+							typethrow("iterator is not an object");
+						listpush(itsl, itv3);
+					}else
 						listpush(itsl, xv2);
 					listpush(donesl, mkint(0));
 				}
@@ -37697,8 +37701,10 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				mv := getprop(xv, "@@iterator");
 				if(mv.tag == JsRead->VFUNC || mv.tag == VNATIVE){
 					it := callv(g, rr, mv, xv, nil);
-					# GetIteratorDirect just reads next; a
-					# non-callable value fails at the first step
+					# GetIteratorFromMethod: the iterator must be an
+					# Object, even before it is ever stepped
+					if(isobjv(it) == 0)
+						typethrow("iterator is not an object");
 					nv := getprop(it, "next");
 					pushv(fr, it);
 					pushv(fr, nv);
@@ -37734,6 +37740,8 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			if(!callable(mv2))
 				typethrow("value is not async iterable");
 			it2 := callv(g, rr, mv2, xv2, nil);
+			if(isobjv(it2) == 0)
+				typethrow("iterator is not an object");
 			nv2 := getprop(it2, "next");
 			if(nv2.tag != JsRead->VFUNC && nv2.tag != VNATIVE)
 				typethrow("iterator has no next method");
