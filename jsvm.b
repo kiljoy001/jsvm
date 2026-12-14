@@ -25389,8 +25389,15 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			ntv := argat(argv, 2);
 			if(ntv.tag != JsRead->VUNDEF){
 				okc := 0;
-				if(ntv.tag == JsRead->VFUNC)
-					okc = 1;
+				if(ntv.tag == JsRead->VFUNC){
+					# arrows and methods have no [[Construct]];
+					# class constructors and ordinary functions do
+					if(isgen(ntv.f) == 0 &&
+					   isasync(ntv.f) == 0 &&
+					   ((ntv.f.flags & 1) != 0 ||
+					    (ntv.f.flags & 512) == 0))
+						okc = 1;
+				}
 				else if(ntv.tag == VNATIVE){
 					nm := nativeName(ntv.b);
 					if((len nm) > 0 && nm[0] >= 'A' && nm[0] <= 'Z')
