@@ -23969,10 +23969,9 @@ rxreplaceg(g: ref G, rr: ref JsRead->R, rx: JsRead->V, sx: string,
 	results := newlist();
 	if(glob != 0)
 		setprop(rx, "lastIndex", mkint(0));
-	ex := getprop(rx, "exec");
 	if(glob != 0){
 		for(;;){
-			res := rxexec1(g, rr, ex, rx, sx);
+			res := rxexec1(g, rr, getprop(rx, "exec"), rx, sx);
 			if(res.tag == JsRead->VNULL)
 				break;
 			if(res.tag != JsRead->VOBJ && res.tag != JsRead->VFUNC &&
@@ -23988,7 +23987,7 @@ rxreplaceg(g: ref G, rr: ref JsRead->R, rx: JsRead->V, sx: string,
 					ipos := truncr(iposR);
 					if(ipos + 1 < len sx){
 						c0 := int sx[ipos];
-						if(c0 >= 55296 && c0 <= 56319)
+						if((c0 >= 55296 && c0 <= 56319) || c0 >= 65536)
 							nposR = real (ipos + 2);
 					}
 				}
@@ -23996,7 +23995,7 @@ rxreplaceg(g: ref G, rr: ref JsRead->R, rx: JsRead->V, sx: string,
 			}
 		}
 	}else{
-		res1 := rxexec1(g, rr, ex, rx, sx);
+		res1 := rxexec1(g, rr, getprop(rx, "exec"), rx, sx);
 		if(res1.tag != JsRead->VNULL){
 			if(res1.tag != JsRead->VOBJ &&
 			   res1.tag != JsRead->VFUNC && res1.tag != VNATIVE)
@@ -24245,6 +24244,14 @@ rxsplitg(g: ref G, rr: ref JsRead->R, rx: JsRead->V, sx: string,
 		lim = 2147483647;
 	if(lim == 0)
 		return no;
+	ctor := getprop(rx, "constructor");
+	if(ctor.tag == JsRead->VUNDEF)
+		ctor = mknative(N_REGEX_CTOR);
+	else if(isobjv(ctor) == 0)
+		typethrow("constructor is not an object");
+	sp := getprop(ctor, "@@species");
+	if(sp.tag == JsRead->VUNDEF || sp.tag == JsRead->VNULL)
+		sp = mknative(N_REGEX_CTOR);
 	fl := "";
 	fv := getprop(rx, "flags");
 	fl = strval(toprim(g, rr, fv, "string"));
@@ -24260,14 +24267,6 @@ rxsplitg(g: ref G, rr: ref JsRead->R, rx: JsRead->V, sx: string,
 	nfl := fl;
 	if(hasy == 0)
 		nfl = fl + "y";
-	ctor := getprop(rx, "constructor");
-	if(ctor.tag == JsRead->VUNDEF)
-		ctor = mknative(N_REGEX_CTOR);
-	else if(isobjv(ctor) == 0)
-		typethrow("constructor is not an object");
-	sp := getprop(ctor, "@@species");
-	if(sp.tag == JsRead->VUNDEF || sp.tag == JsRead->VNULL)
-		sp = mknative(N_REGEX_CTOR);
 	cargs := array[2] of JsRead->V;
 	cargs[0] = rx;
 	cargs[1] = mkstr(nfl);
@@ -24292,7 +24291,7 @@ rxsplitg(g: ref G, rr: ref JsRead->R, rx: JsRead->V, sx: string,
 		if(z.tag == JsRead->VNULL){
 			if(uni != 0 && q + 1 < len sx){
 				c0 := int sx[q];
-				if(c0 >= 55296 && c0 <= 56319)
+				if((c0 >= 55296 && c0 <= 56319) || c0 >= 65536)
 					q += 2;
 				else
 					q++;
@@ -24309,7 +24308,7 @@ rxsplitg(g: ref G, rr: ref JsRead->R, rx: JsRead->V, sx: string,
 		if(e == p){
 			if(uni != 0 && q + 1 < len sx){
 				c0 := int sx[q];
-				if(c0 >= 55296 && c0 <= 56319)
+				if((c0 >= 55296 && c0 <= 56319) || c0 >= 65536)
 					q += 2;
 				else
 					q++;
@@ -24401,7 +24400,7 @@ rxmatchallg(g: ref G, rr: ref JsRead->R, rx: JsRead->V, sx: string,
 			npos := ipos + 1;
 			if(uni != 0 && ipos + 1 < len sx){
 				c0 := int sx[ipos];
-				if(c0 >= 55296 && c0 <= 56319)
+				if((c0 >= 55296 && c0 <= 56319) || c0 >= 65536)
 					npos = ipos + 2;
 			}
 			setprop(matcher, "lastIndex", mkint(npos));
@@ -46772,12 +46771,14 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		flv := getprop(recv, "flags");
 		flm := strval(toprim(g, rr, flv, "string"));
 		funiM := 0;
+		glob := 0;
 		for(fim := 0; fim < len flm; fim++){
 			cM := int flm[fim];
 			if(cM == 'u' || cM == 'v')
 				funiM = 1;
+			else if(cM == 'g')
+				glob = 1;
 		}
-		glob := truthy(getprop(recv, "global"));
 		if(!glob){
 			ex := getprop(recv, "exec");
 			one := array[1] of JsRead->V;
@@ -46831,16 +46832,15 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				cur9 := getprop(recv, "lastIndex");
 				ciR := regex_tolength(cur9);
 				ci9 := 0;
-				if(ciR > 2147483647.0)
-					ci9 = 2147483647;
+				if(ciR > 2147483646.0)
+					ci9 = 2147483646;
 				else
 					ci9 = truncr(ciR);
-				if(ci9 > len sx)
-					ci9 = len sx;
 				nx9 := ci9 + 1;
 				if(funiM != 0 && ci9 + 1 < len sx){
 					c0 := int sx[ci9];
-					if(c0 >= 55296 && c0 <= 56319)
+					if((c0 >= 55296 && c0 <= 56319) ||
+					   c0 >= 65536)
 						nx9 = ci9 + 2;
 				}
 				regexsetidx(recv, nx9);
