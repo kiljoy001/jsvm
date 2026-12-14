@@ -2614,6 +2614,13 @@ Ctrl: adt {
 	isloop:	int;
 };
 
+FinCtx: adt {
+	d:	int;
+	pos:	array of int;
+	npos:	int;
+	inbody:	int;
+};
+
 CC: adt {
 	parent:	ref CC;
 	f:	ref JsRead->Func;
@@ -2656,6 +2663,8 @@ CC: adt {
 	nalias: int;
 	withs:	array of int;
 	nwith:	int;
+	fins:	array of ref FinCtx;
+	nfin:	int;
 	fname:	string;
 };
 
@@ -2690,7 +2699,54 @@ ccnew(parent: ref CC): ref CC
 	c.err = "";
 	c.withs = nil;
 	c.nwith = 0;
+	c.fins = nil;
+	c.nfin = 0;
 	return c;
+}
+
+pushfin(c: ref CC, fc: ref FinCtx)
+{
+	na := array[c.nfin + 1] of ref FinCtx;
+	for(i := 0; i < c.nfin; i++)
+		na[i] = c.fins[i];
+	na[c.nfin] = fc;
+	c.fins = na;
+	c.nfin++;
+}
+
+addfinpos(fc: ref FinCtx, p: int)
+{
+	na := array[fc.npos + 1] of int;
+	for(i := 0; i < fc.npos; i++)
+		na[i] = fc.pos[i];
+	na[fc.npos] = p;
+	fc.pos = na;
+	fc.npos++;
+}
+
+emitgosub(c: ref CC): int
+{
+	emitop(c, "gosub");
+	p := c.ncode;
+	emit32(c, 0);
+	return p;
+}
+
+# emit cleanup for finally contexts exited by a break/continue (k >= 0 is
+# the target control index) or a return (k < 0)
+emitExitFin(c: ref CC, k: int)
+{
+	for(j := c.nfin - 1; j >= 0; j--){
+		fc := c.fins[j];
+		if(k >= 0 && fc.d <= k)
+			break;
+		if(fc.inbody != 0)
+			emitop(c, "drop");
+		else{
+			p := emitgosub(c);
+			addfinpos(fc, p);
+		}
+	}
 }
 
 pushwith(c: ref CC, slot: int)
@@ -3857,8 +3913,9 @@ ctrlbrk(c: ref CC)
 		c.err = "SyntaxError: illegal break statement";
 		return;
 	}
-	pos := emitjump(c, "goto");
 	k := c.nctrl - 1;
+	emitExitFin(c, k);
+	pos := emitjump(c, "goto");
 	na := array[c.ctrls[k].nbp + 1] of int;
 	for(i := 0; i < c.ctrls[k].nbp; i++)
 		na[i] = c.ctrls[k].bps[i];
@@ -3872,6 +3929,7 @@ ctrlcont(c: ref CC)
 	ok := 0;
 	for(k := c.nctrl - 1; k >= 0; k--)
 		if(c.ctrls[k].isloop != 0){
+			emitExitFin(c, k);
 			pos := emitjump(c, "goto");
 			na := array[c.ctrls[k].ncp + 1] of int;
 			for(i := 0; i < c.ctrls[k].ncp; i++)
@@ -4085,6 +4143,12 @@ gen(c: ref CC, n: ref Node)
 	NK_RETURN =>
 		if(n.a != nil) genExpr(c, n.a);
 		else emitop(c, "undefined");
+		if(c.nfin > 0){
+			rt := newtemp(c);
+			putloc(c, rt);
+			emitExitFin(c, -1);
+			getloc(c, rt);
+		}
 		emitop(c, "return");
 	NK_BREAK =>
 		ctrlbrk(c);
@@ -5919,38 +5983,103 @@ genForIn(c: ref CC, n: ref Node)
 }
 
 
+genCatchBody(c: ref CC, n: ref Node)
+{
+	# exception value is on the stack
+	if(n.d != nil && (n.d.k == NK_ARRAY || n.d.k == NK_OBJECT)){
+		tt := newtemp(c);
+		putloc(c, tt);
+		genBind(c, n.d, tt);
+		pushCatchAliases(c, n.iv);
+		gen(c, n.b);
+		popCatchAliases(c, n.iv);
+	}else if(n.d != nil){
+		storeName(c, n.s, 0);
+		pushAlias(c, n.d.s, n.s);
+		gen(c, n.b);
+		popAlias(c);
+	}else{
+		emitop(c, "drop");
+		gen(c, n.b);
+	}
+}
+
 genTry(c: ref CC, n: ref Node)
 {
-	# try/catch uses the VM's catch opcodes; implement a simple version
+	# try/catch uses the VM's catch opcodes; finally is called through
+	# gosub from every exit and from the exception rethrow path
 	cptreset(c);
-	emitop(c, "catch");
-	pos := c.ncode;
-	emit32(c, 0);
-	gen(c, n.a);
-	emitop(c, "nip_catch");
-	jend := emitjump(c, "goto");
-	patch(c, pos);
-	if(n.b != nil){
-		# exception value is on the stack
-		if(n.d != nil && (n.d.k == NK_ARRAY || n.d.k == NK_OBJECT)){
-			tt := newtemp(c);
-			putloc(c, tt);
-			genBind(c, n.d, tt);
-			pushCatchAliases(c, n.iv);
-			gen(c, n.b);
-			popCatchAliases(c, n.iv);
-		}else if(n.d != nil){
-			storeName(c, n.s, 0);
-			pushAlias(c, n.d.s, n.s);
-			gen(c, n.b);
-			popAlias(c);
-		}else{
-			emitop(c, "drop");
-			gen(c, n.b);
+	if(n.c == nil){
+		emitop(c, "catch");
+		pos := c.ncode;
+		emit32(c, 0);
+		gen(c, n.a);
+		emitop(c, "nip_catch");
+		jend := emitjump(c, "goto");
+		patch(c, pos);
+		if(n.b != nil){
+			cptreset(c);
+			genCatchBody(c, n);
 		}
+		patch(c, jend);
+		return;
 	}
-	if(n.c != nil) gen(c, n.c);
-	patch(c, jend);
+	fc := ref FinCtx;
+	fc.d = c.nctrl;
+	fc.pos = nil;
+	fc.npos = 0;
+	fc.inbody = 0;
+	pushfin(c, fc);
+	# outer catch marker handles exceptions leaving the try/catch part
+	emitop(c, "catch");
+	hpos := c.ncode;
+	emit32(c, 0);
+	if(n.b != nil){
+		emitop(c, "catch");
+		cpos := c.ncode;
+		emit32(c, 0);
+		gen(c, n.a);
+		emitop(c, "nip_catch");
+		jcatch := emitjump(c, "goto");
+		patch(c, cpos);
+		cptreset(c);
+		genCatchBody(c, n);
+		patch(c, jcatch);
+	}else
+		gen(c, n.a);
+	emitop(c, "nip_catch");
+	# normal path: run finally then continue after the try statement
+	gp := emitgosub(c);
+	addfinpos(fc, gp);
+	jnorm := emitjump(c, "goto");
+	# exception path: save exception, run finally, rethrow
+	patch(c, hpos);
+	etmp := newtemp(c);
+	putloc(c, etmp);
+	gp2 := emitgosub(c);
+	addfinpos(fc, gp2);
+	getloc(c, etmp);
+	emitop(c, "throw");
+	lfin := c.ncode;
+	for(i := 0; i < fc.npos; i++)
+		patchto(c, fc.pos[i], lfin);
+	save := newtemp(c);
+	if(c.retloc >= 0){
+		getloc(c, c.retloc);
+		putloc(c, save);
+		emitop(c, "undefined");
+		putloc(c, c.retloc);
+	}
+	fc.inbody = 1;
+	gen(c, n.c);
+	fc.inbody = 0;
+	c.nfin--;
+	if(c.retloc >= 0){
+		getloc(c, save);
+		putloc(c, c.retloc);
+	}
+	emitop(c, "ret");
+	patch(c, jnorm);
 }
 
 genSwitch(c: ref CC, n: ref Node)
