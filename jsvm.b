@@ -3601,6 +3601,8 @@ defpropfun(f: ref JsRead->Func, key: string, desc: ref JsRead->Obj): int
 		}
 	}
 	flags := oldfl;
+	if(!exists)
+		flags = P_NONENUM | P_NONWRITE | P_NONCONF;
 	if(hasget || hasset){
 		ao: ref JsRead->Obj;
 		if(oldacc)
@@ -3711,47 +3713,37 @@ descof(v: JsRead->V): ref JsRead->Obj
 
 defpropsall(tgt: JsRead->V, pv: JsRead->V): int
 {
+	i: int;
 	if(pv.tag == JsRead->VUNDEF || pv.tag == JsRead->VNULL)
 		typethrow("Properties must be an object");
-	if(pv.tag != JsRead->VOBJ)
+	if(pv.tag != JsRead->VOBJ && pv.tag != JsRead->VFUNC &&
+	   pv.tag != VNATIVE)
 		pv = mkboxprim(pv);
-	if(pv.tag == JsRead->VOBJ && pv.o.nkind == OK_BOX &&
-	   pv.o.pval.tag == JsRead->VSTR){
-		# a boxed string exposes its characters as own enumerable keys
-		# in addition to any properties set on the wrapper
-		bp := pv.o.pval.s;
-		bo := ref JsRead->Obj;
-		bo.nkind = OK_PLAIN;
-		for(bi := 0; bi < pv.o.nprop; bi++)
-			setplain(bo, pv.o.props[bi].name,
-				pv.o.props[bi].val);
-		for(bi = 0; bi < len bp; bi++)
-			setplain(bo, sys->sprint("%d", bi),
-				mkstr(bp[bi:bi+1]));
-		pv = mkobj(bo);
+	keys := ownkeysv(pv);
+	dkeys := newlist();
+	ddescs := newlist();
+	for(i = 0; i < keys.nelem; i++){
+		keyv := keys.elems[i];
+		aa := array[2] of JsRead->V;
+		aa[0] = pv;
+		aa[1] = keyv;
+		dv := native(N_OBJ_DESC, curg, currr, mkundef(), aa);
+		if(dv.tag == JsRead->VUNDEF)
+			continue;
+		if(truthy(getprop(dv, "enumerable")) == 0)
+			continue;
+		kn := propekey(keyv);
+		raw := getprop(pv, kn);
+		kv := descof(raw);
+		listpush(dkeys, keyv);
+		listpush(ddescs, mkobj(kv));
 	}
-	for(i := 0; i < pv.o.nprop; i++){
-		nm := pv.o.props[i].name;
-		if((pv.o.props[i].flags & P_NONENUM) != 0)
-			continue;
-		if(len nm >= 2 && nm[0:2] == "@@")
-			continue;
-		dv := pv.o.props[i].val;
-		if(dv.tag == JsRead->VOBJ && dv.o.nkind == OK_ACCESSOR){
-			gv := dv.o.gfn;
-			if(gv.tag == JsRead->VFUNC || gv.tag == VNATIVE)
-				dv = callv(curg, currr, gv, pv, nil);
-		}
-		kv := descof(dv);
-		rc := 1;
-		if(tgt.tag == JsRead->VOBJ)
-			rc = defpropobj(tgt.o, nm, kv);
-		else if(tgt.tag == JsRead->VFUNC)
-			rc = defpropfun(tgt.f, nm, kv);
-		else
-			rc = defpropobj(getnatprop(tgt.b), nm, kv);
-		if(rc == 0)
-			return 0;
+	for(i = 0; i < dkeys.nelem; i++){
+		aa2 := array[3] of JsRead->V;
+		aa2[0] = tgt;
+		aa2[1] = dkeys.elems[i];
+		aa2[2] = ddescs.elems[i];
+		native(N_OBJ_DEFPROP, curg, currr, mkundef(), aa2);
 	}
 	return 1;
 }
@@ -5998,6 +5990,28 @@ setprop(v: JsRead->V, name: string, val: JsRead->V)
 				qb = qb.proto;
 			}
 		}
+		if(hasplain(o, name)){
+			evb := getplain(o, name);
+			if(evb.tag == JsRead->VOBJ &&
+			   evb.o.nkind == OK_ACCESSOR){
+				if(evb.o.sfn.tag == JsRead->VFUNC ||
+				   evb.o.sfn.tag == VNATIVE)
+					callv(curg, currr, evb.o.sfn, v,
+						array[1] of {* => val});
+				else{
+					setok = 0;
+					if(curstrict != 0)
+						typethrow("property has no setter");
+				}
+				return;
+			}
+			if((pfget(o, name) & P_NONWRITE) != 0){
+				setok = 0;
+				if(curstrict != 0)
+					typethrow("attempt to set a readonly property");
+				return;
+			}
+		}
 		if(!hasplain(o, name) &&
 		   plainsetproto(o, v, name, val) != 0)
 			return;
@@ -6235,6 +6249,32 @@ setprop(v: JsRead->V, name: string, val: JsRead->V)
 		}
 		setplain(o, name, val);
 	OK_DATE =>
+		pvd := getplain(o, name);
+		if(pvd.tag == JsRead->VOBJ &&
+		   pvd.o.nkind == OK_ACCESSOR){
+			sd := pvd.o.sfn;
+			if(sd.tag == JsRead->VFUNC || sd.tag == VNATIVE){
+				callv(curg, currr, sd, v,
+					array[1] of {* => val});
+				return;
+			}
+			if(curstrict != 0)
+				typethrow("property has no setter");
+			return;
+		}
+		if(hasplain(o, name) &&
+		   (pfget(o, name) & P_NONWRITE) != 0){
+			setok = 0;
+			if(curstrict != 0)
+				typethrow("attempt to set a readonly property");
+			return;
+		}
+		if(!hasplain(o, name) && o.frozen != 0){
+			setok = 0;
+			if(curstrict != 0)
+				typethrow("object is not extensible");
+			return;
+		}
 		if(!hasplain(o, name) &&
 		   plainsetproto(o, v, name, val) != 0)
 			return;
@@ -31944,13 +31984,35 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return mkbool(i >= 0 && i < len ov.s);
 		}
 		if(ov.tag == JsRead->VOBJ){
+			if(ov.o.nkind == OK_PROXY)
+				return mkbool(proxy_desc(ov, kn).tag !=
+					JsRead->VUNDEF);
 			if(ov.o.nkind == OK_LIST){
 				if(kn == "length")
 					return mkbool(1);
 				i := arrayname(kn);
-				return mkbool(i >= 0 && i < ov.o.nelem);
+				if(i >= 0){
+					if(hasplain(ov.o, holekey(i)))
+						return mkbool(0);
+					return mkbool(i < ov.o.nelem ||
+						hasplain(ov.o, elemkey(i)));
+				}
+				if(hasplain(ov.o, kn) &&
+				   (!(len kn >= 2 && kn[0:2] == "@@") ||
+				    (len kn >= 6 && kn[0:6] == "@@sym:")))
+					return mkbool(1);
+				return mkbool(0);
 			}
-			return mkbool(getplain(ov.o, kn).tag != JsRead->VUNDEF);
+			if(ov.o.nkind == OK_BOX &&
+			   ov.o.pval.tag == JsRead->VSTR){
+				if(kn == "length")
+					return mkbool(1);
+				i := arrayname(kn);
+				if(i >= 0 && i < len ov.o.pval.s)
+					return mkbool(1);
+				return mkbool(hasplain(ov.o, kn));
+			}
+			return mkbool(hasplain(ov.o, kn));
 		}
 		return mkbool(0);
 	}
@@ -32183,7 +32245,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(nm == "length")
 				return mkbool(1);
 			bi := arrayname(nm);
-			return mkbool(bi >= 0 && bi < len recv.o.pval.s);
+			if(bi >= 0 && bi < len recv.o.pval.s)
+				return mkbool(1);
+			return mkbool(hasplain(recv.o, nm));
 		}
 		if(recv.tag == JsRead->VOBJ && recv.o.nkind == OK_BOUND){
 			if(nm == "name" || nm == "length")
@@ -44374,13 +44438,13 @@ proxy_desc(ov: JsRead->V, kn: string): JsRead->V
 			return proxy_desc(ov.o.pval, kn);
 		two0 := array[2] of JsRead->V;
 		two0[0] = ov.o.pval;
-		two0[1] = mkstr(kn);
+		two0[1] = trapkey(kn);
 		return native(N_OBJ_DESC, curg, currr, mkundef(),
 			two0);
 	}
 	two := array[2] of JsRead->V;
 	two[0] = ov.o.pval;
-	two[1] = mkstr(kn);
+	two[1] = trapkey(kn);
 	rv := callv(curg, currr, tr, ov.o.gfn, two);
 	tv := ov.o.pval;
 	if(rv.tag == JsRead->VUNDEF || rv.tag == JsRead->VNULL){
