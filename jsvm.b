@@ -31597,6 +31597,55 @@ checkparsyntax(rr: ref JsRead->R, ptxt: string): string
 	return err;
 }
 
+frthis(fr: ref Frame): JsRead->V
+{
+	for(q := fr; q != nil; q = q.evalup){
+		if(q.f == nil)
+			continue;
+		ns := floccount(q.f);
+		for(i1 := ns - 1; i1 >= 0; i1--)
+			if(flocname(q.f, i1) == "this")
+				return locget(q, i1);
+		if(q.env != nil)
+			for(i2 := 0; i2 < len q.f.closures &&
+			    i2 < len q.env; i2++)
+				if(q.f.closures[i2].name == "this" &&
+				   q.env[i2] != nil)
+					return q.env[i2].pval;
+	}
+	return mkundef();
+}
+
+setlexthis(fr: ref Frame, v: JsRead->V)
+{
+	start := fr;
+	for(pass := 0; pass < 2; pass++){
+		q := start;
+		if(pass == 1){
+			if(evalparent == nil || evalparent == start)
+				break;
+			q = evalparent;
+		}
+		while(q != nil){
+			if(q.f != nil){
+				ns := floccount(q.f);
+				for(i1 := 0; i1 < ns; i1++)
+					if(flocname(q.f, i1) == "this" &&
+					   isuninit(locget(q, i1)))
+						locset(q, i1, v);
+				if(q.env != nil)
+					for(i2 := 0; i2 < len q.f.closures &&
+					    i2 < len q.env; i2++)
+						if(q.f.closures[i2].name ==
+						   "this" && q.env[i2] != nil &&
+						   isuninit(q.env[i2].pval))
+							q.env[i2].pval = v;
+			}
+			q = q.evalup;
+		}
+	}
+}
+
 frnewtarget(fr: ref Frame): JsRead->V
 {
 	if(fr == nil)
@@ -31694,8 +31743,14 @@ doeval(g: ref G, rr: ref JsRead->R, src: string, mode: int,
 		pendingevalup = curfr;
 	else
 		pendingevalup = nil;
+	recv2 := recv;
+	if(mode == 1 && curfr != nil){
+		tv := frthis(curfr);
+		if(tv.tag != JsRead->VUNDEF)
+			recv2 = tv;
+	}
 	{
-		rv := run(g, rr, f, nil, recv, nil);
+		rv := run(g, rr, f, nil, recv2, nil);
 		pendingevalup = oldpe;
 		evalparent = oldp;
 		dynstrict = olds;
@@ -56781,7 +56836,20 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 		K_PUSH_TRUE =>
 			pushv(fr, mkbool(1));
 		K_PUSH_THIS =>
-			pushv(fr, fr.thisv);
+			if(fr.f != nil && (fr.f.flags & (1 << 7)) != 0 &&
+			   fr.evalup != nil && fr.evalup.f != nil){
+				nt := floccount(fr.evalup.f);
+				tv := fr.thisv;
+				for(ti := 0; ti < nt; ti++)
+					if(flocname(fr.evalup.f, ti) == "this"){
+						pt := locget(fr.evalup, ti);
+						if(!isuninit(pt))
+							tv = pt;
+						break;
+					}
+				pushv(fr, tv);
+			}else
+				pushv(fr, fr.thisv);
 		K_PUSH_BIGINT =>
 			pushv(fr, mkbig(big op32(fr.f.code, fr.pc)));
 			fr.pc += 4;
@@ -57325,7 +57393,9 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			fr.pc += 2;
 			if(!isuninit(locget(fr, li3)))
 				errthrow(E_REF, "'this' can be initialized only once");
-			locset(fr, li3, popv(fr));
+			iv3 := popv(fr);
+			locset(fr, li3, iv3);
+			setlexthis(fr, iv3);
 		K_GET_LOC_CHECKTHIS =>
 			li4 := op16(fr.f.code, fr.pc);
 			fr.pc += 2;
@@ -57561,8 +57631,12 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				errthrow(E_REF,
 					"variable already initialized");
 			if(fr.env != nil && vi >= 0 && vi < len fr.env &&
-			   fr.env[vi] != nil)
+			   fr.env[vi] != nil){
 				fr.env[vi].pval = vv;
+				if(fr.f != nil && vi < len fr.f.closures &&
+				   fr.f.closures[vi].name == "this")
+					setlexthis(fr, vv);
+			}
 		K_SET_VAR_REF =>
 			vrefset(fr, op16(fr.f.code, fr.pc), topv(fr));
 			fr.pc += 2;
@@ -58906,7 +58980,7 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				oldnt2 := newtargetv;
 				newtargetv = ntv;
 				thv := fr.thisv;
-				if(thv.tag != JsRead->VOBJ)
+				if(thv.tag != JsRead->VOBJ || isuninit(thv))
 					thv = newthis();
 				constructing = 1;
 				if(kit.tag == VNATIVE)

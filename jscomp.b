@@ -130,6 +130,7 @@ lexp1: int;
 # 0x100 super.prop, 0x200 arguments
 evallow: int;
 evalinit: int;
+has_evalactive: int;
 forceRename: int;
 annexnames: array of string;
 topnames: array of string;
@@ -5133,6 +5134,11 @@ emitSuperCtor(c: ref CC)
 		pushconstv(c, evalsuperv);
 		return;
 	}
+	if(has_evalactive != 0){
+		loadName(c, "this.active_func");
+		emitop(c, "get_super");
+		return;
+	}
 	c.err = "SyntaxError: super call not allowed";
 }
 
@@ -5173,14 +5179,24 @@ genCall(c: ref CC, n: ref Node)
 			return;
 		}
 		emitSuperCtor(c);
-		emitop(c, "special_object");
-		emitb(c, 3);
+		if(c.isarrow != 0)
+			loadName(c, " <newtarget>");
+		else{
+			emitop(c, "special_object");
+			emitb(c, 3);
+		}
 		for(i := 0; i < n.n; i++)
 			genExpr(c, n.kids[i]);
 		emitop(c, "call_constructor");
 		emit16(c, n.n);
-		emitop(c, "put_loc_check_init");
-		emit16(c, locslot(c, "this"));
+		(kv0, iv0) := resolve(c, "this");
+		if(kv0 == 3){
+			emitop(c, "put_var_ref_check_init");
+			emit16(c, iv0);
+		}else{
+			emitop(c, "put_loc_check_init");
+			emit16(c, locslot(c, "this"));
+		}
 		if(c.fieldsidx >= 0)
 			emitFieldsInit(c);
 		emitop(c, "undefined");
@@ -6681,6 +6697,10 @@ genFunc(c: ref CC, n: ref Node): JsRead->V
 	f.ndef = flen;
 	if(isarrow != 0 && (oldev & 16r40) != 0)
 		f.flags = f.flags | (1 << 6);
+	if(isarrow != 0 && (oldev & 16r80) != 0)
+		f.flags = f.flags | 16r80;
+	if(isarrow != 0 && (oldev & 16r100) != 0)
+		f.flags = f.flags | 16r100;
 	if((n.iv & F_GEN) != 0)
 		f.flags = f.flags | (1 << 4);
 	if((n.iv & F_ASYNC) != 0)
@@ -7161,6 +7181,7 @@ compile(r: ref JsRead->R, src: string, mode: int,
 	perr = "";
 	evallow = 0;
 	evalinit = 0;
+	has_evalactive = 0;
 	has_evalhome = 0;
 	has_evalsuper = 0;
 	evalprivs = nil;
@@ -7188,6 +7209,9 @@ compile(r: ref JsRead->R, src: string, mode: int,
 		evallow = parent.flags;
 		if((parent.flags & 16r200) == 0)
 			evalinit = 1;
+		for(ci2 := 0; ci2 < len parent.closures; ci2++)
+			if(parent.closures[ci2].name == "this.active_func")
+				has_evalactive = 1;
 		for(pi := 0; pi < len parent.props; pi++){
 			if(parent.props[pi].name == "@@home"){
 				evalhomev = parent.props[pi].val;
@@ -7343,5 +7367,19 @@ compile(r: ref JsRead->R, src: string, mode: int,
 	emitop(c, "return");
 	f := buildfunc(c, "<eval>");
 	f.jsmode = st | ((mode & 1) << 1);
+	if(has_evalsuper != 0 || has_evalhome != 0){
+		np := 0;
+		if(has_evalsuper != 0)
+			np = 1;
+		if(has_evalhome != 0)
+			np++;
+		f.props = array[np] of JsRead->Prop;
+		np = 0;
+		if(has_evalsuper != 0)
+			f.props[np++] = JsRead->Prop("@@super", evalsuperv, 0);
+		if(has_evalhome != 0)
+			f.props[np++] = JsRead->Prop("@@home", evalhomev, 0);
+		f.nprop = np;
+	}
 	return (f, "");
 }
