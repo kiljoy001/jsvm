@@ -5800,9 +5800,12 @@ f16dec(u: int): real
 	v: real;
 	if(e == 0)
 		v = real m / 1024.0 * p2r(-14);
-	else if(e == 31)
-		v = infval() - infval();
-	else
+	else if(e == 31){
+		if(m == 0)
+			v = infval();
+		else
+			v = infval() - infval();
+	}else
 		v = (1.0 + real m / 1024.0) * p2r(e - 15);
 	if(neg)
 		v = -v;
@@ -25800,7 +25803,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		}
 		return mkobj(filltyped(k, tmp));
 	}
-	if(id >= N_DVIEW_CTOR && id <= N_DV_SETBU64){
+	if(id >= N_DVIEW_CTOR && id <= N_DV_GETBYTEOFFV){
 		if(id == N_DVIEW_CTOR){
 			if(!constructing)
 				typethrow("Constructor DataView requires new");
@@ -25838,6 +25841,21 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(recv.tag != JsRead->VOBJ || recv.o.nkind != OK_DVIEW)
 			typethrow("not a DataView");
 		o := recv.o;
+		if(id == N_DV_GETBUFV || id == N_DV_GETBYTELENV ||
+		   id == N_DV_GETBYTEOFFV){
+			if(id == N_DV_GETBUFV)
+				return o.pval;
+			if(o.pval.tag == JsRead->VOBJ &&
+			   o.pval.o.nkind == OK_ABUF){
+				if(o.pval.o.tstr == "detached")
+					typethrow("ArrayBuffer is detached");
+				if(o.off + o.nelem > o.pval.o.off)
+					typethrow("DataView is out of bounds");
+			}
+			if(id == N_DV_GETBYTELENV)
+				return mkint(o.nelem);
+			return mkint(o.off);
+		}
 		wantset9 := id == N_DV_SET8 || id == N_DV_SETB8 ||
 			id == N_DV_SET16 || id == N_DV_SETB16 ||
 			id == N_DV_SET32 || id == N_DV_SETB32 ||
@@ -25903,23 +25921,6 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		db := o.pval.o;
 		tabytesof(db);
 		at2 := o.off + at;
-		if(id == N_DV_GETBUFV || id == N_DV_GETBYTELENV ||
-	   id == N_DV_GETBYTEOFFV){
-		if(recv.tag != JsRead->VOBJ || recv.o.nkind != OK_DVIEW)
-			typethrow("not a DataView");
-		if(id == N_DV_GETBUFV)
-			return recv.o.pval;
-		if(recv.o.pval.tag == JsRead->VOBJ &&
-		   recv.o.pval.o.nkind == OK_ABUF){
-			if(recv.o.pval.o.tstr == "detached")
-				typethrow("ArrayBuffer is detached");
-			if(recv.o.off + recv.o.nelem > recv.o.pval.o.off)
-				typethrow("DataView is out of bounds");
-		}
-		if(id == N_DV_GETBYTELENV)
-			return mkint(recv.o.nelem);
-		return mkint(recv.o.off);
-	}
 	if(id == N_DV_GET8 || id == N_DV_GETB8){
 			v := int numval(db.elems[at2]);
 			if(id == N_DV_GET8 && v >= 128)
@@ -26001,7 +26002,18 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		   id == N_DV_GETBU64){
 			u := dvget(db, at2, 8, le);
 			# dvget already returns the two's complement reading of the
-			# eight bytes, which is the signed BigInt64 value
+			# eight bytes, which is the signed BigInt64 value; the
+			# unsigned getter reinterprets it as 0 .. 2^64-1
+			if(id == N_DV_GETBU64 && u < big 0){
+				# 2^64 + u in two base-1e18 limbs
+				lo := big 446744073709551616 + u;
+				hi := big 18;
+				while(lo < big 0){
+					lo = lo + WBASE;
+					hi = hi - big 1;
+				}
+				return wbv(wbmk(0, lo, hi));
+			}
 			return mkbig(u);
 		}
 		if(id == N_DV_SETB64 || id == N_DV_SETBI64 ||
@@ -26009,7 +26021,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			bv := valbig;
 			if(db.tstr == "detached")
 				typethrow("ArrayBuffer is detached");
-			dvset(db, at2, 8, le, bv & big 16rFFFFFFFFFFFFFFFF);
+			dvset(db, at2, 8, le, bv);
 			return mkundef();
 		}
 	}
@@ -32888,14 +32900,30 @@ bigfrom(b: ref JsRead->Big): big
 
 # ToBigInt: ToPrimitive(number), then a BigInt or StringToBigInt; every other
 # primitive type is a TypeError (7.1.13)
+# low 64 bits of a BigInt value as a wrapping 64-bit big
+biglow64(v: JsRead->V): big
+{
+	if(v.tag != JsRead->VBIG)
+		typethrow("Cannot convert to a BigInt");
+	if(v.g == nil)
+		return v.bigv;
+	g := v.g;
+	r := big 0;
+	for(i := g.nlimb - 1; i >= 0; i--)
+		r = r * WBASE + g.limbs[i];
+	if(g.neg != 0)
+		r = -r;
+	return r;
+}
+
 tobigstrict(v: JsRead->V): big
 {
 	if(v.tag == JsRead->VBIG)
-		return v.bigv;
+		return biglow64(v);
 	if(v.tag == JsRead->VOBJ || v.tag == JsRead->VFUNC)
 		v = toprim(curg, currr, v, "number");
 	if(v.tag == JsRead->VBIG)
-		return v.bigv;
+		return biglow64(v);
 	if(v.tag == JsRead->VSTR)
 		return strbig(v.s);
 	typethrow("Cannot convert to a BigInt");
