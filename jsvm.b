@@ -23786,15 +23786,22 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(bv.tag == JsRead->VOBJ && bv.o.nkind == OK_SYMBOL)
 			typethrow("Cannot convert a Symbol to a number");
 		z := numval(toprim(g, rr, bv, "number"));
-		bits: int;
-		bits = 0;
+		bitsr: real;
+		bitsr = 0.0;
 		if(isinfx(z))
 			errthrow(E_RANGE, "Invalid index");
 		if(!isnanx(z)){
-			bits = trealint(z);
-			if(bits < 0 || real bits > 9007199254740991.0)
+			# ToIntegerOrInfinity truncates toward zero
+			bitsr = mt->floor(z);
+			if(z < 0.0)
+				bitsr = mt->ceil(z);
+			if(bitsr < 0.0 || bitsr > 9007199254740991.0)
 				errthrow(E_RANGE, "Invalid index");
 		}
+		bits: int;
+		bits = 0;
+		if(bitsr <= 120.0)
+			bits = int bitsr;
 		# ToBigInt(value)
 		xv := argat(argv, 1);
 		if(xv.tag == JsRead->VOBJ || xv.tag == JsRead->VFUNC){
@@ -23815,18 +23822,23 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			x = big xv.b;
 		else
 			typethrow("Cannot convert to a BigInt");
+		if(bitsr > 120.0){
+			# the modulus exceeds any representable value
+			if(xw != nil)
+				return wbv(xw);
+			return mkbig(x);
+		}
 		if(bits <= 0)
 			return mkbig(big 0);
 		if(xw != nil){
 			# reduce a wide value modulo 2^bits in wide arithmetic
-			if(bits > 120)
-				return wbv(xw);
 			mod := wbmk(0, big 1, big 0);
 			for(i := 0; i < bits; i++)
 				mod = wbmul2(mod);
 			(q2, r2) := wbdivmod(xw, mod);
-			r2.neg = xw.neg;
-			if(r2.neg != 0 &&
+			sgn2 := xw.neg;
+			r2.neg = 0;
+			if(sgn2 != 0 &&
 			   (r2.limbs[0] != big 0 || r2.limbs[1] != big 0))
 				r2 = wbadd(mod, r2, 1);
 			r2.neg = 0;
@@ -39266,6 +39278,9 @@ if(root.tag != JsRead->VFUNC){
 	setplain(bigproto, "constructor", mkn(N_BIGINT_CTOR, "BigInt"));
 	setplain(bigproto, "toString", mkn(N_BIGINT_TOSTRING, "toString"));
 	setplain(bigproto, "valueOf", mkn(N_VALUEOF, "valueOf"));
+	pfset(bigproto, "constructor", P_NONENUM | P_NONWRITE, 1);
+	pfset(bigproto, "toString", P_NONENUM | P_NONWRITE, 1);
+	pfset(bigproto, "valueOf", P_NONENUM | P_NONWRITE, 1);
 	setplain(bigproto, "@@toStringTag", mkstr("BigInt"));
 	pfset(bigproto, "@@toStringTag", P_NONENUM | P_NONWRITE, 1);
 	setplain(bigp, "prototype", mkobj(bigproto));
