@@ -227,7 +227,7 @@ N_THENJOB, N_PROMISE_TRY, N_PROMISE_WITH_RESOLVERS, N_PROMISE_ALLKEYED,
 N_PROMISE_ALLSETTLEDKEYED,
 N_DATE_LOCALEDATE, N_DATE_LOCALETIME,
 N_DATE_TOSTRING,
-N_SAB_BYTELEN, N_AGEN_NEXT, N_AGEN_RETURN, N_AGEN_THROW, N_REG_INPUT_SET: con iota;
+N_SAB_BYTELEN, N_AGEN_NEXT, N_AGEN_RETURN, N_AGEN_THROW, N_REG_INPUT_SET, N_TMPLOBJ: con iota;
 
 # Temporal instance classes (Obj.cls for OK_PLAIN instances)
 TD_NONE, TD_PDATE, TD_PTIME, TD_DATETIME, TD_DURATION, TD_INSTANT,
@@ -37229,6 +37229,52 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			}
 		}
 	}
+	if(id == N_TMPLOBJ){
+		srct := argat(argv, 0);
+		n10 := 0;
+		srcO: ref JsRead->Obj = nil;
+		if(srct.tag == JsRead->VOBJ &&
+		   srct.o.nkind == OK_LIST){
+			srcO = srct.o;
+			n10 = srcO.nelem;
+		}
+		raw := ref JsRead->Obj;
+		raw.nkind = OK_LIST;
+		raw.elems = array[n10] of JsRead->V;
+		raw.nelem = n10;
+		if(arrproto != nil)
+			raw.proto = arrproto;
+		tpl := ref JsRead->Obj;
+		tpl.nkind = OK_LIST;
+		tpl.elems = array[n10] of JsRead->V;
+		tpl.nelem = n10;
+		if(arrproto != nil)
+			tpl.proto = arrproto;
+		for(i := 0; i < n10; i++){
+			vs := mkstr("");
+			if(srcO != nil && i < len srcO.elems)
+				vs = srcO.elems[i];
+			raw.elems[i] = vs;
+			tpl.elems[i] = vs;
+			ek := elemkey(i);
+			setplain(raw, ek, vs);
+			pfset(raw, ek, P_NONWRITE | P_NONCONF, 1);
+			setplain(tpl, ek, vs);
+			pfset(tpl, ek, P_NONWRITE | P_NONCONF, 1);
+		}
+		setplain(raw, "@@length", mkint(n10));
+		pfset(raw, "@@length",
+			P_NONENUM | P_NONWRITE | P_NONCONF, 1);
+		setplain(tpl, "@@length", mkint(n10));
+		pfset(tpl, "@@length",
+			P_NONENUM | P_NONWRITE | P_NONCONF, 1);
+		raw.frozen = 1;
+		tpl.frozen = 1;
+		setplain(tpl, "raw", mkobj(raw));
+		pfset(tpl, "raw",
+			P_NONENUM | P_NONWRITE | P_NONCONF, 1);
+		return mkobj(tpl);
+	}
 	if(id == N_REG_INPUT_SET){
 		if(recv.tag != VNATIVE || recv.b != N_REGEX_CTOR)
 			typethrow("not the RegExp constructor");
@@ -44261,8 +44307,12 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					else
 						setplain(d, "value",
 							mkint(ao.nelem));
+					flL := pfget(ao, "@@length");
+					if(hasplain(ao, "length"))
+						flL = flL | pfget(ao, "length");
 					setplain(d, "writable", mkbool(
-						(pfget(ao, "@@length") & P_NONWRITE) == 0));
+						(flL & P_NONWRITE) == 0 &&
+						ao.frozen != 1));
 					setplain(d, "enumerable", mkbool(0));
 					setplain(d, "configurable", mkbool(0));
 					return mkobj(d);
@@ -60126,6 +60176,7 @@ if(root.tag != JsRead->VFUNC){
 	setg(g, "__dynvar", mknative(N_DYNVAR));
 	setg(g, "__dyntypeof", mknative(N_DYNTYPEOF));
 	setg(g, "__gfnchk", mknative(N_GFNCHK));
+	setg(g, " <tmpl>", mknative(N_TMPLOBJ));
 	no := getnatprop(N_NUMBER);
 	nconst := array[] of {"MAX_VALUE", "MIN_VALUE", "EPSILON",
 		"MAX_SAFE_INTEGER", "MIN_SAFE_INTEGER", "POSITIVE_INFINITY",

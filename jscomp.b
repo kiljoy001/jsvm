@@ -36,7 +36,7 @@ NK_CONTINUE, NK_THROW, NK_TRY, NK_EMPTY, NK_PROGRAM, NK_SWITCH,
 NK_CASE, NK_LABEL, NK_DIMPORT, NK_ARROW, NK_CLASS, NK_CELT,
 NK_CLASSDECL, NK_SUPERCALL, NK_FIELDINIT, NK_GETTHIS,
 NK_SUPER, NK_NEWTARGET, NK_PRIVMEMBER, NK_WITH, NK_REST, NK_REGEX,
-NK_SPREAD, NK_AWAIT, NK_YIELD: con iota;
+NK_SPREAD, NK_AWAIT, NK_YIELD, NK_TMPL: con iota;
 
 Node: adt {
 	k:	int;
@@ -137,6 +137,7 @@ blkStart: array of int;
 blkN: array of int;
 classdepth: int;
 classderive: int;
+tmplsite: int;
 asyncparse: int;
 genparse: int;
 inparams: int;
@@ -2141,7 +2142,11 @@ parsePostfix(e: ref Node): ref Node
 				subs = listadd(subs, ns, ex);
 				ns++;
 			}
-			tn.kids = listadd(nil, 0, arr);
+			tmpln := mknode(NK_TMPL);
+			tmpln.a = arr;
+			tmplsite++;
+			tmpln.iv = tmplsite;
+			tn.kids = listadd(nil, 0, tmpln);
 			for(si := 0; si < ns; si++)
 				tn.kids = listadd(tn.kids, si + 1,
 					subs[si]);
@@ -4116,6 +4121,19 @@ genExpr(c: ref CC, n: ref Node)
 			emitop(c, "push_this");
 	NK_IDENT =>
 		loadName(c, n.s);
+	NK_TMPL =>
+		lid := addvar(c, " <tmpl" +
+			sys->sprint("%d", n.iv) + ">");
+		getloc(c, lid);
+		emitop(c, "undefined");
+		emitop(c, "strict_eq");
+		jdef := emitjump(c, "if_false");
+		emitopatom(c, "get_var", atomid(rc, " <tmpl>"));
+		genExpr(c, n.a);
+		emitop(c, "call1");
+		putloc(c, lid);
+		patch(c, jdef);
+		getloc(c, lid);
 	NK_AWAIT =>
 		genExpr(c, n.a);
 		emitop(c, "await");
