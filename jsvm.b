@@ -36182,9 +36182,13 @@ addbrand(obj: JsRead->V, home: JsRead->V)
 	if(obj.tag == JsRead->VNULL || obj.tag == JsRead->VUNDEF)
 		return;
 	if(obj.tag == JsRead->VOBJ){
+		if(hasplain(obj.o, k))
+			typethrow("private method already initialized");
 		setplain(obj.o, k, mkbool(1));
 		markhidden(obj.o, k);
 	}else if(obj.tag == JsRead->VFUNC){
+		if(hasfprop(obj.f, k))
+			typethrow("private method already initialized");
 		setfprop(obj.f, k, mkbool(1));
 		markhiddenf(obj.f, k);
 	}else
@@ -38387,9 +38391,13 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			k := pvkey(sym);
 			if(k != ""){
 				if(ov.tag == JsRead->VOBJ){
+					if(hasplain(ov.o, k))
+						typethrow("private field already initialized");
 					setplain(ov.o, k, val);
 					markhidden(ov.o, k);
 				}else if(ov.tag == JsRead->VFUNC){
+					if(hasfprop(ov.f, k))
+						typethrow("private field already initialized");
 					setfprop(ov.f, k, val);
 					markhiddenf(ov.f, k);
 				}
