@@ -508,10 +508,10 @@ def main():
     if heavy_tests:
         print("heavy phase: %d generated stress tests, %d workers, "
               "%.0fs budget each"
-              % (len(heavy_tests), min(jobs, 8), opts["heavy"]), flush=True)
+              % (len(heavy_tests), jobs, opts["heavy"]), flush=True)
     hopts = dict(opts)
     hopts["timeout"] = opts["heavy"]
-    heavy_rows = run_phase(heavy_tests, min(jobs, 8), hopts, "heavy")
+    heavy_rows = run_phase(heavy_tests, jobs, hopts, "heavy")
 
     def summarize(rows_in):
         counts = Counter()

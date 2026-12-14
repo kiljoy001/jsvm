@@ -10574,7 +10574,10 @@ tdgetfield(v: JsRead->V, id: int): JsRead->V
 			typethrow("not a ZonedDateTime");
 	}
 	if(id >= N_TD_G_YEAR && id <= N_TD_G_MONTHSINYEAR){
-		if(c != TD_PDATE && c != TD_DATETIME && c != TD_PYM && c != TD_ZDT)
+		if(c != TD_PDATE && c != TD_DATETIME && c != TD_PYM &&
+		   c != TD_ZDT && !(c == TD_PMD &&
+		     (id == N_TD_G_MONTH || id == N_TD_G_MONTHCODE ||
+		      id == N_TD_G_DAY)))
 			typethrow("not a PlainDate");
 	}else if(id >= N_TD_G_HOUR && id <= N_TD_G_NS){
 		if(c != TD_PTIME && c != TD_DATETIME && c != TD_ZDT)
@@ -20927,12 +20930,47 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(id == N_TD_PMD_WITH){
 			if(recv.tag != JsRead->VOBJ || recv.o.cls != TD_PMD)
 				typethrow("not a PlainMonthDay");
-			tdsetoverflow(argat(argv, 1));
 			x := argat(argv, 0);
 			tdpartialobj(x);
 			if(getprop(x, "calendar").tag != JsRead->VUNDEF ||
 			   getprop(x, "timeZone").tag != JsRead->VUNDEF)
 				typethrow("invalid field for PlainMonthDay");
+			# fields are read in alphabetical order, before options
+			hw := 0;
+			dvw0 := getprop(x, "day");
+			ddw0 := 0;
+			if(dvw0.tag != JsRead->VUNDEF){
+				ddw0 = tdint(dvw0);
+				hw = 1;
+			}
+			mvw0 := getprop(x, "month");
+			mmw0 := 0;
+			if(mvw0.tag != JsRead->VUNDEF)
+				mmw0 = tdint(mvw0);
+			mcw0 := tdmonthcode(x);
+			ywv0 := getprop(x, "year");
+			yyw0 := 0;
+			if(ywv0.tag != JsRead->VUNDEF)
+				yyw0 = tdint(ywv0);
+			# field conversion errors precede the options type check
+			if(hw != 0 && ddw0 < 1)
+				errthrow(E_RANGE, "day must be positive");
+			if(mmw0 != 0 && mmw0 < 1)
+				errthrow(E_RANGE, "month must be positive");
+			opts9 := argat(argv, 1);
+			if(opts9.tag != JsRead->VUNDEF &&
+			   opts9.tag != JsRead->VNULL &&
+			   opts9.tag != JsRead->VOBJ &&
+			   opts9.tag != JsRead->VFUNC)
+				typethrow("options must be an object");
+			tdsetoverflow(opts9);
+			if(hw == 0 && mmw0 == 0 && mcw0 <= 0 &&
+			   ywv0.tag == JsRead->VUNDEF)
+				typethrow("at least one property must be provided");
+			# a month and monthCode that disagree are rejected after
+			# the options have been read
+			if(mcw0 > 0 && mmw0 != 0 && mcw0 != mmw0)
+				errthrow(E_RANGE, "month and monthCode conflict");
 			calpw := tdcalv(recv.o);
 			if(calpw != "iso8601" && calpw != "gregory" &&
 			   calpw != "japanese" && calpw != "buddhist" &&
@@ -20940,7 +20978,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				(cyw, cmw, cdw) := tdi2c(calpw,
 					recv.o.ty, recv.o.tm, recv.o.td);
 				srcw := x;
-				if(tdmonthcode(x) <= 0){
+				if(mcw0 <= 0){
 					so := ref JsRead->Obj;
 					so.nkind = OK_PLAIN;
 					setplain(so, "monthCode",
@@ -20948,15 +20986,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					srcw = mkobj(so);
 				}
 				dw := cdw;
-				dvw := getprop(x, "day");
-				if(dvw.tag != JsRead->VUNDEF)
-					dw = tdint(dvw);
-				mnw := 0;
-				mvw := getprop(x, "month");
-				if(mvw.tag != JsRead->VUNDEF)
-					mnw = tdint(mvw);
+				if(hw != 0)
+					dw = ddw0;
 				(rfw, rmw, rdw, rokw) := tdpmdref(calpw, srcw,
-					mnw, dw, 1 - tdreject);
+					mmw0, dw, 1 - tdreject);
 				if(rokw == 0)
 					errthrow(E_RANGE, "invalid month-day");
 				ow := tdnew(TD_PMD);
@@ -20965,13 +20998,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				return mkobj(ow);
 			}
 			mo := recv.o.tm; d := recv.o.td;
-			if(x.tag == JsRead->VOBJ){
-				v := getprop(x, "month");
-				if(v.tag != JsRead->VUNDEF) mo = tdint(v);
-				else if(tdmonthcode(x) > 0) mo = tdmonthcode(x);
-				v = getprop(x, "day");
-				if(v.tag != JsRead->VUNDEF) d = tdint(v);
-			}
+			if(mmw0 != 0) mo = mmw0;
+			else if(mcw0 > 0) mo = mcw0;
+			if(hw != 0) d = ddw0;
 			if(!tdvalid(1972, mo, d)){
 				if(tdreject != 0)
 					errthrow(E_RANGE, "invalid month-day");
@@ -20993,9 +21022,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(yv.tag == JsRead->VUNDEF)
 				typethrow("year is required");
 			y := tdint(yv);
-			if(!tdvalid(y, recv.o.tm, recv.o.td))
-				errthrow(E_RANGE, "invalid date");
-			return tdmkdate(y, recv.o.tm, recv.o.td);
+			# ToTemporalDate applies overflow constrain to the reference
+			# date, so 02-29 lands on 02-28 in a common year
+			(_y9, cmo9, cd9) := tdclampdate(y, recv.o.tm, recv.o.td);
+			return tdmkdate(_y9, cmo9, cd9);
 		}
 		if(id == N_TD_WITHCAL){
 			if(recv.tag != JsRead->VOBJ || recv.o.cls < TD_PDATE ||
