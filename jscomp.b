@@ -4587,6 +4587,18 @@ compile(r: ref JsRead->R, src: string, mode: int,
 	}
 	blockRename(prog);
 	collectDecls(c, prog);
+	if(mode == 1 && st == 0){
+		for(vi := 0; vi < c.nvar; vi++){
+			vn := c.vars[vi];
+			if(islex(c, vn))
+				continue;
+			emitopatom(c, "get_var",
+				atomid(rc, "__dynvar"));
+			pushstr(c, vn);
+			emitop(c, "call1");
+			emitop(c, "drop");
+		}
+	}
 	thisidx0 := addvar(c, "this");
 	emitop(c, "push_this");
 	putloc(c, thisidx0);

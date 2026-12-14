@@ -26502,6 +26502,17 @@ doeval(g: ref G, rr: ref JsRead->R, src: string, mode: int,
 	oldp := evalparent;
 	olds := dynstrict;
 	oldnt := newtargetv;
+	olddv: ref JsRead->Obj = nil;
+	didv := 0;
+	if(mode == 1 && curfr != nil){
+		if(curfr.dynenv == nil){
+			curfr.dynenv = frame_varenv(curfr);
+			if(curfr.dynenv != nil){
+				olddv = curfr.dynenv;
+				didv = 1;
+			}
+		}
+	}
 	if(mode == 1){
 		evalparent = curfr;
 		dynstrict = f.jsmode & 1;
@@ -26518,14 +26529,34 @@ doeval(g: ref G, rr: ref JsRead->R, src: string, mode: int,
 		evalparent = oldp;
 		dynstrict = olds;
 		newtargetv = oldnt;
+		if(didv)
+			curfr.dynenv = nil;
 		return rv;
 	} exception e {
 	"*" =>
 		evalparent = oldp;
 		dynstrict = olds;
 		newtargetv = oldnt;
+		if(didv)
+			curfr.dynenv = nil;
 		raise e;
 	}
+}
+
+frame_varenv(fr: ref Frame): ref JsRead->Obj
+{
+	if(fr == nil || fr.f == nil)
+		return nil;
+	for(i := 0; i < len fr.f.locals; i++){
+		nm := fr.f.locals[i].name;
+		if(nm == "<var>" || nm == "<arg_var>"){
+			v := locget(fr, i);
+			if(v.tag == JsRead->VOBJ && v.o != nil &&
+			   v.o.nkind == OK_PLAIN)
+				return v.o;
+		}
+	}
+	return nil;
 }
 
 dynfind(fr: ref Frame, name: string): int
@@ -39140,6 +39171,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		}
 		gi := find(g, nm);
 		if(gi < 0){
+			if(curgobj != nil &&
+			   hasprop(mkobj(curgobj), nm, 0))
+				return gobj_get(nm);
 			throwval = mkerr(E_REF, nm + " is not defined");
 			raise "js: throw";
 		}
@@ -39168,7 +39202,13 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			   evalparent != nil && evalparent.dynenv != nil &&
 			   hasplain(evalparent.dynenv, nm))
 				setplain(evalparent.dynenv, nm, v);
-			else if(id == N_DYNSET && dynstrict != 0 &&
+			else if(curgobj != nil && find(g, nm) < 0 &&
+			   hasprop(mkobj(curgobj), nm, 0)){
+				setok = 1;
+				setprop(mkobj(curgobj), nm, v);
+				if(setok == 0 && dynstrict != 0)
+					typethrow("attempt to set a readonly property");
+			}else if(id == N_DYNSET && dynstrict != 0 &&
 			   find(g, nm) < 0){
 				throwval = mkerr(E_REF, nm + " is not defined");
 				raise "js: throw";
@@ -42559,6 +42599,26 @@ getg(g: ref G, name: string): JsRead->V
 	return g.vals[i];
 }
 
+gobj_get(name: string): JsRead->V
+{
+	if(curgobj != nil && hasplain(curgobj, name)){
+		pv := getplain(curgobj, name);
+		if(pv.tag == JsRead->VOBJ &&
+		   pv.o.nkind == OK_ACCESSOR){
+			gv := pv.o.gfn;
+			if(gv.tag == JsRead->VFUNC ||
+			   gv.tag == VNATIVE)
+				return callv(curg, currr, gv,
+					mkobj(curgobj), nil);
+			return mkundef();
+		}
+		return pv;
+	}
+	if(curgobj != nil)
+		return getprop(mkobj(curgobj), name);
+	return mkundef();
+}
+
 mkbig(n: big): JsRead->V
 {
 	v: JsRead->V;
@@ -44500,12 +44560,21 @@ delprop(ov: JsRead->V, key: JsRead->V): int
 		return 1;
 	}
 	if(ov.tag == JsRead->VOBJ && ov.o.nkind == OK_GLOBAL){
+		if(curgobj != nil && hasplain(curgobj, kn)){
+			if((pfget(curgobj, kn) & P_NONCONF) != 0)
+				return 0;
+			n0 := 0;
+			for(j0 := 0; j0 < curgobj.nprop; j0++)
+				if(curgobj.props[j0].name != kn){
+					curgobj.props[n0] =
+						curgobj.props[j0];
+					n0++;
+				}
+			curgobj.nprop = n0;
+		}
 		gi := find(curg, kn);
 		if(gi < 0)
 			return 1;
-		if(curgobj != nil && hasplain(curgobj, kn) &&
-		   (pfget(curgobj, kn) & P_NONCONF) != 0)
-			return 0;
 		gggen++;
 		for(; gi + 1 < curg.n; gi++){
 			curg.names[gi] = curg.names[gi+1];
@@ -48036,17 +48105,24 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				nm := resolveatom(rr, a);
 				gi = find(g, nm);
 				if(gi < 0){
-					throwval = mkerr(E_REF, nm + " is not defined");
-					raise "js: throw";
+					if(curgobj != nil &&
+					   hasprop(mkobj(curgobj), nm, 0))
+						pushv(fr, gobj_get(nm));
+					else{
+						throwval = mkerr(E_REF,
+							nm + " is not defined");
+						raise "js: throw";
+					}
+				}else{
+					if(isuninit(g.vals[gi]))
+						errthrow(E_REF,
+						  "cannot access lexical declaration before initialization");
+					if(a >= 0 && a < GCMAX){
+						gcaslot[a] = gi;
+						gcagen[a] = gggen;
+					}
+					pushv(fr, g.vals[gi]);
 				}
-				if(isuninit(g.vals[gi]))
-					errthrow(E_REF,
-					  "cannot access lexical declaration before initialization");
-				if(a >= 0 && a < GCMAX){
-					gcaslot[a] = gi;
-					gcagen[a] = gggen;
-				}
-				pushv(fr, g.vals[gi]);
 			}
 		K_PUT_VAR or K_PUT_VAR_INIT =>
 			a := op32(fr.f.code, fr.pc);
@@ -48063,23 +48139,33 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				g.vals[gi] = nv;
 			}else{
 				nm := resolveatom(rr, a);
-				if(curgobj != nil && curgobj.frozen != 0 &&
-				   find(g, nm) < 0)
-					typethrow("Cannot add a global variable");
-				existed := find(g, nm) >= 0;
-				if(chk)
-					gsetchk(g, nm, nv);
-				else
-					setg(g, nm, nv);
-				# sloppy assignment to an unresolvable reference
-				# creates a configurable global property
-				if(existed == 0 && curgobj != nil)
-					setplain(curgobj, "@@imp:" + nm,
-						mkbool(1));
-				gi = find(g, nm);
-				if(gi >= 0 && a >= 0 && a < GCMAX){
-					gcaslot[a] = gi;
-					gcagen[a] = gggen;
+				if(find(g, nm) < 0 && curgobj != nil &&
+				   hasprop(mkobj(curgobj), nm, 0)){
+					setok = 1;
+					setprop(mkobj(curgobj), nm, nv);
+					if(setok == 0 && curstrict != 0)
+						typethrow("attempt to set a readonly property");
+				}else{
+					if(curgobj != nil &&
+					   curgobj.frozen != 0 &&
+					   find(g, nm) < 0)
+						typethrow("Cannot add a global variable");
+					existed := find(g, nm) >= 0;
+					if(chk)
+						gsetchk(g, nm, nv);
+					else
+						setg(g, nm, nv);
+					# sloppy assignment to an unresolvable reference
+					# creates a configurable global property
+					if(existed == 0 && curgobj != nil)
+						setplain(curgobj,
+							"@@imp:" + nm,
+							mkbool(1));
+					gi = find(g, nm);
+					if(gi >= 0 && a >= 0 && a < GCMAX){
+						gcaslot[a] = gi;
+						gcagen[a] = gggen;
+					}
 				}
 			}
 		K_EVAL =>
@@ -48115,10 +48201,19 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				}
 			}
 			if(find(g, nm) < 0){
-				throwval = mkerr(E_REF, nm + " is not defined");
-				raise "js: throw";
-			}
-			gsetchk(g, nm, nv);
+				if(curgobj != nil &&
+				   hasprop(mkobj(curgobj), nm, 0)){
+					setok = 1;
+					setprop(mkobj(curgobj), nm, nv);
+					if(setok == 0)
+						typethrow("attempt to set a readonly property");
+				}else{
+					throwval = mkerr(E_REF,
+						nm + " is not defined");
+					raise "js: throw";
+				}
+			}else
+				gsetchk(g, nm, nv);
 		K_GET_LOC0 or K_GET_LOC1 or K_GET_LOC2 or K_GET_LOC3 =>
 			pushv(fr, locget(fr, kind[op] - K_GET_LOC0));
 		K_PUT_LOC0 or K_PUT_LOC1 or K_PUT_LOC2 or K_PUT_LOC3 =>
@@ -48245,6 +48340,11 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				pushv(fr, fr.newt);
 			}else if(so == 4){
 				pushv(fr, getfprop(fr.f, "@@home"));
+			}else if(so == 5){
+				vo := ref JsRead->Obj;
+				vo.nkind = OK_PLAIN;
+				vo.nullproto = 1;
+				pushv(fr, mkobj(vo));
 			}else if(so == 6){
 				mo := ref JsRead->Obj;
 				mo.nkind = OK_PLAIN;
@@ -48310,9 +48410,13 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				(qm, rm) := wbdivmod(ag, bg);
 				rm.neg = ag.neg;
 				pushv(fr, wbv(wbnorm(rm)));
-			}else if(av.tag == JsRead->VINT && bv.tag == JsRead->VINT && bv.b != 0)
-				pushv(fr, mkint(av.b % bv.b));
-			else{
+			}else if(av.tag == JsRead->VINT && bv.tag == JsRead->VINT && bv.b != 0){
+				rm0 := av.b % bv.b;
+				if(rm0 == 0 && av.b < 0)
+					pushv(fr, mkreal(-0.0));
+				else
+					pushv(fr, mkint(rm0));
+			}else{
 				x := numval(av);
 				y := numval(bv);
 				if(isnanx(x) || isnanx(y) || isinfx(x) ||
@@ -48363,7 +48467,14 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 		K_GET_VAR_UNDEF =>
 			nm := resolveatom(rr, op32(fr.f.code, fr.pc));
 			fr.pc += 4;
-			guv := getg(g, nm);
+			guv: JsRead->V;
+			if(find(g, nm) >= 0)
+				guv = getg(g, nm);
+			else if(curgobj != nil &&
+			   hasprop(mkobj(curgobj), nm, 0))
+				guv = gobj_get(nm);
+			else
+				guv = mkundef();
 			if(!isuninit(guv))
 				pushv(fr, guv);
 			else{
@@ -48477,6 +48588,17 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 		K_GET_ARRAY_EL3 =>
 			ov := fr.stk[fr.sp-2];
 			key := fr.stk[fr.sp-1];
+			if(ov.tag == JsRead->VUNDEF)
+				typethrow("undefined has no properties");
+			if(ov.tag == JsRead->VNULL)
+				typethrow("null has no properties");
+			if((key.tag == JsRead->VOBJ &&
+			    key.o.nkind != OK_SYMBOL) ||
+			   key.tag == JsRead->VFUNC ||
+			   key.tag == VNATIVE){
+				key = mkstr(propekey(key));
+				fr.stk[fr.sp-1] = key;
+			}
 			(gok3, gev3) := fastget(ov, key);
 			if(gok3 == 0)
 				pushv(fr, gev3);
@@ -48740,7 +48862,11 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 		K_CHECK_VAR =>
 			nm := resolveatom(rr, op32(fr.f.code, fr.pc));
 			fr.pc += 4;
-			pushv(fr, mkbool(find(g, nm) >= 0));
+			chk := find(g, nm) >= 0;
+			if(chk == 0 && curgobj != nil &&
+			   hasprop(mkobj(curgobj), nm, 0))
+				chk = 1;
+			pushv(fr, mkbool(chk));
 			fr.chkvar = 1;
 		K_INC_LOC =>
 			li := int fr.f.code[fr.pc];
