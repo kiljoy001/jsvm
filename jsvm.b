@@ -3366,8 +3366,24 @@ defpropobj(o: ref JsRead->Obj, key: string, desc: ref JsRead->Obj): int
 				}
 				o.nelem = stop;
 				drop_elemprops(o, stop);
-				if(stop > n)
+				if(stop > n){
+					if(hasw && !truthy(dget(desc,
+					   "writable")))
+						lfl = lfl | P_NONWRITE;
+					lfl = lfl | P_NONENUM |
+						P_NONCONF;
+					setplain(o, "@@length",
+						mkint(o.nelem));
+					pfset(o, "@@length", 7, 0);
+					for(i9 := 0; i9 < o.nprop; i9++)
+						if(o.props[i9].name ==
+						   "@@length"){
+							o.props[i9].flags =
+								lfl;
+							break;
+						}
 					typethrow("Cannot redefine property");
+				}
 			}else{
 				addhole(o, o.nelem, n);
 				ensure_len(o, n);
@@ -3393,6 +3409,7 @@ defpropobj(o: ref JsRead->Obj, key: string, desc: ref JsRead->Obj): int
 		ai := arrayname(key);
 		if(o.takind != 0 && tacanon(key) != 0){
 			# integer-indexed exotic object: invalid indices return false
+			tasync(o);
 			if(tacanon(key) < 0 || ai < 0)
 				return 0;
 			if(o.pval.tag == JsRead->VOBJ &&
