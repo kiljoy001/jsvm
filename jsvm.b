@@ -10029,6 +10029,7 @@ tdmonthcode_isL(v: JsRead->V): int
 }
 
 tdreject: int;
+tdtimereject: int;
 tdleapdefer: int;	# PlainTime.from applies leap-second overflow itself
 tamethod: int;		# calling a %TypedArray%.prototype method
 chn_year: array of int;
@@ -14521,6 +14522,11 @@ tdastime(v: JsRead->V): ref JsRead->Obj
 			any = 1;
 		if(!any)
 			typethrow("no time fields");
+		if(tdtimereject != 0 &&
+		   (h < 0 || h > 23 || mi < 0 || mi > 59 ||
+		    se < 0 || se > 60 || ms < 0 || ms > 999 ||
+		    us < 0 || us > 999 || ns < 0 || ns > 999))
+			errthrow(E_RANGE, "invalid time");
 		if(h < 0) h = 0; if(h > 23) h = 23;
 		if(mi < 0) mi = 0; if(mi > 59) mi = 59;
 		if(se < 0) se = 0;
@@ -21164,10 +21170,31 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		}
 		if(id == N_TD_PTIME_FROM){
 			x := argat(argv, 0);
+			opts9 := argat(argv, 1);
+			if(x.tag == JsRead->VSTR){
+				# an invalid string is reported before the options are
+				# even type-checked, and options.overflow is read after
+				tdleapdefer = 1;
+				o := tdastime(x);
+				tdleapdefer = 0;
+				if(opts9.tag != JsRead->VUNDEF &&
+				   opts9.tag != JsRead->VOBJ &&
+				   opts9.tag != JsRead->VFUNC)
+					typethrow("options must be an object");
+				tdsetoverflow(opts9);
+				return tdmktime(o.th, o.tmi, o.ts,
+					o.tms, o.tus, o.tns);
+			}
+			if(opts9.tag != JsRead->VUNDEF &&
+			   opts9.tag != JsRead->VOBJ &&
+			   opts9.tag != JsRead->VFUNC)
+				typethrow("options must be an object");
+			tdsetoverflow(opts9);
+			tdtimereject = tdreject;
 			tdleapdefer = 1;
 			o := tdastime(x);
 			tdleapdefer = 0;
-			tdsetoverflow(argat(argv, 1));
+			tdtimereject = 0;
 			se0 := o.ts;
 			if(se0 == 60 && tdreject != 0)
 				errthrow(E_RANGE, "leap second");
@@ -21940,20 +21967,40 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(id == N_TD_PTIME_WITH){
 			if(recv.tag != JsRead->VOBJ || recv.o.cls != TD_PTIME)
 				typethrow("not a PlainTime");
-			tdsetoverflow(argat(argv, 1));
 			x := argat(argv, 0);
 			tdpartialobj(x);
 			if(getprop(x, "calendar").tag != JsRead->VUNDEF ||
 			   getprop(x, "timeZone").tag != JsRead->VUNDEF)
 				typethrow("PlainTime has no calendar or timeZone");
+			# fields are read in alphabetical order, before options
 			o := recv.o;
-			h := o.th; mi := o.tmi; se := o.ts; ms := o.tms; us := o.tus; ns := o.tns;
-			hv := getprop(x, "hour"); if(hv.tag != JsRead->VUNDEF) h = tdint(hv);
-			hv = getprop(x, "minute"); if(hv.tag != JsRead->VUNDEF) mi = tdint(hv);
-			hv = getprop(x, "second"); if(hv.tag != JsRead->VUNDEF) se = tdint(hv);
-			hv = getprop(x, "millisecond"); if(hv.tag != JsRead->VUNDEF) ms = tdint(hv);
-			hv = getprop(x, "microsecond"); if(hv.tag != JsRead->VUNDEF) us = tdint(hv);
-			hv = getprop(x, "nanosecond"); if(hv.tag != JsRead->VUNDEF) ns = tdint(hv);
+			h := o.th; mi := o.tmi; se := o.ts;
+			ms := o.tms; us := o.tus; ns := o.tns;
+			hv := getprop(x, "hour");
+			if(hv.tag != JsRead->VUNDEF) h = tdint(hv);
+			hv = getprop(x, "microsecond");
+			if(hv.tag != JsRead->VUNDEF) us = tdint(hv);
+			hv = getprop(x, "millisecond");
+			if(hv.tag != JsRead->VUNDEF) ms = tdint(hv);
+			hv = getprop(x, "minute");
+			if(hv.tag != JsRead->VUNDEF) mi = tdint(hv);
+			hv = getprop(x, "nanosecond");
+			if(hv.tag != JsRead->VUNDEF) ns = tdint(hv);
+			hv = getprop(x, "second");
+			if(hv.tag != JsRead->VUNDEF) se = tdint(hv);
+			opts9 := argat(argv, 1);
+			if(opts9.tag != JsRead->VUNDEF &&
+			   opts9.tag != JsRead->VNULL &&
+			   opts9.tag != JsRead->VOBJ &&
+			   opts9.tag != JsRead->VFUNC)
+				typethrow("options must be an object");
+			tdsetoverflow(opts9);
+			if(tdreject != 0){
+				if(h < 0 || h > 23 || mi < 0 || mi > 59 ||
+				   se < 0 || se > 59 || ms < 0 || ms > 999 ||
+				   us < 0 || us > 999 || ns < 0 || ns > 999)
+					errthrow(E_RANGE, "invalid time");
+			}
 			if(h < 0) h = 0; if(h > 23) h = 23;
 			if(mi < 0) mi = 0; if(mi > 59) mi = 59;
 			if(se < 0) se = 0; if(se > 59) se = 59;
