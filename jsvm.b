@@ -4204,6 +4204,8 @@ defpropobj(o: ref JsRead->Obj, key: string, desc: ref JsRead->Obj): int
 				(oldacc && !hasval && !hasw);
 			if(o.takind != 0 && !isacc)
 				v = tacoerce(o.takind, v);
+			if(ai > o.nelem)
+				addhole(o, o.nelem, ai);
 			ensure_len(o, ai + 1);
 			dropmap := argmap && (isacc ||
 				(hasw && !truthy(dget(desc, "writable"))));
@@ -8136,6 +8138,8 @@ setindex(v: JsRead->V, key: JsRead->V, val: JsRead->V)
 						o.takind, val);
 				return;
 			}
+			if(i > o.nelem)
+				addhole(o, o.nelem, i);
 			ensure_len(o, i + 1);
 			o.elems[i] = val;
 			if(o.takind != 0){
@@ -8188,6 +8192,8 @@ setindex(v: JsRead->V, key: JsRead->V, val: JsRead->V)
 			}
 			if(o.takind != 0)
 				val = tacoerce(o.takind, val);
+			if(i > o.nelem)
+				addhole(o, o.nelem, i);
 			ensure_len(o, i + 1);
 			o.elems[i] = val;
 			delprop(mkobj(o), mkstr(holekey(i)));
@@ -8276,6 +8282,8 @@ faststore(ov: JsRead->V, key: JsRead->V, val: JsRead->V): int
 	if(o.frozen != 0 && i >= o.nelem)
 		return -1;
 	nv := val;
+	if(i > o.nelem)
+		addhole(o, o.nelem, i);
 	ensure_len(o, i + 1);
 	o.elems[i] = nv;
 	return 0;
@@ -38655,6 +38663,14 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return mkobj(no);
 		}
 		ov := argat(argv, 0);
+		if(id == N_OBJ_ASSIGN)
+			return objassignv(ov, argv);
+		if(id == N_OBJ_NAMES || id == N_OBJ_KEYITER ||
+		   id == N_OBJ_VALUES || id == N_OBJ_ENTRIES){
+			if(!(ov.tag == JsRead->VOBJ &&
+			     ov.o.nkind == OK_GLOBAL))
+				return objenumv(ov, id);
+		}
 		if((id == N_OBJ_DESC || id == N_OBJ_DESCS) &&
 		   (ov.tag == JsRead->VUNDEF || ov.tag == JsRead->VNULL))
 			typethrow("Cannot convert undefined or null to object");
@@ -38671,7 +38687,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			   ov.tag != JsRead->VSTR)
 				ov = mkboxprim(ov);
 			else if(ov.tag == JsRead->VSTR &&
-				(id == N_OBJ_DESC || id == N_OBJ_DESCS))
+				(id == N_OBJ_DESC || id == N_OBJ_DESCS ||
+				 id == N_OBJ_OWNNAMES))
 				ov = mkboxprim(ov);
 		}
 		if(ov.tag == JsRead->VOBJ && ov.o.nkind == OK_GLOBAL){
@@ -38890,6 +38907,30 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					}else{
 						listpush(ks, mkstr("length"));
 						listpush(ks, mkstr("name"));
+						if(id == N_OBJ_OWNNAMES &&
+						   ov.b == N_OBJECT_CTOR){
+							olist := array[] of {
+							  "prototype", "assign",
+							  "create", "defineProperties",
+							  "defineProperty", "entries",
+							  "freeze", "fromEntries",
+							  "getOwnPropertyDescriptor",
+							  "getOwnPropertyDescriptors",
+							  "getOwnPropertyNames",
+							  "getOwnPropertySymbols",
+							  "getPrototypeOf", "groupBy",
+							  "hasOwn", "is", "isExtensible",
+							  "isFrozen", "isSealed", "keys",
+							  "preventExtensions", "seal",
+							  "setPrototypeOf", "values"};
+							for(oi := 0;
+							    oi < len olist; oi++){
+								if(!isnatdel(ov.b,
+								   olist[oi]))
+									listpush(ks,
+									 mkstr(olist[oi]));
+							}
+						}
 						if(id == N_OBJ_OWNNAMES &&
 						   nativeprops != nil &&
 						   ov.b >= 0 &&
@@ -46684,6 +46725,7 @@ ownkeysv(v: JsRead->V): ref JsRead->Obj
 	if(v.tag == JsRead->VOBJ)
 		return objkeysall(v.o);
 	k := newlist();
+	i: int;
 	if(v.tag == JsRead->VFUNC){
 		listpush(k, mkstr("length"));
 		listpush(k, mkstr("name"));
@@ -46691,16 +46733,37 @@ ownkeysv(v: JsRead->V): ref JsRead->Obj
 		   ((v.f.flags & 1) != 0 || isgen(v.f) ||
 		    hasfprop(v.f, "prototype")))
 			listpush(k, mkstr("prototype"));
-		for(i := 0; i < v.f.nprop; i++)
-			if(!(len v.f.props[i].name >= 2 &&
-			     v.f.props[i].name[0:2] == "@@"))
-				listpush(k, mkstr(v.f.props[i].name));
+		syms := newlist();
+		for(i = 0; i < v.f.nprop; i++){
+			nm := v.f.props[i].name;
+			if(nm == "length" || nm == "name" ||
+			   nm == "prototype")
+				continue;
+			if(len nm >= 6 && nm[0:6] == "@@sym:")
+				listpush(syms, symkeyval(nm));
+			else if(is_wkpropname(nm))
+				listpush(syms, wksym(nm));
+			else if(!(len nm >= 2 && nm[0:2] == "@@"))
+				listpush(k, mkstr(nm));
+		}
+		for(i = 0; i < syms.nelem; i++)
+			listpush(k, syms.elems[i]);
 	}else if(v.tag == VNATIVE){
 		if(nativeprops != nil && v.b >= 0 &&
-		   v.b < len nativeprops && nativeprops[v.b] != nil)
-			for(i := 0; i < nativeprops[v.b].nprop; i++)
-				listpush(k, mkstr(
-					nativeprops[v.b].props[i].name));
+		   v.b < len nativeprops && nativeprops[v.b] != nil){
+			syms2 := newlist();
+			for(i = 0; i < nativeprops[v.b].nprop; i++){
+				nm := nativeprops[v.b].props[i].name;
+				if(len nm >= 6 && nm[0:6] == "@@sym:")
+					listpush(syms2, symkeyval(nm));
+				else if(is_wkpropname(nm))
+					listpush(syms2, wksym(nm));
+				else if(!(len nm >= 2 && nm[0:2] == "@@"))
+					listpush(k, mkstr(nm));
+			}
+			for(i = 0; i < syms2.nelem; i++)
+				listpush(k, syms2.elems[i]);
+		}
 	}
 	return k;
 }
@@ -47243,64 +47306,202 @@ nskeys(o: ref JsRead->Obj, all: int): ref JsRead->Obj
 	return k;
 }
 
-objkeys(o: ref JsRead->Obj): ref JsRead->Obj
+ownenumerable(v: JsRead->V, kn: string): int
 {
-	i: int;
-	if(o.isns != 0)
-		return nskeys(o, 0);
-	if(o.nkind == OK_PROXY){
-		pv := mkobj(o);
-		all := objkeysall(o);
-		res := newlist();
-		for(ki2 := 0; ki2 < all.nelem; ki2++){
-			if(all.elems[ki2].tag != JsRead->VSTR)
-				continue;
-			kn2 := all.elems[ki2].s;
-			dsc2 := proxy_desc(pv, kn2);
-			if(dsc2.tag == JsRead->VOBJ &&
-			   truthy(getprop(dsc2, "enumerable")))
-				listpush(res, mkstr(kn2));
+	if(v.tag == JsRead->VFUNC){
+		if(isgoney(v.f, kn))
+			return 0;
+		if(kn == "length" || kn == "name" || kn == "prototype"){
+			if(kn == "prototype")
+				return 0;
+			if(hasfprop(v.f, kn))
+				return (fpfget(v.f, kn) & P_NONENUM) == 0;
+			return 0;
 		}
-		return res;
+		if(hasfprop(v.f, kn))
+			return (fpfget(v.f, kn) & P_NONENUM) == 0;
+		return 0;
 	}
-	k := newlist();
+	if(v.tag == VNATIVE){
+		if(isnatdel(v.b, kn) || isnatgone(v.b, kn))
+			return 0;
+		if(kn == "length" || kn == "name" || kn == "prototype")
+			return 0;
+		np := getnatprop(v.b);
+		if(hasplain(np, kn))
+			return (propflags(np, kn) & P_NONENUM) == 0;
+		return 0;
+	}
+	if(v.tag != JsRead->VOBJ || v.o == nil)
+		return 0;
+	o := v.o;
+	if(o.nkind == OK_BOX && o.pval.tag == JsRead->VSTR){
+		if(kn == "length")
+			return 0;
+		bi := arrayname(kn);
+		if(bi >= 0 && bi < len o.pval.s)
+			return 1;
+		if(hasplain(o, kn))
+			return (pfget(o, kn) & P_NONENUM) == 0;
+		return 0;
+	}
+	if(o.nkind == OK_LIST){
+		if(kn == "length" && !hasplain(o, "length"))
+			return 0;
+		bi := arrayname(kn);
+		if(bi >= 0){
+			if(o.takind != 0)
+				return bi < talen(o);
+			if(hasplain(o, holekey(bi)))
+				return 0;
+			if(bi < o.nelem){
+				ek := elemkey(bi);
+				if(hasplain(o, ek) &&
+				   (pfget(o, ek) & P_NONENUM) != 0)
+					return 0;
+				return 1;
+			}
+		}
+		if(hasplain(o, kn))
+			return (pfget(o, kn) & P_NONENUM) == 0;
+		return 0;
+	}
 	if(o.nkind == OK_BOUND){
-		if(!hasplain(o, "@@gone_length"))
-			listpush(k, mkstr("length"));
-		if(!hasplain(o, "@@gone_name"))
-			listpush(k, mkstr("name"));
-		for(i = 0; i < o.nprop; i++){
-			nm := o.props[i].name;
-			if(len nm >= 2 && nm[0:2] == "@@")
+		if(kn == "name" || kn == "length")
+			return 0;
+	}
+	if(hasplain(o, kn))
+		return (pfget(o, kn) & P_NONENUM) == 0;
+	return 0;
+}
+
+enumkeystrings(v: JsRead->V): ref JsRead->Obj
+{
+	k := newlist();
+	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_PROXY){
+		all := objkeysall(v.o);
+		for(i := 0; i < all.nelem; i++){
+			if(all.elems[i].tag != JsRead->VSTR)
 				continue;
-			listpush(k, mkstr(nm));
+			kn := all.elems[i].s;
+			dsc := proxy_desc(v, kn);
+			if(dsc.tag == JsRead->VOBJ &&
+			   truthy(getprop(dsc, "enumerable")))
+				listpush(k, mkstr(kn));
 		}
 		return k;
 	}
-	if(o.nkind == OK_LIST){
-		for(i = 0; i < o.nelem; i++){
-			if(hasplain(o, holekey(i)))
-				continue;
-			ek := elemkey(i);
-			if(hasplain(o, ek) && (pfget(o, ek) & P_NONENUM) != 0)
-				continue;
-			listpush(k, mkstr(sys->sprint("%d", i)));
-		}
-		for(i = 0; i < o.nprop; i++){
-			nm := o.props[i].name;
-			if(len nm >= 2 && nm[0:2] == "@@")
-				continue;
-			if((o.props[i].flags & 1) == 0)
-				listpush(k, mkstr(nm));
-		}
-	}else{
-		for(i = 0; i < o.nprop; i++)
-			if((o.props[i].flags & 1) == 0 &&
-			   !(len o.props[i].name >= 2 &&
-			     o.props[i].name[0:2] == "@@"))
-				listpush(k, mkstr(o.props[i].name));
+	all := ownkeysv(v);
+	for(i := 0; i < all.nelem; i++){
+		if(all.elems[i].tag != JsRead->VSTR)
+			continue;
+		kn := all.elems[i].s;
+		if(ownenumerable(v, kn) != 0)
+			listpush(k, mkstr(kn));
 	}
 	return k;
+}
+
+objenumv(ov: JsRead->V, id: int): JsRead->V
+{
+	if(ov.tag == JsRead->VUNDEF || ov.tag == JsRead->VNULL)
+		typethrow("Cannot convert undefined or null to object");
+	v := ov;
+	if(!((v.tag == JsRead->VOBJ && v.o.nkind != OK_SYMBOL) ||
+	     v.tag == JsRead->VFUNC || v.tag == VNATIVE))
+		v = mkboxprim(v);
+	keys := ownkeysv(v);
+	no := newlist();
+	for(i := 0; i < keys.nelem; i++){
+		if(keys.elems[i].tag != JsRead->VSTR)
+			continue;
+		kn := keys.elems[i].s;
+		enumok := 0;
+		if(v.tag == JsRead->VOBJ && v.o.nkind == OK_PROXY){
+			dsc := proxy_desc(v, kn);
+			if(dsc.tag == JsRead->VOBJ &&
+			   truthy(getprop(dsc, "enumerable")))
+				enumok = 1;
+		}else{
+			if(ownenumerable(v, kn) != 0)
+				enumok = 1;
+		}
+		if(enumok == 0)
+			continue;
+		if(id == N_OBJ_NAMES || id == N_OBJ_KEYITER){
+			listpush(no, mkstr(kn));
+			continue;
+		}
+		val := getprop(v, kn);
+		if(id == N_OBJ_VALUES)
+			listpush(no, val);
+		else{
+			pair := newlist();
+			listpush(pair, mkstr(kn));
+			listpush(pair, val);
+			listpush(no, mkobj(pair));
+		}
+	}
+	return mkobj(no);
+}
+
+objassignv(ov: JsRead->V, argv: array of JsRead->V): JsRead->V
+{
+	if(ov.tag == JsRead->VUNDEF || ov.tag == JsRead->VNULL)
+		typethrow("Cannot convert undefined or null to object");
+	tgt := ov;
+	if(!((tgt.tag == JsRead->VOBJ && tgt.o.nkind != OK_SYMBOL) ||
+	     tgt.tag == JsRead->VFUNC || tgt.tag == VNATIVE))
+		tgt = mkboxprim(tgt);
+	if(argv == nil)
+		return tgt;
+	oldst := curstrict;
+	curstrict = 1;
+	{
+	for(k := 1; k < len argv; k++){
+		src := argv[k];
+		if(src.tag == JsRead->VUNDEF || src.tag == JsRead->VNULL)
+			continue;
+		from := src;
+		if(!((from.tag == JsRead->VOBJ &&
+		      from.o.nkind != OK_SYMBOL) ||
+		     from.tag == JsRead->VFUNC ||
+		     from.tag == VNATIVE))
+			from = mkboxprim(from);
+		keys := ownkeysv(from);
+		for(ki := 0; ki < keys.nelem; ki++){
+			kn := propekey(keys.elems[ki]);
+			enumok := 0;
+			if(from.tag == JsRead->VOBJ &&
+			   from.o.nkind == OK_PROXY){
+				dsc := proxy_desc(from, kn);
+				if(dsc.tag == JsRead->VOBJ &&
+				   truthy(getprop(dsc, "enumerable")))
+					enumok = 1;
+			}else{
+				if(ownenumerable(from, kn) != 0)
+					enumok = 1;
+			}
+			if(enumok == 0)
+				continue;
+			val := getprop(from, kn);
+			setprop(tgt, kn, val);
+		}
+	}
+	} exception e {
+	* =>
+		curstrict = oldst;
+		raise e;
+	}
+	curstrict = oldst;
+	return tgt;
+}
+
+objkeys(o: ref JsRead->Obj): ref JsRead->Obj
+{
+	if(o.isns != 0)
+		return nskeys(o, 0);
+	return enumkeystrings(mkobj(o));
 }
 
 ownkeyidx(s: string): int
@@ -52141,6 +52342,11 @@ if(root.tag != JsRead->VFUNC){
 	tdacc(tdpro[TD_DURATION], "blank", N_TD_G_BLANK);
 	tdacc(tdpro[TD_INSTANT], "epochMilliseconds", N_TD_G_EPOCHMS);
 	tdacc(tdpro[TD_INSTANT], "epochNanoseconds", N_TD_G_EPOCHNS);
+	natlen[N_OBJ_NAMES] = 1;
+	natlen[N_OBJ_KEYITER] = 1;
+	natlen[N_OBJ_VALUES] = 1;
+	natlen[N_OBJ_ENTRIES] = 1;
+	natlen[N_OBJ_OWNNAMES] = 1;
 	natlen[N_THROWTT] = 0;
 	natlen[N_PROMISECAP_EXEC] = 2;
 	natlen[N_PROMISE_TRY] = 1;
