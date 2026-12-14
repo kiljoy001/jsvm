@@ -49308,6 +49308,9 @@ setg(g: ref G, name: string, v: JsRead->V)
 gsetchk(g: ref G, name: string, v: JsRead->V)
 {
 	i := find(g, name);
+	if(i >= 0 && isuninit(g.vals[i]))
+		errthrow(E_REF,
+		  "cannot access lexical declaration before initialization");
 	if(i >= 0 && g.lexw != nil && i < len g.lexw && g.lexw[i] == 2)
 		typethrow("assignment to constant variable");
 	setg(g, name, v);
@@ -50269,8 +50272,12 @@ refset(g: ref G, fr: ref Frame, rv: JsRead->V, val: JsRead->V)
 		vrefset(fr, rv.o.off, val);
 	else if(rv.o.refkind == 2)
 		argset(fr, rv.o.off, val);
-	else if(rv.o.off >= 0 && rv.o.off < len fr.loc)
+	else if(rv.o.off >= 0 && rv.o.off < len fr.loc){
+		if(isuninit(locget(fr, rv.o.off)))
+			errthrow(E_REF,
+			  "cannot access lexical declaration before initialization");
 		locset(fr, rv.o.off, val);
+	}
 }
 
 refget(g: ref G, fr: ref Frame, rv: JsRead->V): JsRead->V
@@ -57555,8 +57562,10 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 					raise fonx;
 				}
 			}
-			if(done)
+			if(done){
 				fr.stk[ioff] = mkundef();
+				val = mkundef();
+			}
 			pushv(fr, val);
 			pushv(fr, mkbool(done));
 		K_ITER_NEXT =>
