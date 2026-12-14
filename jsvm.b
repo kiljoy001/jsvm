@@ -12214,6 +12214,19 @@ tdvalidinstant(ep: big): big
 }
 
 # integer-valued real to big (Date time values exceed 32-bit int)
+# truncate a real toward zero without the int range limit
+rtrunc(r: real): real
+{
+	if(r >= 0.0){
+		if(mt != nil)
+			return mt->floor(r);
+		return r;
+	}
+	if(mt != nil)
+		return mt->ceil(r);
+	return r;
+}
+
 real2big(r: real): big
 {
 	neg := 0;
@@ -25917,7 +25930,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			x8 := valnum;
 			if(isnanx(x8) || isinfx(x8))
 				x8 = 0.0;
-			b8 := real2big(x8);
+			# ToInt8 truncates toward zero
+			b8 := real2big(rtrunc(x8));
 			if(db.tstr == "detached")
 				typethrow("ArrayBuffer is detached");
 			dvset(db, at2, 1, 1, b8 & big 16rFF);
@@ -25934,7 +25948,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			x16v := valnum;
 			if(isnanx(x16v) || isinfx(x16v))
 				x16v = 0.0;
-			b16v := real2big(x16v);
+			b16v := real2big(rtrunc(x16v));
 			if(db.tstr == "detached")
 				typethrow("ArrayBuffer is detached");
 			dvset(db, at2, 2, le, b16v & big 16rFFFF);
@@ -25959,7 +25973,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			x32v := valnum;
 			if(isnanx(x32v) || isinfx(x32v))
 				x32v = 0.0;
-			b32v := real2big(x32v);
+			b32v := real2big(rtrunc(x32v));
 			if(db.tstr == "detached")
 				typethrow("ArrayBuffer is detached");
 			dvset(db, at2, 4, le, b32v & big 16rFFFFFFFF);
