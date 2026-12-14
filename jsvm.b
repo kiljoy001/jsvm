@@ -3726,20 +3726,37 @@ getprop(v: JsRead->V, name: string): JsRead->V
 				   o.pval.o.nkind == OK_ABUF &&
 				   o.pval.o.tstr == "detached")
 					return mkint(0);
-				# a fixed-length view whose buffer shrank past it
-				# is out of bounds and reports zero
+				# an out-of-bounds view reports zero: a fixed
+				# view whose buffer shrank past it, or a
+				# length-tracking view whose offset is now past
+				# the end of the buffer
 				if(o.pval.tag == JsRead->VOBJ &&
-				   o.pval.o.nkind == OK_ABUF &&
-				   o.off + o.nelem * tabytes(o.takind) >
-				   o.pval.o.off)
-					return mkint(0);
-				return mkint(o.nelem * tabytes(o.takind));
+				   o.pval.o.nkind == OK_ABUF){
+					if(o.etype == 1){
+						if(o.off > o.pval.o.off)
+							return mkint(0);
+					}else if(o.off +
+					   o.nelem * tabytes(o.takind) >
+					   o.pval.o.off)
+						return mkint(0);
+				}
+				return mkint(talen(o) *
+					tabytes(o.takind));
 			}
 			if(name == "byteOffset"){
 				if(o.pval.tag == JsRead->VOBJ &&
-				   o.pval.o.nkind == OK_ABUF &&
-				   o.pval.o.tstr == "detached")
-					return mkint(0);
+				   o.pval.o.nkind == OK_ABUF){
+					if(o.pval.o.tstr == "detached")
+						return mkint(0);
+					# out of bounds: byteOffset is 0
+					if(o.etype == 1){
+						if(o.off > o.pval.o.off)
+							return mkint(0);
+					}else if(o.off +
+					   o.nelem * tabytes(o.takind) >
+					   o.pval.o.off)
+						return mkint(0);
+				}
 				return mkint(o.off);
 			}
 			if(name == "buffer")
@@ -5519,11 +5536,11 @@ getindex(v: JsRead->V, key: JsRead->V): JsRead->V
 		else if(kd.tag == JsRead->VSTR)
 			i = arrayname(kd.s);
 		if(i >= 0 && v.o.nprop == 0){
-			if(i < v.o.nelem){
-				if(v.o.takind != 0)
+			if(v.o.takind != 0){
+				if(i < talen(v.o))
 					return taelem(v.o, i);
+			}else if(i < v.o.nelem)
 				return v.o.elems[i];
-			}
 			if(v.o.proto != nil && v.o.frozen == 0)
 				return mkundef();
 		}
@@ -5615,7 +5632,7 @@ setindex(v: JsRead->V, key: JsRead->V, val: JsRead->V)
 		if(i >= 0 && i < 1000000 && o.nprop == 0 &&
 		   o.frozen == 0){
 			if(o.takind != 0){
-				if(i >= o.nelem || tasetok(o, i) == 0)
+				if(i >= talen(o) || tasetok(o, i) == 0)
 					return;
 				val = tacoerce(o.takind, val);
 				o.elems[i] = val;
@@ -24761,10 +24778,15 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		}
 		if(id == N_ARR_AT){
 			i := tointarg(argat(argv, 0), 0);
+			ln := o.nelem;
+			if(o.takind != 0)
+				ln = talen(o);
 			if(i < 0)
-				i += o.nelem;
-			if(i < 0 || i >= o.nelem)
+				i += ln;
+			if(i < 0 || i >= ln)
 				return mkundef();
+			if(o.takind != 0)
+				return taelem(o, i);
 			return o.elems[i];
 		}
 		if(id == N_ARR_FILL){
@@ -26405,6 +26427,12 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 						ne4[i4] = mkint(0);
 					bo.elems = ne4;
 				}
+				# bytes past the new length read as zero after a regrow
+				lim4 := bo.off;
+				if(lim4 > len bo.elems)
+					lim4 = len bo.elems;
+				for(i4 := n; i4 < lim4; i4++)
+					bo.elems[i4] = mkint(0);
 				bo.off = n;
 				return mkundef();
 			}
@@ -26681,14 +26709,17 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			typethrow("not a typed array");
 		tvo := recv.o;
 		tasync(tvo);
-		det := tvo.pval.tag == JsRead->VOBJ &&
-			tvo.pval.o.nkind == OK_ABUF &&
-			tvo.pval.o.tstr == "detached";
+		det := 0;
 		if(tvo.pval.tag == JsRead->VOBJ &&
-		   tvo.pval.o.nkind == OK_ABUF &&
-		   tvo.off + tvo.nelem * tabytes(tvo.takind) >
-		   tvo.pval.o.off)
-			det = 1;
+		   tvo.pval.o.nkind == OK_ABUF){
+			if(tvo.pval.o.tstr == "detached")
+				det = 1;
+			else if(tvo.etype == 1)
+				det = tvo.off > tvo.pval.o.off;
+			else
+				det = tvo.off + tvo.nelem *
+					tabytes(tvo.takind) > tvo.pval.o.off;
+		}
 		case id {
 		N_TA_GETLEN =>
 			if(det)
