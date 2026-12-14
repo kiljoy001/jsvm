@@ -33145,7 +33145,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 	if(id == N_FUNC_BIND){
 		if(recv.tag != JsRead->VFUNC && recv.tag != VNATIVE &&
 		   !(recv.tag == JsRead->VOBJ && (recv.o.nkind == OK_BOUND ||
-		     recv.o.nkind == OK_PROXY)))
+		     recv.o.nkind == OK_PROXY || recv.o == funcproto)))
 			typethrow("bind target is not callable");
 		bo := ref JsRead->Obj;
 		bo.nkind = OK_BOUND;
