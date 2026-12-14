@@ -6739,6 +6739,25 @@ tdint(v: JsRead->V): int
 	return tdtrunc(x);
 }
 
+# Temporal constructor argument: undefined converts to NaN and therefore
+# throws RangeError (unlike the property-bag readers, which treat a
+# missing field differently)
+# GetOptionsObject: undefined means default options, and any other
+# non-object (including null) is a TypeError
+tdoptstype(o: JsRead->V)
+{
+	if(o.tag != JsRead->VUNDEF && o.tag != JsRead->VOBJ &&
+	   o.tag != JsRead->VFUNC)
+		typethrow("options must be an object");
+}
+
+tdintarg(v: JsRead->V): int
+{
+	if(v.tag == JsRead->VUNDEF)
+		errthrow(E_RANGE, "invalid number");
+	return tdint(v);
+}
+
 tdintstrict(v: JsRead->V): int
 {
 	if(v.tag == JsRead->VUNDEF)
@@ -19732,8 +19751,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(!constructing)
 				typethrow("Temporal.PlainDateTime is not a function");
 			sptd := subproto();
-			y := tdint(argat(argv, 0)); mo := tdint(argat(argv, 1));
-			d := tdint(argat(argv, 2)); h := tdint(argat(argv, 3));
+			y := tdintarg(argat(argv, 0)); mo := tdintarg(argat(argv, 1));
+			d := tdintarg(argat(argv, 2)); h := tdint(argat(argv, 3));
 			mi := tdint(argat(argv, 4)); se := tdint(argat(argv, 5));
 			ms := tdint(argat(argv, 6)); us := tdint(argat(argv, 7));
 			ns := tdint(argat(argv, 8));
@@ -20489,8 +20508,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(!constructing)
 				typethrow("Temporal.PlainYearMonth is not a function");
 			sptd := subproto();
-			y := tdint(argat(argv, 0));
-			mo := tdint(argat(argv, 1));
+			y := tdintarg(argat(argv, 0));
+			mo := tdintarg(argat(argv, 1));
 			if(!tdvalidym(y, mo))
 				errthrow(E_RANGE, "invalid ISO year-month");
 			o := tdnew(TD_PYM);
@@ -20510,15 +20529,20 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		}
 		if(id == N_TD_PYM_FROM){
 			x := argat(argv, 0);
-			tdsetoverflow(argat(argv, 1));
 			if(tdis(x, TD_PYM)){
+				tdoptstype(argat(argv, 1));
+				tdsetoverflow(argat(argv, 1));
 				o := tdnew(TD_PYM);
 				o.ty = x.o.ty; o.tm = x.o.tm; o.td = x.o.td;
 				o.boxed = tdcalv(x.o);
 				return mkobj(o);
 			}
 			if(x.tag == JsRead->VSTR){
+				# an invalid string is reported before the options
+				# are read, and options.overflow is never observed
 				tmp := tdaspym2(x);
+				tdoptstype(argat(argv, 1));
+				tdsetoverflow(argat(argv, 1));
 				y := tmp.ty;
 				mo := tmp.tm;
 				if(tdreject != 0){
@@ -20542,6 +20566,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				return mkobj(o);
 			}
 			if(x.tag == JsRead->VOBJ){
+				tdoptstype(argat(argv, 1));
+				tdsetoverflow(argat(argv, 1));
 				caly := tdcalinput(x);
 				if(caly == "")
 					caly = "iso8601";
@@ -20842,8 +20868,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(!constructing)
 				typethrow("Temporal.PlainMonthDay is not a function");
 			sptd := subproto();
-			mo := tdint(argat(argv, 0));
-			d := tdint(argat(argv, 1));
+			mo := tdintarg(argat(argv, 0));
+			d := tdintarg(argat(argv, 1));
 			ry := 1972;
 			cal := "";
 			if(argv != nil && len argv >= 3 &&
@@ -21130,9 +21156,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(!constructing)
 				typethrow("Temporal.PlainDate is not a function");
 			sptd := subproto();
-			y := tdint(argat(argv, 0));
-			mo := tdint(argat(argv, 1));
-			d := tdint(argat(argv, 2));
+			y := tdintarg(argat(argv, 0));
+			mo := tdintarg(argat(argv, 1));
+			d := tdintarg(argat(argv, 2));
 			if(!tdvalidiso(y, mo, d))
 				errthrow(E_RANGE, "invalid ISO date");
 			o := tdnew(TD_PDATE);
@@ -21281,12 +21307,36 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			isg := 1;
 			if(id == N_TD_INST_SUB)
 				isg = -1;
-			(dsec, dnsec) := tdbig2ep(tddurns(ir));
-			nsec := recv.o.tnsec + isg * dnsec;
+			iw: ref JsRead->Big;
+			if(ir.ovf != 0 && ir.wn != nil)
+				iw = ir.wn;
+			else{
+				# build the time part in nanoseconds, wide
+				iw = wbmulbig(wbfrombig(ir.d),
+					big 86400000000000);
+				iw = wbadd(iw, wbmulbig(wbfrombig(ir.h),
+					big 3600000000000), 0);
+				iw = wbadd(iw, wbmulbig(wbfrombig(ir.mi),
+					big 60000000000), 0);
+				iw = wbadd(iw, wbmulbig(wbfrombig(ir.s),
+					big 1000000000), 0);
+				iw = wbadd(iw, wbmulbig(wbfrombig(ir.ms),
+					big 1000000), 0);
+				iw = wbadd(iw, wbmulbig(wbfrombig(ir.us),
+					big 1000), 0);
+				iw = wbadd(iw, wbfrombig(ir.ns), 0);
+			}
+			if(isg < 0)
+				iw = wbadd(wbfrombig(big 0), iw, 1);
+			(dsec, dnsec) := wb2ep(iw);
+			nsec := recv.o.tnsec + dnsec;
 			q := tfloorb(big nsec, big 1000000000);
-			sec := recv.o.tsec + big isg * dsec + q;
+			sec := recv.o.tsec + dsec + q;
 			nsec = nsec - int q * 1000000000;
 			tdvalidsec(sec);
+			# the maximum instant is exact: no sub-second remainder fits
+			if(sec == big 8640000000000 && nsec > 0)
+				errthrow(E_RANGE, "instant out of range");
 			io := tdnew(TD_INSTANT);
 			io.tsec = sec; io.tnsec = nsec;
 			io.tstr = "UTC";
