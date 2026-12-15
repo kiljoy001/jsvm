@@ -15650,8 +15650,6 @@ tdobjint(v: JsRead->V, name: string, def: int): int
 		errthrow(E_RANGE, "invalid duration field");
 	if(z >= 2147483647.0 || z <= -2147483648.0)
 		errthrow(E_RANGE, "duration field out of range");
-	if(z != real tdtrunc(z))
-		errthrow(E_RANGE, "non-integer duration field");
 	return tdtrunc(z);
 }
 
@@ -15764,6 +15762,7 @@ tdmonthcode_isL(v: JsRead->V): int
 tdreject: int;
 tddis: string;		# disambiguation option currently in effect
 tdtimereject: int;
+tddeferfield: int;
 tdleapdefer: int;	# PlainTime.from applies leap-second overflow itself
 tamethod: int;		# calling a %TypedArray%.prototype method
 chn_year: array of int;
@@ -17686,46 +17685,71 @@ tddiffzdtns(a: ref JsRead->Obj, b: ref JsRead->Obj,
 		tdunitrank(smallest)));
 }
 
+tdhalfcmp(rem: big, nsec: int, unit: big): int
+{
+	B := big 2 * big nsec;
+	carry := big 0;
+	if(B >= big 1000000000){
+		B = B - big 1000000000;
+		carry = big 1;
+	}
+	A := big 2 * rem + carry;
+	if(A < unit)
+		return -1;
+	if(A > unit)
+		return 1;
+	if(B > big 0)
+		return 1;
+	return 0;
+}
+
 tdroundsecs(sec: big, nsec: int, unit: big, mode: string): big
 {
 	if(unit <= big 0)
 		return sec;
 	q := tfloorb(sec, unit);
 	rem := sec - q * unit;
-	frac := rem * big 1000000000 + big nsec;
-	total := unit * big 1000000000;
+	if(rem == big 0 && nsec == 0)
+		return sec;
 	up := 0;
 	if(mode == "ceil")
-		up = frac != big 0;
+		up = 1;
 	else if(mode == "floor")
 		up = 0;
-	else if(mode == "trunc")
-		up = sec < big 0 && frac != big 0;
-	else if(mode == "expand")
-		up = sec >= big 0 && frac != big 0;
-	else if(mode == "halfCeil")
-		up = big 2 * frac >= total;
-	else if(mode == "halfFloor")
-		up = big 2 * frac > total;
-	else if(mode == "halfTrunc"){
-		if(big 2 * frac > total)
+	else if(mode == "trunc"){
+		if(sec < big 0)
 			up = 1;
-		else if(big 2 * frac == total)
-			up = sec < big 0;
+	}else if(mode == "expand"){
+		if(sec >= big 0)
+			up = 1;
+	}else if(mode == "halfCeil"){
+		if(tdhalfcmp(rem, nsec, unit) >= 0)
+			up = 1;
+	}else if(mode == "halfFloor"){
+		if(tdhalfcmp(rem, nsec, unit) > 0)
+			up = 1;
+	}else if(mode == "halfTrunc"){
+		cmp := tdhalfcmp(rem, nsec, unit);
+		if(cmp > 0)
+			up = 1;
+		else if(cmp == 0 && sec < big 0)
+			up = 1;
 	}else if(mode == "halfEven"){
-		if(big 2 * frac > total)
+		cmp := tdhalfcmp(rem, nsec, unit);
+		if(cmp > 0)
 			up = 1;
-		else if(big 2 * frac == total){
+		else if(cmp == 0){
 			qq := q;
 			if(qq < big 0)
 				qq = -qq;
 			up = (qq % big 2) != big 0;
 		}
 	}else{
-		if(big 2 * frac > total)
+		cmp := tdhalfcmp(rem, nsec, unit);
+		if(cmp > 0)
 			up = 1;
-		else if(big 2 * frac == total)
-			up = sec >= big 0;
+		else if(cmp == 0 && sec >= big 0)
+			up = 1;
 	}
 	return (q + big up) * unit;
 }
@@ -17737,31 +17761,34 @@ tdroundsecsap(sec: big, nsec: int, unit: big, mode: string): big
 		return sec;
 	q := tfloorb(sec, unit);
 	rem := sec - q * unit;
-	frac := rem * big 1000000000 + big nsec;
-	total := unit * big 1000000000;
+	if(rem == big 0 && nsec == 0)
+		return sec;
 	up := 0;
 	if(mode == "ceil" || mode == "expand")
-		up = frac != big 0;
+		up = 1;
 	else if(mode == "floor" || mode == "trunc")
 		up = 0;
-	else if(mode == "halfCeil")
-		up = big 2 * frac >= total;
-	else if(mode == "halfFloor")
-		up = big 2 * frac > total;
-	else if(mode == "halfTrunc"){
-		if(big 2 * frac > total)
+	else if(mode == "halfCeil"){
+		if(tdhalfcmp(rem, nsec, unit) >= 0)
+			up = 1;
+	}else if(mode == "halfFloor"){
+		if(tdhalfcmp(rem, nsec, unit) > 0)
+			up = 1;
+	}else if(mode == "halfTrunc"){
+		if(tdhalfcmp(rem, nsec, unit) > 0)
 			up = 1;
 	}else if(mode == "halfEven"){
-		if(big 2 * frac > total)
+		cmp := tdhalfcmp(rem, nsec, unit);
+		if(cmp > 0)
 			up = 1;
-		else if(big 2 * frac == total){
+		else if(cmp == 0){
 			qq := q;
 			if(qq < big 0)
 				qq = -qq;
 			up = (qq % big 2) != big 0;
 		}
 	}else{
-		if(big 2 * frac >= total)
+		if(tdhalfcmp(rem, nsec, unit) >= 0)
 			up = 1;
 	}
 	return (q + big up) * unit;
@@ -18597,16 +18624,19 @@ tddiffdt(a0: ref JsRead->Obj, b0: ref JsRead->Obj, largest: string,
 	tb := big (b0.th * 3600 + b0.tmi * 60 + b0.ts) * big 1000000000 +
 		big (b0.tms * 1000000 + b0.tus * 1000 + b0.tns);
 	d := big (daysfrom(b0.ty, b0.tm, b0.td) - daysfrom(a0.ty, a0.tm, a0.td));
-	tot := d * daylen + (tb - ta);
-	tot0 := tot;
+	timediff0 := tb - ta;
+	d0 := d;
+	diffns := tb - ta;
+	qns0 := tfloorb(diffns, big 1000000000);
+	rsec := d * big 86400 + qns0;
+	rnsec := int (diffns - qns0 * big 1000000000);
 	neg := 0;
 	a := a0;
 	b := b0;
-	if(tot < big 0){
+	if(d < big 0 || (d == big 0 && timediff0 < big 0)){
 		neg = 1;
 		a = b0;
 		b = a0;
-		tot = -tot;
 		ta = big (a.th * 3600 + a.tmi * 60 + a.ts) * big 1000000000 +
 			big (a.tms * 1000000 + a.tus * 1000 + a.tns);
 		tb = big (b.th * 3600 + b.tmi * 60 + b.ts) * big 1000000000 +
@@ -18615,7 +18645,8 @@ tddiffdt(a0: ref JsRead->Obj, b0: ref JsRead->Obj, largest: string,
 	}
 	r := ref Dur;
 	if(lr == 8){
-		tot = tdroundto(tot0, tdunitns(smallest) * big inc, mode);
+		tot0 := d0 * daylen + timediff0;
+		tot := tdroundto(tot0, tdunitns(smallest) * big inc, mode);
 		sg8 := 1;
 		if(tot < big 0){
 			sg8 = -1;
@@ -18643,8 +18674,17 @@ tddiffdt(a0: ref JsRead->Obj, b0: ref JsRead->Obj, largest: string,
 		}
 		neg = 0;
 	}else if(lr <= 7){
-		tot = tdroundto(tot0, tdunitns(smallest) * big inc, mode);
-		r = tdmkdurns(tot, lr, sr);
+		pun1 := tdunitns(smallest);
+		if(sr >= 4){
+			usec1 := (pun1 / big 1000000000) * big inc;
+			rds1 := tdroundsecs(rsec, rnsec, usec1, mode);
+			r = tdmkdursec(rds1, 0, lr, sr);
+		}else{
+			pun2 := pun1 * big inc;
+			(rds2, rdn2) := tdroundsdiff(rsec, rnsec, pun2,
+				mode);
+			r = tdmkdursec(rds2, rdn2, lr, sr);
+		}
 		neg = 0;
 	}else{
 	    # date part from the (possibly adjusted) local dates, time remainder
@@ -20827,21 +20867,28 @@ tdastime(v: JsRead->V): ref JsRead->Obj
 	}
 	if(v.tag == JsRead->VOBJ){
 		any := 0;
-		h := tdobjint(v, "hour", 0);
-		mi := tdobjint(v, "minute", 0);
-		se := tdobjint(v, "second", 0);
-		ms := tdobjint(v, "millisecond", 0);
-		us := tdobjint(v, "microsecond", 0);
-		ns := tdobjint(v, "nanosecond", 0);
-		if(getprop(v, "hour").tag != JsRead->VUNDEF ||
-		   getprop(v, "minute").tag != JsRead->VUNDEF ||
-		   getprop(v, "second").tag != JsRead->VUNDEF ||
-		   getprop(v, "millisecond").tag != JsRead->VUNDEF ||
-		   getprop(v, "microsecond").tag != JsRead->VUNDEF ||
-		   getprop(v, "nanosecond").tag != JsRead->VUNDEF)
-			any = 1;
+		h := 0; us := 0; ms := 0;
+		mi := 0; ns := 0; se := 0;
+		hv := getprop(v, "hour");
+		if(hv.tag != JsRead->VUNDEF){ any = 1; h = tdint(hv); }
+		hv = getprop(v, "microsecond");
+		if(hv.tag != JsRead->VUNDEF){ any = 1; us = tdint(hv); }
+		hv = getprop(v, "millisecond");
+		if(hv.tag != JsRead->VUNDEF){ any = 1; ms = tdint(hv); }
+		hv = getprop(v, "minute");
+		if(hv.tag != JsRead->VUNDEF){ any = 1; mi = tdint(hv); }
+		hv = getprop(v, "nanosecond");
+		if(hv.tag != JsRead->VUNDEF){ any = 1; ns = tdint(hv); }
+		hv = getprop(v, "second");
+		if(hv.tag != JsRead->VUNDEF){ any = 1; se = tdint(hv); }
 		if(!any)
 			typethrow("no time fields");
+		if(tddeferfield != 0){
+			o := tdnew(TD_PTIME);
+			o.th = h; o.tmi = mi; o.ts = se;
+			o.tms = ms; o.tus = us; o.tns = ns;
+			return o;
+		}
 		if(tdtimereject != 0 &&
 		   (h < 0 || h > 23 || mi < 0 || mi > 59 ||
 		    se < 0 || se > 60 || ms < 0 || ms > 999 ||
@@ -34648,6 +34695,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			pinc := tdoptinc(popts);
 			pmode := tdoptstr(popts, "roundingMode", "trunc");
 			psmallest := tdnormunit(tdoptstr(popts, "smallestUnit", "nanosecond"));
+			pinc = tdcheckinc(pinc, psmallest);
 			plargest = tdautolargest(plargest, psmallest, "day");
 			if(id == N_TD_PDT_SINCE)
 				pmode = tdnegmode(pmode);
@@ -35923,22 +35971,35 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				return tdmktime(o.th, o.tmi, o.ts,
 					o.tms, o.tus, o.tns);
 			}
+			tdleapdefer = 1;
+			tddeferfield = 1;
+			o := tdastime(x);
+			tddeferfield = 0;
+			tdleapdefer = 0;
 			if(opts9.tag != JsRead->VUNDEF &&
 			   opts9.tag != JsRead->VOBJ &&
 			   opts9.tag != JsRead->VFUNC)
 				typethrow("options must be an object");
 			tdsetoverflow(opts9);
-			tdtimereject = tdreject;
-			tdleapdefer = 1;
-			o := tdastime(x);
-			tdleapdefer = 0;
-			tdtimereject = 0;
-			se0 := o.ts;
+			h0 := o.th; mi0 := o.tmi; se0 := o.ts;
+			ms0 := o.tms; us0 := o.tus; ns0 := o.tns;
+			if(tdreject != 0 &&
+			   (h0 < 0 || h0 > 23 || mi0 < 0 || mi0 > 59 ||
+			    se0 < 0 || se0 > 60 || ms0 < 0 || ms0 > 999 ||
+			    us0 < 0 || us0 > 999 || ns0 < 0 || ns0 > 999))
+				errthrow(E_RANGE, "invalid time");
+			if(h0 < 0) h0 = 0; if(h0 > 23) h0 = 23;
+			if(mi0 < 0) mi0 = 0; if(mi0 > 59) mi0 = 59;
+			if(se0 < 0) se0 = 0;
+			if(se0 > 59 && se0 != 60) se0 = 59;
 			if(se0 == 60 && tdreject != 0)
 				errthrow(E_RANGE, "leap second");
 			if(se0 == 60)
 				se0 = 59;
-			return tdmktime(o.th, o.tmi, se0, o.tms, o.tus, o.tns);
+			if(ms0 < 0) ms0 = 0; if(ms0 > 999) ms0 = 999;
+			if(us0 < 0) us0 = 0; if(us0 > 999) us0 = 999;
+			if(ns0 < 0) ns0 = 0; if(ns0 > 999) ns0 = 999;
+			return tdmktime(h0, mi0, se0, ms0, us0, ns0);
 		}
 		if(id == N_TD_DURATION_FROM){
 			x := argat(argv, 0);
@@ -36592,8 +36653,22 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			day := big 86400000000000;
 			base := big (o.th * 3600 + o.tmi * 60 + o.ts) * big 1000000000 +
 				big (o.tms * 1000000 + o.tus * 1000 + o.tns);
-			delta := ((r.h * big 3600 + r.mi * big 60 + r.s) * big 1000000000 +
-				(r.ms * big 1000000 + r.us * big 1000 + r.ns)) * big sg;
+			delta: big = big 0;
+			if(r.ovf != 0 && r.wn != nil){
+				(qd, rd) := wbdivmod(r.wn,
+					wbfrombig(day));
+				delta = rd.limbs[0];
+				if(r.wn.neg != 0)
+					delta = -delta;
+			}else{
+				delta = (r.h % big 24) * big 3600000000000 +
+					(r.mi % big 1440) * big 60000000000 +
+					(r.s % big 86400) * big 1000000000 +
+					(r.ms % big 86400000) * big 1000000 +
+					(r.us % big 86400000000) * big 1000 +
+					(r.ns % day);
+			}
+			delta = delta * big sg;
 			t := base + delta;
 			t = t % day;
 			if(t < big 0)
@@ -36764,18 +36839,21 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			o := recv.o;
 			h := o.th; mi := o.tmi; se := o.ts;
 			ms := o.tms; us := o.tus; ns := o.tns;
+			anyf := 0;
 			hv := getprop(x, "hour");
-			if(hv.tag != JsRead->VUNDEF) h = tdint(hv);
+			if(hv.tag != JsRead->VUNDEF){ anyf = 1; h = tdint(hv); }
 			hv = getprop(x, "microsecond");
-			if(hv.tag != JsRead->VUNDEF) us = tdint(hv);
+			if(hv.tag != JsRead->VUNDEF){ anyf = 1; us = tdint(hv); }
 			hv = getprop(x, "millisecond");
-			if(hv.tag != JsRead->VUNDEF) ms = tdint(hv);
+			if(hv.tag != JsRead->VUNDEF){ anyf = 1; ms = tdint(hv); }
 			hv = getprop(x, "minute");
-			if(hv.tag != JsRead->VUNDEF) mi = tdint(hv);
+			if(hv.tag != JsRead->VUNDEF){ anyf = 1; mi = tdint(hv); }
 			hv = getprop(x, "nanosecond");
-			if(hv.tag != JsRead->VUNDEF) ns = tdint(hv);
+			if(hv.tag != JsRead->VUNDEF){ anyf = 1; ns = tdint(hv); }
 			hv = getprop(x, "second");
-			if(hv.tag != JsRead->VUNDEF) se = tdint(hv);
+			if(hv.tag != JsRead->VUNDEF){ anyf = 1; se = tdint(hv); }
+			if(anyf == 0)
+				typethrow("no time fields");
 			opts9 := argat(argv, 1);
 			if(opts9.tag != JsRead->VUNDEF &&
 			   opts9.tag != JsRead->VNULL &&
@@ -36844,6 +36922,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			wsr := tdunitrank(qsmall);
 			if(wlr == 0 || wsr == 0 || wsr > wlr || wlr > 6)
 				errthrow(E_RANGE, "invalid unit");
+			qinc = tdcheckinc(qinc, qsmall);
 			wa := big (recv.o.th * 3600 + recv.o.tmi * 60 +
 				recv.o.ts) * big 1000000000 +
 				big (recv.o.tms * 1000000 + recv.o.tus * 1000 +
@@ -37520,21 +37599,33 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				return mkint(0);
 			}
 			if(tc == TD_PTIME){
-				ta := (oa.th * 3600 + oa.tmi * 60 + oa.ts) * 1000000000 +
-					oa.tms * 1000000 + oa.tus * 1000 + oa.tns;
-				tb := (ob.th * 3600 + ob.tmi * 60 + ob.ts) * 1000000000 +
-					ob.tms * 1000000 + ob.tus * 1000 + ob.tns;
+				ta := big (oa.th * 3600 + oa.tmi * 60 + oa.ts) *
+					big 1000000000 +
+					big (oa.tms * 1000000 +
+					     oa.tus * 1000 + oa.tns);
+				tb := big (ob.th * 3600 + ob.tmi * 60 + ob.ts) *
+					big 1000000000 +
+					big (ob.tms * 1000000 +
+					     ob.tus * 1000 + ob.tns);
 				if(ta < tb) return mkint(-1);
 				if(ta > tb) return mkint(1);
 				return mkint(0);
 			}
 			if(tc == TD_DATETIME){
-				ka := (daysfrom(oa.ty, oa.tm, oa.td) * 86400 +
-					oa.th * 3600 + oa.tmi * 60 + oa.ts) * 1000 + oa.tms;
-				kb := (daysfrom(ob.ty, ob.tm, ob.td) * 86400 +
-					ob.th * 3600 + ob.tmi * 60 + ob.ts) * 1000 + ob.tms;
-				if(ka < kb) return mkint(-1);
-				if(ka > kb) return mkint(1);
+				da := daysfrom(oa.ty, oa.tm, oa.td);
+				db := daysfrom(ob.ty, ob.tm, ob.td);
+				if(da < db) return mkint(-1);
+				if(da > db) return mkint(1);
+				ta := (oa.th * 3600 + oa.tmi * 60 + oa.ts) *
+					1000 + oa.tms;
+				tb := (ob.th * 3600 + ob.tmi * 60 + ob.ts) *
+					1000 + ob.tms;
+				if(ta < tb) return mkint(-1);
+				if(ta > tb) return mkint(1);
+				if(oa.tus < ob.tus) return mkint(-1);
+				if(oa.tus > ob.tus) return mkint(1);
+				if(oa.tns < ob.tns) return mkint(-1);
+				if(oa.tns > ob.tns) return mkint(1);
 				return mkint(0);
 			}
 			if(tc == TD_PYM){
