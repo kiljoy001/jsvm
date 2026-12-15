@@ -641,6 +641,14 @@ vmabort(msg: string)
 }
 webbase: string;
 
+# cached UTF-16 expansion for the last small and large strings
+u16c_small_s: string;
+u16c_small_f: string;
+u16c_small_ok: int;
+u16c_big_s: string;
+u16c_big_f: string;
+u16c_big_ok: int;
+
 mknative(id: int): JsRead->V
 {
 	v: JsRead->V;
@@ -10157,53 +10165,64 @@ parsedatestr(s: string): real
 
 u16len(s: string): int
 {
-	n := 0;
-	for(i := 0; i < len s; i++){
-		if(int s[i] > 16rFFFF)
-			n += 2;
-		else
-			n++;
-	}
-	return n;
+	return len u16flat(s);
 }
 
 u16flat(s: string): string
 {
-	hasastral := 0;
 	sl := len s;
+	if(sl >= 512){
+		if(u16c_big_ok != 0 && s == u16c_big_s)
+			return u16c_big_f;
+	}else{
+		if(u16c_small_ok != 0 && s == u16c_small_s)
+			return u16c_small_f;
+	}
+	hasastral := 0;
 	for(i := 0; i < sl; i++)
 		if(int s[i] > 16rFFFF){
 			hasastral = 1;
 			break;
 		}
-	if(hasastral == 0)
-		return s;
-	buf := array[sl * 6 + 8] of byte;
-	k := 0;
-	for(i = 0; i < sl; i++){
-		c := int s[i];
-		if(c > 16rFFFF){
-			v := c - 16r10000;
-			h1 := 16rD800 + (v >> 10);
-			h2 := 16rDC00 + (v & 1023);
-			buf[k++] = byte (16rE0 | (h1 >> 12));
-			buf[k++] = byte (16r80 | ((h1 >> 6) & 63));
-			buf[k++] = byte (16r80 | (h1 & 63));
-			buf[k++] = byte (16rE0 | (h2 >> 12));
-			buf[k++] = byte (16r80 | ((h2 >> 6) & 63));
-			buf[k++] = byte (16r80 | (h2 & 63));
-		}else if(c < 128){
-			buf[k++] = byte c;
-		}else if(c < 16r800){
-			buf[k++] = byte (16rC0 | (c >> 6));
-			buf[k++] = byte (16r80 | (c & 63));
-		}else{
-			buf[k++] = byte (16rE0 | (c >> 12));
-			buf[k++] = byte (16r80 | ((c >> 6) & 63));
-			buf[k++] = byte (16r80 | (c & 63));
+	out := s;
+	if(hasastral != 0){
+		buf := array[sl * 6 + 8] of byte;
+		k := 0;
+		for(i = 0; i < sl; i++){
+			c := int s[i];
+			if(c > 16rFFFF){
+				v := c - 16r10000;
+				h1 := 16rD800 + (v >> 10);
+				h2 := 16rDC00 + (v & 1023);
+				buf[k++] = byte (16rE0 | (h1 >> 12));
+				buf[k++] = byte (16r80 | ((h1 >> 6) & 63));
+				buf[k++] = byte (16r80 | (h1 & 63));
+				buf[k++] = byte (16rE0 | (h2 >> 12));
+				buf[k++] = byte (16r80 | ((h2 >> 6) & 63));
+				buf[k++] = byte (16r80 | (h2 & 63));
+			}else if(c < 128){
+				buf[k++] = byte c;
+			}else if(c < 16r800){
+				buf[k++] = byte (16rC0 | (c >> 6));
+				buf[k++] = byte (16r80 | (c & 63));
+			}else{
+				buf[k++] = byte (16rE0 | (c >> 12));
+				buf[k++] = byte (16r80 | ((c >> 6) & 63));
+				buf[k++] = byte (16r80 | (c & 63));
+			}
 		}
+		out = string buf[0:k];
 	}
-	return string buf[0:k];
+	if(sl >= 512){
+		u16c_big_s = s;
+		u16c_big_f = out;
+		u16c_big_ok = 1;
+	}else{
+		u16c_small_s = s;
+		u16c_small_f = out;
+		u16c_small_ok = 1;
+	}
+	return out;
 }
 
 u16combine(s: string): string
@@ -25963,6 +25982,25 @@ rxvchar(s: string, i: int): (int, int)
 	return (cp, i + adv);
 }
 
+rxclasscomplset(e: int): ref RxSet
+{
+	if(e == 'W' && (rxflags & 2) != 0){
+		rr := array[12] of int;
+		rr[0] = '0'; rr[1] = '9';
+		rr[2] = 'A'; rr[3] = 'Z';
+		rr[4] = '_'; rr[5] = '_';
+		rr[6] = 'a'; rr[7] = 'z';
+		rr[8] = 16r17F; rr[9] = 16r17F;
+		rr[10] = 16r212A; rr[11] = 16r212A;
+		(cr, cn) := rxrcomplement(rr, 6);
+		st := rxsetnew();
+		st.r = cr;
+		st.nr = cn;
+		return st;
+	}
+	return rxvclassescape(e);
+}
+
 rxvclassescape(e: int): ref RxSet
 {
 	rr: array of int;
@@ -26631,24 +26669,34 @@ rxclass(s: string, i: int): (string, int)
 			if(int s[i] == 'c')
 				set['\\'] = '1';
 			(e, ei) := rxesc(s, i);
-			if(e == 'd' || e == 'D'){
+			if(e == 'D' || e == 'W' || e == 'S'){
+				st := rxclasscomplset(e);
+				for(j := 0; j < st.nr; j++){
+					if(coff < 0)
+						coff = rxbn;
+					if(rxbn + 2 <= len rxbounds){
+						rxbounds[rxbn] = st.r[2*j];
+						rxbounds[rxbn+1] = st.r[2*j+1];
+						rxbn += 2;
+						ccnt++;
+					}
+				}
+				prev = -1;
+			}else if(e == 'd'){
 				for(k = '0'; k <= '9'; k++)
 					set[k] = '1';
-				if(e == 'D') neg = !neg;
-			}else if(e == 'w' || e == 'W'){
+			}else if(e == 'w'){
 				for(k = 'a'; k <= 'z'; k++) set[k] = '1';
 				for(k = 'A'; k <= 'Z'; k++) set[k] = '1';
 				for(k = '0'; k <= '9'; k++) set[k] = '1';
 				set['_'] = '1';
-				if(e == 'W') neg = !neg;
-			}else if(e == 's' || e == 'S'){
+			}else if(e == 's'){
 				set[' '] = '1'; set['\t'] = '1'; set['\n'] = '1';
 				set['\r'] = '1'; set['\f'] = '1'; set['\v'] = '1';
 				(woff, wcnt) := rxwsrange();
 				if(coff < 0)
 					coff = woff;
 				ccnt += wcnt;
-				if(e == 'S') neg = !neg;
 			}else{
 				if(e == 'n') e = '\n';
 				else if(e == 't') e = '\t';
@@ -26678,12 +26726,24 @@ rxclass(s: string, i: int): (string, int)
 					if(prev < 128)
 						set[prev] = '1';
 					set['-'] = '1';
-					if(hc == 'd' || hc == 'D'){
+					if(hc == 'D' || hc == 'W' || hc == 'S'){
+						st2 := rxclasscomplset(hc);
+						for(j2 := 0; j2 < st2.nr; j2++){
+							if(coff < 0)
+								coff = rxbn;
+							if(rxbn + 2 <= len rxbounds){
+								rxbounds[rxbn] =
+									st2.r[2*j2];
+								rxbounds[rxbn+1] =
+									st2.r[2*j2+1];
+								rxbn += 2;
+								ccnt++;
+							}
+						}
+					}else if(hc == 'd'){
 						for(k = '0'; k <= '9'; k++)
 							set[k] = '1';
-						if(hc == 'D')
-							neg = !neg;
-					}else if(hc == 'w' || hc == 'W'){
+					}else if(hc == 'w'){
 						for(k = 'a'; k <= 'z'; k++)
 							set[k] = '1';
 						for(k = 'A'; k <= 'Z'; k++)
@@ -26691,8 +26751,6 @@ rxclass(s: string, i: int): (string, int)
 						for(k = '0'; k <= '9'; k++)
 							set[k] = '1';
 						set['_'] = '1';
-						if(hc == 'W')
-							neg = !neg;
 					}else{
 						set[' '] = '1';
 						set['\t'] = '1';
@@ -26704,8 +26762,6 @@ rxclass(s: string, i: int): (string, int)
 						if(coff < 0)
 							coff = woff;
 						ccnt += wcnt;
-						if(hc == 'S')
-							neg = !neg;
 					}
 					i++;
 					prev = -1;
@@ -29670,6 +29726,22 @@ rrevlookmatch(body: string, text: string, pos: int, bbs: int,
 	return (1, best.caps);
 }
 
+rxcolgrow()
+{
+	nc := rxcolcap * 2;
+	if(nc < 64)
+		nc = 64;
+	np := array[nc] of int;
+	for(i := 0; i < rxcoln; i++)
+		np[i] = rxcolpos[i];
+	rxcolpos = np;
+	ncaps := array[nc * rxcolng * 2 + 2] of int;
+	for(i = 0; i < rxcoln * rxcolng * 2; i++)
+		ncaps[i] = rxcolcaps[i];
+	rxcolcaps = ncaps;
+	rxcolcap = nc;
+}
+
 rxmatchat(text: string, pos: int, ai: int): int
 {
 	if(rxendcap >= 0 && pos > rxendcap)
@@ -29687,16 +29759,16 @@ rxmatchat(text: string, pos: int, ai: int): int
 	mn := rxmin[ai];
 	mx := rxmax[ai];
 	if(k == 17){
-		if(rxcoln < rxcolcap){
-			rxcolpos[rxcoln] = pos;
-			for(zi := 0; zi < rxcolng; zi++){
-				rxcolcaps[rxcoln * rxcolng * 2 + zi * 2] =
-					rxsave[rxcolbase + zi];
-				rxcolcaps[rxcoln * rxcolng * 2 + zi * 2 + 1] =
-					rxend[rxcolbase + zi];
-			}
-			rxcoln++;
+		if(rxcoln >= rxcolcap)
+			rxcolgrow();
+		rxcolpos[rxcoln] = pos;
+		for(zi := 0; zi < rxcolng; zi++){
+			rxcolcaps[rxcoln * rxcolng * 2 + zi * 2] =
+				rxsave[rxcolbase + zi];
+			rxcolcaps[rxcoln * rxcolng * 2 + zi * 2 + 1] =
+				rxend[rxcolbase + zi];
 		}
+		rxcoln++;
 		return -1;
 	}
 	if(k == 16){
