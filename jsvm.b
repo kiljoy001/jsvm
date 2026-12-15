@@ -24490,6 +24490,16 @@ tdastime(v: JsRead->V): ref JsRead->Obj
 
 RX_MAX: con 1024;
 RX_CAPS: con 512;
+RxSet: adt {
+	r: array of int;
+	nr: int;
+	s: array of string;
+	ns: int;
+};
+rxvs: array of string;
+rxvsn: int;
+rxvsoff: array of int;
+rxvscnt: array of int;
 rxkind: array of int;
 rxaflags: array of int;
 rxch: array of int;
@@ -24598,12 +24608,12 @@ rxpload(): int
 	fd := sys->open("/lib/regexprops", Sys->OREAD);
 	if(fd == nil)
 		return 0;
-	all := array[1048576] of byte;
+	all := array[2097152] of byte;
 	sz := sys->pread(fd, all, len all, big 0);
 	if(sz <= 8)
 		return 0;
 	if(all[0] != byte 'R' || all[1] != byte 'X' ||
-	   all[2] != byte 'P' || all[3] != byte '1')
+	   all[2] != byte 'P' || all[3] != byte '2')
 		return 0;
 	be := array[4] of int;
 	rd32 := 0;
@@ -24676,6 +24686,628 @@ rxplookup(name: string): (int, int)
 		}
 	}
 	return (0, 0);
+}
+
+rxsetnew(): ref RxSet
+{
+	st := ref RxSet;
+	st.r = nil;
+	st.nr = 0;
+	st.s = nil;
+	st.ns = 0;
+	return st;
+}
+
+rxrnormalize(r: array of int, n: int): (array of int, int)
+{
+	if(n <= 0)
+		return (nil, 0);
+	for(i := 1; i < n; i++){
+		lo := r[2*i];
+		hi := r[2*i+1];
+		j := i - 1;
+		while(j >= 0 && r[2*j] > lo){
+			r[2*(j+1)] = r[2*j];
+			r[2*(j+1)+1] = r[2*j+1];
+			j--;
+		}
+		r[2*(j+1)] = lo;
+		r[2*(j+1)+1] = hi;
+	}
+	out := array[2*n+2] of int;
+	m := 0;
+	for(i2 := 0; i2 < n; i2++){
+		lo := r[2*i2];
+		hi := r[2*i2+1];
+		if(lo > hi){
+			t := lo;
+			lo = hi;
+			hi = t;
+		}
+		if(m > 0 && lo <= out[2*(m-1)+1] + 1){
+			if(hi > out[2*(m-1)+1])
+				out[2*(m-1)+1] = hi;
+		}else{
+			out[2*m] = lo;
+			out[2*m+1] = hi;
+			m++;
+		}
+	}
+	return (out, m);
+}
+
+# combine sorted disjoint ranges: op 0 union, 1 intersection, 2 A-B
+rxrcombine(ar: array of int, na: int, br: array of int,
+	   nb: int, op: int): (array of int, int)
+{
+	out := array[2*(na+nb)+2] of int;
+	m := 0;
+	if(op == 0){
+		i := 0;
+		j := 0;
+		while(i < na || j < nb){
+			lo: int;
+			hi: int;
+			if(j >= nb || (i < na &&
+			   ar[2*i] <= br[2*j])){
+				lo = ar[2*i];
+				hi = ar[2*i+1];
+				i++;
+			}else{
+				lo = br[2*j];
+				hi = br[2*j+1];
+				j++;
+			}
+			if(m > 0 && lo <= out[2*(m-1)+1] + 1){
+				if(hi > out[2*(m-1)+1])
+					out[2*(m-1)+1] = hi;
+			}else{
+				out[2*m] = lo;
+				out[2*m+1] = hi;
+				m++;
+			}
+		}
+		return (out, m);
+	}
+	if(op == 1){
+		i := 0;
+		j := 0;
+		while(i < na && j < nb){
+			alo := ar[2*i];
+			ahi := ar[2*i+1];
+			blo := br[2*j];
+			bhi := br[2*j+1];
+			lo := alo;
+			if(blo > lo)
+				lo = blo;
+			hi := ahi;
+			if(bhi < hi)
+				hi = bhi;
+			if(lo <= hi){
+				out[2*m] = lo;
+				out[2*m+1] = hi;
+				m++;
+			}
+			if(ahi < bhi)
+				i++;
+			else
+				j++;
+		}
+		return (out, m);
+	}
+	i := 0;
+	j := 0;
+	while(i < na){
+		lo := ar[2*i];
+		hi := ar[2*i+1];
+		while(j < nb && br[2*j+1] < lo)
+			j++;
+		cur := lo;
+		jj := j;
+		while(jj < nb && br[2*jj] <= hi){
+			blo := br[2*jj];
+			bhi := br[2*jj+1];
+			if(blo > cur){
+				out[2*m] = cur;
+				out[2*m+1] = blo - 1;
+				m++;
+			}
+			if(bhi + 1 > cur)
+				cur = bhi + 1;
+			if(cur > hi)
+				break;
+			jj++;
+		}
+		if(cur <= hi){
+			out[2*m] = cur;
+			out[2*m+1] = hi;
+			m++;
+		}
+		i++;
+	}
+	return (out, m);
+}
+
+rxrcomplement(ar: array of int, na: int): (array of int, int)
+{
+	out := array[2*na+4] of int;
+	m := 0;
+	cur := 0;
+	for(i := 0; i < na; i++){
+		lo := ar[2*i];
+		hi := ar[2*i+1];
+		if(lo > cur){
+			out[2*m] = cur;
+			out[2*m+1] = lo - 1;
+			m++;
+		}
+		if(hi + 1 > cur)
+			cur = hi + 1;
+	}
+	if(cur <= 16r10FFFF){
+		out[2*m] = cur;
+		out[2*m+1] = 16r10FFFF;
+		m++;
+	}
+	return (out, m);
+}
+
+rxvscmp(a: string, b: string): int
+{
+	n := len a;
+	if(len b < n)
+		n = len b;
+	for(i := 0; i < n; i++){
+		x := int a[i];
+		y := int b[i];
+		if(x < y)
+			return -1;
+		if(x > y)
+			return 1;
+	}
+	if(len a < len b)
+		return -1;
+	if(len a > len b)
+		return 1;
+	return 0;
+}
+
+rxvscombine(as: array of string, na: int, bs: array of string,
+	    nb: int, op: int): (array of string, int)
+{
+	out := array[na+nb+2] of string;
+	m := 0;
+	i := 0;
+	j := 0;
+	if(op == 0){
+		while(i < na || j < nb){
+			q: string;
+			if(j >= nb || (i < na &&
+			   rxvscmp(as[i], bs[j]) <= 0)){
+				q = as[i];
+				i++;
+			}else{
+				q = bs[j];
+				j++;
+			}
+			if(m == 0 || rxvscmp(out[m-1], q) != 0){
+				out[m] = q;
+				m++;
+			}
+		}
+		return (out, m);
+	}
+	if(op == 1){
+		while(i < na && j < nb){
+			c := rxvscmp(as[i], bs[j]);
+			if(c < 0)
+				i++;
+			else if(c > 0)
+				j++;
+			else{
+				if(m == 0 ||
+				   rxvscmp(out[m-1], as[i]) != 0){
+					out[m] = as[i];
+					m++;
+				}
+				i++;
+				j++;
+			}
+		}
+		return (out, m);
+	}
+	while(i < na && j < nb){
+		c := rxvscmp(as[i], bs[j]);
+		if(c < 0){
+			out[m] = as[i];
+			m++;
+			i++;
+		}else if(c > 0)
+			j++;
+		else{
+			i++;
+			j++;
+		}
+	}
+	while(i < na){
+		out[m] = as[i];
+		m++;
+		i++;
+	}
+	return (out, m);
+}
+
+rxsetcombine(a: ref RxSet, b: ref RxSet, op: int): ref RxSet
+{
+	(ar, an) := rxrcombine(a.r, a.nr, b.r, b.nr, op);
+	(as, an2) := rxvscombine(a.s, a.ns, b.s, b.ns, op);
+	st := rxsetnew();
+	st.r = ar;
+	st.nr = an;
+	st.s = as;
+	st.ns = an2;
+	return st;
+}
+
+rxsetneg(st: ref RxSet): ref RxSet
+{
+	if(st.ns > 0)
+		errthrow(E_SYNTAX,
+			"negated class may not contain strings");
+	(ar, an) := rxrcomplement(st.r, st.nr);
+	ns := rxsetnew();
+	ns.r = ar;
+	ns.nr = an;
+	return ns;
+}
+
+rxpgetset(name: string): ref RxSet
+{
+	st := rxsetnew();
+	if(!rxpload())
+		return st;
+	idx := -1;
+	for(i := 0; i < rxpn; i++)
+		if(rxpnames[i] == name){
+			idx = i;
+			break;
+		}
+	if(idx < 0)
+		return st;
+	nr := rxpcnts[idx];
+	o := rxpoffs[idx] + 4;
+	if(nr < 0)
+		return st;
+	r := array[2*nr+1] of int;
+	p := o;
+	for(ir := 0; ir < nr; ir++){
+		if(p + 8 > rxpsz)
+			break;
+		lo := (int rxpbytes[p] << 24) |
+			(int rxpbytes[p+1] << 16) |
+			(int rxpbytes[p+2] << 8) |
+			int rxpbytes[p+3];
+		p += 4;
+		hi := (int rxpbytes[p] << 24) |
+			(int rxpbytes[p+1] << 16) |
+			(int rxpbytes[p+2] << 8) |
+			int rxpbytes[p+3];
+		p += 4;
+		r[2*ir] = lo;
+		r[2*ir+1] = hi;
+	}
+	st.r = r;
+	st.nr = nr;
+	p = o + nr * 8;
+	if(p + 4 <= rxpsz){
+		nstr := (int rxpbytes[p] << 24) |
+			(int rxpbytes[p+1] << 16) |
+			(int rxpbytes[p+2] << 8) |
+			int rxpbytes[p+3];
+		p += 4;
+		ss := array[nstr+1] of string;
+		ns := 0;
+		for(j := 0; j < nstr; j++){
+			if(p + 2 > rxpsz)
+				break;
+			nl := (int rxpbytes[p] << 8) |
+				int rxpbytes[p+1];
+			p += 2;
+			seq := "";
+			for(k := 0; k < nl; k++){
+				if(p + 4 > rxpsz)
+					break;
+				cp := (int rxpbytes[p] << 24) |
+					(int rxpbytes[p+1] << 16) |
+					(int rxpbytes[p+2] << 8) |
+					int rxpbytes[p+3];
+				p += 4;
+				seq = utf8app(seq, cp);
+			}
+			ss[ns] = seq;
+			ns++;
+		}
+		st.s = ss;
+		st.ns = ns;
+	}
+	return st;
+}
+
+rxvchar(s: string, i: int): (int, int)
+{
+	if(int s[i] == '\\' && i + 1 < len s){
+		(cp, ni) := rxesc(s, i+1);
+		return (cp, ni);
+	}
+	(cp, adv) := rxcp(s, i);
+	return (cp, i + adv);
+}
+
+rxvclassescape(e: int): ref RxSet
+{
+	rr: array of int;
+	nr := 0;
+	if(e == 'd' || e == 'D'){
+		rr = array[2] of int;
+		rr[0] = '0';
+		rr[1] = '9';
+		nr = 1;
+	}else if(e == 'w' || e == 'W'){
+		rr = array[8] of int;
+		rr[0] = '0'; rr[1] = '9';
+		rr[2] = 'A'; rr[3] = 'Z';
+		rr[4] = '_'; rr[5] = '_';
+		rr[6] = 'a'; rr[7] = 'z';
+		nr = 4;
+	}else{
+		rr = array[20] of int;
+		rr[0] = 16r0009; rr[1] = 16r000D;
+		rr[2] = 16r0020; rr[3] = 16r0020;
+		rr[4] = 16r00A0; rr[5] = 16r00A0;
+		rr[6] = 16r1680; rr[7] = 16r1680;
+		rr[8] = 16r2000; rr[9] = 16r200A;
+		rr[10] = 16r2028; rr[11] = 16r2029;
+		rr[12] = 16r202F; rr[13] = 16r202F;
+		rr[14] = 16r205F; rr[15] = 16r205F;
+		rr[16] = 16r3000; rr[17] = 16r3000;
+		rr[18] = 16rFEFF; rr[19] = 16rFEFF;
+		nr = 10;
+	}
+	st := rxsetnew();
+	if(e == 'D' || e == 'W' || e == 'S'){
+		(cr, cn) := rxrcomplement(rr, nr);
+		st.r = cr;
+		st.nr = cn;
+	}else{
+		st.r = rr;
+		st.nr = nr;
+	}
+	return st;
+}
+
+rxvprop(s: string, bi: int, e: int): (ref RxSet, int)
+{
+	j := bi + 3;
+	nm := "";
+	while(j < len s && int s[j] != '}'){
+		nm += s[j:j+1];
+		j++;
+	}
+	if(j < len s)
+		j++;
+	st := rxpgetset(nm);
+	if(e == 'P')
+		st = rxsetneg(st);
+	return (st, j);
+}
+
+rxvparsequ(s: string, bi: int): (ref RxSet, int)
+{
+	i := bi + 3;
+	rarr := array[512] of int;
+	sarr := array[256] of string;
+	nr := 0;
+	ns := 0;
+	while(i < len s){
+		cur := "";
+		ncp := 0;
+		single := 0;
+		done := 0;
+		while(i < len s && !done){
+			c := int s[i];
+			if(c == '|' || c == '}'){
+				done = 1;
+				break;
+			}
+			cp: int;
+			ni: int;
+			if(c == '\\'){
+				(cp, ni) = rxvchar(s, i);
+			}else{
+				(ccp, cadv) := rxcp(s, i);
+				cp = ccp;
+				ni = i + cadv;
+			}
+			cur = utf8app(cur, cp);
+			ncp++;
+			if(ncp == 1)
+				single = cp;
+			i = ni;
+		}
+		if(ncp == 1 && nr < 256){
+			rarr[2*nr] = single;
+			rarr[2*nr+1] = single;
+			nr++;
+		}else if(ncp > 1 && ns < 256){
+			sarr[ns] = cur;
+			ns++;
+		}
+		if(i >= len s)
+			break;
+		if(int s[i] == '}'){
+			i++;
+			break;
+		}
+		i++;
+	}
+	(rr, rn) := rxrnormalize(rarr, nr);
+	for(a := 1; a < ns; a++){
+		key := sarr[a];
+		b := a - 1;
+		while(b >= 0 && rxvscmp(sarr[b], key) > 0){
+			sarr[b+1] = sarr[b];
+			b--;
+		}
+		sarr[b+1] = key;
+	}
+	# drop duplicate sequences
+	un := 0;
+	for(a2 := 0; a2 < ns; a2++){
+		if(un == 0 || rxvscmp(sarr[un-1], sarr[a2]) != 0){
+			sarr[un] = sarr[a2];
+			un++;
+		}
+	}
+	st := rxsetnew();
+	st.r = rr;
+	st.nr = rn;
+	st.s = sarr;
+	st.ns = un;
+	return (st, i);
+}
+
+rxvoperand(s: string, i: int): (ref RxSet, int, int, int)
+{
+	if(i >= len s)
+		return (nil, 0, 0, i);
+	c := int s[i];
+	if(c == '['){
+		(st, ni) := rxvparseclass(s, i);
+		return (st, 0, 0, ni);
+	}
+	if(c == '\\' && i + 1 < len s){
+		e := int s[i+1];
+		if((e == 'p' || e == 'P') && i + 2 < len s &&
+		   int s[i+2] == '{'){
+			(st, ni) := rxvprop(s, i, e);
+			return (st, 0, 0, ni);
+		}
+		if(e == 'd' || e == 'D' || e == 'w' || e == 'W' ||
+		   e == 's' || e == 'S'){
+			st := rxvclassescape(e);
+			return (st, 0, 0, i + 2);
+		}
+		if(e == 'q' && (rxflags & 128) != 0 &&
+		   i + 2 < len s && int s[i+2] == '{'){
+			(st, ni) := rxvparsequ(s, i);
+			return (st, 0, 0, ni);
+		}
+		(cp, ni) := rxvchar(s, i);
+		return (nil, 1, cp, ni);
+	}
+	(cp, adv) := rxcp(s, i);
+	return (nil, 1, cp, i + adv);
+}
+
+rxvoperandset(s: string, i: int): (ref RxSet, int)
+{
+	(st, isc, cp, ni) := rxvoperand(s, i);
+	if(isc == 0)
+		return (st, ni);
+	if(ni < len s && int s[ni] == '-' && ni + 1 < len s &&
+	   int s[ni+1] != '-' && int s[ni+1] != ']'){
+		(st2, isc2, cp2, ni2) := rxvoperand(s, ni + 1);
+		if(isc2 == 0)
+			errthrow(E_SYNTAX,
+				"invalid class range endpoint");
+		if(cp > cp2)
+			errthrow(E_SYNTAX,
+				"range out of order in character class");
+		rr := array[2] of int;
+		rr[0] = cp;
+		rr[1] = cp2;
+		ns := rxsetnew();
+		ns.r = rr;
+		ns.nr = 1;
+		return (ns, ni2);
+	}
+	rr := array[2] of int;
+	rr[0] = cp;
+	rr[1] = cp;
+	ns := rxsetnew();
+	ns.r = rr;
+	ns.nr = 1;
+	return (ns, ni);
+}
+
+rxvparseclass(s: string, i: int): (ref RxSet, int)
+{
+	i++;
+	neg := 0;
+	if(i < len s && int s[i] == '^'){
+		neg = 1;
+		i++;
+	}
+	if(i < len s && int s[i] == ']'){
+		i++;
+		st0 := rxsetnew();
+		if(neg != 0)
+			st0 = rxsetneg(st0);
+		return (st0, i);
+	}
+	(acc, ni) := rxvoperandset(s, i);
+	i = ni;
+	while(i < len s && int s[i] != ']'){
+		if(int s[i] == '&' && i + 1 < len s &&
+		   int s[i+1] == '&'){
+			i += 2;
+			(right, ni2) := rxvoperandset(s, i);
+			acc = rxsetcombine(acc, right, 1);
+			i = ni2;
+		}else if(int s[i] == '-' && i + 1 < len s &&
+		   int s[i+1] == '-'){
+			i += 2;
+			(right, ni2) := rxvoperandset(s, i);
+			acc = rxsetcombine(acc, right, 2);
+			i = ni2;
+		}else{
+			(right, ni2) := rxvoperandset(s, i);
+			acc = rxsetcombine(acc, right, 0);
+			i = ni2;
+		}
+	}
+	if(i < len s && int s[i] == ']')
+		i++;
+	if(neg != 0)
+		acc = rxsetneg(acc);
+	return (acc, i);
+}
+
+rxaddvset(st: ref RxSet): int
+{
+	off := rxbn;
+	for(i := 0; i < st.nr; i++){
+		if(rxbn + 2 <= len rxbounds){
+			rxbounds[rxbn] = st.r[2*i];
+			rxbounds[rxbn+1] = st.r[2*i+1];
+			rxbn += 2;
+		}
+	}
+	soff := rxvsn;
+	for(is := 0; is < st.ns; is++){
+		if(rxvsn < len rxvs){
+			rxvs[rxvsn] = st.s[is];
+			rxvsn++;
+		}
+	}
+	rxadd(18, 0, 0, "", 1, 1);
+	rxoff[rxn-1] = off;
+	rxcnt[rxn-1] = (rxbn - off) / 2;
+	rxvsoff[rxn-1] = soff;
+	rxvscnt[rxn-1] = rxvsn - soff;
+	rxsorted[rxn-1] = 1;
+	rxcpos[rxn-1] = 0;
+	return rxn - 1;
 }
 
 # decode one UTF-8 code point at pos
@@ -25239,6 +25871,7 @@ rxtopsplit(p: string, arr: array of string): int
 	st := 0;
 	d := 0;
 	b := 0;
+	bd := 0;
 	i := 0;
 	n := 0;
 	while(i <= len p){
@@ -25246,17 +25879,38 @@ rxtopsplit(p: string, arr: array of string): int
 		if(i < len p)
 			c = int p[i];
 		if(i < len p && c == '\\'){
+			if(i + 2 < len p && int p[i+1] == 'q' &&
+			   int p[i+2] == '{'){
+				i += 3;
+				while(i < len p && int p[i] != '}'){
+					if(int p[i] == '\\')
+						i++;
+					i++;
+				}
+				if(i < len p)
+					i++;
+				continue;
+			}
 			i += 2;
 			continue;
 		}
 		if(b){
-			if(c == ']')
-				b = 0;
+			if((rxflags & 128) != 0 && c == '[')
+				bd++;
+			else if(c == ']'){
+				if((rxflags & 128) != 0){
+					bd--;
+					if(bd <= 0)
+						b = 0;
+				}else
+					b = 0;
+			}
 			i++;
 			continue;
 		}
 		if(c == '['){
 			b = 1;
+			bd = 1;
 			i++;
 			continue;
 		}
@@ -25277,22 +25931,44 @@ rxtopsplit(p: string, arr: array of string): int
 rxhasalt(p: string): int
 {
 	b := 0;
+	bd := 0;
 	depth := 0;
 	i := 0;
 	while(i < len p){
 		c := int p[i];
 		if(c == '\\'){
+			if(i + 2 < len p && int p[i+1] == 'q' &&
+			   int p[i+2] == '{'){
+				i += 3;
+				while(i < len p && int p[i] != '}'){
+					if(int p[i] == '\\')
+						i++;
+					i++;
+				}
+				if(i < len p)
+					i++;
+				continue;
+			}
 			i += 2;
 			continue;
 		}
 		if(b){
-			if(c == ']')
-				b = 0;
+			if((rxflags & 128) != 0 && c == '[')
+				bd++;
+			else if(c == ']'){
+				if((rxflags & 128) != 0){
+					bd--;
+					if(bd <= 0)
+						b = 0;
+				}else
+					b = 0;
+			}
 			i++;
 			continue;
 		}
 		if(c == '['){
 			b = 1;
+			bd = 1;
 			i++;
 			continue;
 		}
@@ -26236,6 +26912,7 @@ rxparse(pat: string, flags: int): int
 	}
 	rxflags = flags;
 	rxbn = 0;
+	rxvsn = 0;
 	rxnparts = 0;
 	rxpstart = nil;
 	rxpend = nil;
@@ -26675,6 +27352,20 @@ rxparse_seq(pat: string): int
 				}
 				if(j < len pat)
 					j++;
+				if((rxflags & 128) != 0){
+					vs := rxpgetset(nm);
+					if(e == 'P')
+						vs = rxsetneg(vs);
+					rxaddvset(vs);
+					i = j;
+					(mnv, mxv, niv, lzv) :=
+						rxquant2(pat, i);
+					i = niv;
+					rxmin[rxn-1] = mnv;
+					rxmax[rxn-1] = mxv;
+					rxlazy[rxn-1] = lzv;
+					continue;
+				}
 				(pof, pcn) := rxplookup(nm);
 				rxadd(7, 0, (e == 'P'), "", 1, 1);
 				rxoff[rxn-1] = pof;
@@ -26754,6 +27445,17 @@ rxparse_seq(pat: string): int
 			continue;
 		}
 		if(c == '['){
+			if((rxflags & 128) != 0){
+				(vs, ni1) := rxvparseclass(pat, i);
+				rxaddvset(vs);
+				i = ni1;
+				(mnv, mxv, niv, lzv) := rxquant2(pat, i);
+				i = niv;
+				rxmin[rxn-1] = mnv;
+				rxmax[rxn-1] = mxv;
+				rxlazy[rxn-1] = lzv;
+				continue;
+			}
 			(set, ni1) := rxclass(pat, i);
 			i = ni1;
 			kn := 2;
@@ -27252,6 +27954,61 @@ rxatom(text: string, pos: int, ai: int): int
 		if(rxneg[ai])
 			hit7 = !hit7;
 		return hit7;
+	}
+	if(k == 18){
+		if(pos >= len text)
+			return 0;
+		scnt := rxvscnt[ai];
+		if(scnt > 0){
+			soff := rxvsoff[ai];
+			(cp0, adv0) := rxcpuni(text, pos, 1);
+			lo := 0;
+			hi := scnt;
+			while(lo < hi){
+				mid := (lo + hi) / 2;
+				seq := rxvs[soff+mid];
+				fcp := 0;
+				if(len seq > 0)
+					fcp = int seq[0];
+				if(fcp < cp0)
+					lo = mid + 1;
+				else
+					hi = mid;
+			}
+			bestadv := 0;
+			for(j := lo; j < scnt; j++){
+				seq := rxvs[soff+j];
+				if(len seq == 0 ||
+				   int seq[0] != cp0)
+					break;
+				p := pos;
+				ok := 1;
+				for(q := 0; q < len seq; q++){
+					if(p >= len text){
+						ok = 0;
+						break;
+					}
+					(tcp, tadv) := rxcpuni(text, p, 1);
+					if(tcp != int seq[q]){
+						ok = 0;
+						break;
+					}
+					p += tadv;
+				}
+				if(ok != 0 && p - pos > bestadv)
+					bestadv = p - pos;
+			}
+			if(bestadv > 0){
+				rxadv = bestadv;
+				return 1;
+			}
+		}
+		(cp, adv) := rxcpuni(text, pos, 1);
+		rxadv = adv;
+		hit := rxinbounds(rxoff[ai], rxcnt[ai], cp);
+		if(rxneg[ai] != 0)
+			hit = !hit;
+		return hit;
 	}
 	if(k == 2){
 		uni2 := (rxaflags[ai] & (16 | 128)) != 0;
@@ -54439,7 +55196,7 @@ linkresolve(nsi: int)
 		if(typ == "text" || typ == "json" || typ == "bytes"){
 			nsv := loadsynthetic(curg, currr,
 				modbase(depname), typ);
-			if(imp.isstar != 0 || imp.name == "*"){
+			if(imp.isstar != 0){
 				env[imp.vidx].pval = nsv;
 				continue;
 			}
@@ -54462,7 +55219,7 @@ linkresolve(nsi: int)
 			throwval = e3;
 			raise "js: throw";
 		}
-		if(imp.isstar != 0 || imp.name == "*"){
+		if(imp.isstar != 0){
 			if(imp.isdefer != 0)
 				env[imp.vidx].pval = getdeferns(di);
 			else
@@ -55243,7 +56000,7 @@ evalmodule_old(nsi: int)
 			env[imp.vidx].pval = mkundef();
 			continue;
 		}
-		if(imp.isstar != 0 || imp.name == "*"){
+		if(imp.isstar != 0){
 			env[imp.vidx].pval = dep;
 			continue;
 		}
@@ -55734,7 +56491,7 @@ rootenv_old(m: ref JsRead->Mod): array of ref JsRead->Obj
 			env[imp.vidx].pval = mkundef();
 			continue;
 		}
-		if(imp.isstar != 0 || imp.name == "*"){
+		if(imp.isstar != 0){
 			env[imp.vidx].pval = dep;
 			continue;
 		}
@@ -67010,6 +67767,10 @@ init(nil: ref Draw->Context, argv: list of string)
 	}
 	nativeprops = array[4096] of ref JsRead->Obj;
 	rxkind = array[RX_MAX] of int;
+	rxvsoff = array[RX_MAX] of int;
+	rxvscnt = array[RX_MAX] of int;
+	rxvs = array[32768] of string;
+	rxvsn = 0;
 	rxaflags = array[RX_MAX] of int;
 	rxch = array[RX_MAX] of int;
 	rxneg = array[RX_MAX] of int;

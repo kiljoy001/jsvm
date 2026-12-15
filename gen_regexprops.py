@@ -22,8 +22,68 @@ import re
 import struct
 import sys
 
-MAGIC = b"RXP1"
+MAGIC = b"RXP2"
 GENERATED = "test/built-ins/RegExp/property-escapes/generated"
+
+
+def js_units(body):
+    """Decode a JS string literal body to UTF-16 code units."""
+    units = []
+    i = 0
+    simple = {'b': 8, 'f': 12, 'n': 10, 'r': 13, 't': 9,
+              'v': 11, '0': 0}
+    while i < len(body):
+        c = body[i]
+        if c != '\\':
+            cp = ord(c)
+            i += 1
+        else:
+            i += 1
+            e = body[i]
+            i += 1
+            if e == 'u':
+                if i < len(body) and body[i] == '{':
+                    j = body.index('}', i + 1)
+                    cp = int(body[i + 1:j], 16)
+                    i = j + 1
+                else:
+                    cp = int(body[i:i + 4], 16)
+                    i += 4
+            elif e == 'x':
+                cp = int(body[i:i + 2], 16)
+                i += 2
+            elif e in simple:
+                cp = simple[e]
+            else:
+                cp = ord(e)
+        if cp > 0xFFFF:
+            cp -= 0x10000
+            units.append(0xD800 + (cp >> 10))
+            units.append(0xDC00 + (cp & 1023))
+        else:
+            units.append(cp)
+    return units
+
+
+def js_strings(block):
+    """Decode all double-quoted JS strings in a generated array block."""
+    out = []
+    for m in re.finditer(r'"((?:[^"\\]|\\[\s\S])*)"', block):
+        units = js_units(m.group(1))
+        cps = []
+        i = 0
+        while i < len(units):
+            u = units[i]
+            if (0xD800 <= u <= 0xDBFF and i + 1 < len(units) and
+                    0xDC00 <= units[i + 1] <= 0xDFFF):
+                cps.append(0x10000 + ((u - 0xD800) << 10) +
+                           (units[i + 1] - 0xDC00))
+                i += 2
+            else:
+                cps.append(u)
+                i += 1
+        out.append(tuple(cps))
+    return out
 
 
 def parse_symbols(src, name):
@@ -64,6 +124,7 @@ def main():
     gen = os.path.join(root, GENERATED)
 
     table = {}
+    strtable = {}
     files = 0
     for name in sorted(os.listdir(gen)):
         if not name.endswith(".js"):
@@ -84,13 +145,48 @@ def main():
                 print("conflicting data for", alias, file=sys.stderr)
             table[alias] = match
 
+    # properties of strings (only valid in v mode)
+    genstr = os.path.join(gen, "strings")
+    if os.path.isdir(genstr):
+        for name in sorted(os.listdir(genstr)):
+            if not name.endswith(".js") or "-negative-" in name:
+                continue
+            path = os.path.join(genstr, name)
+            src = open(path, encoding="utf-8").read()
+            if "testPropertyOfStrings" not in src:
+                continue
+            m = re.search(r"matchStrings:\s*\[(.*?)\n\s*\],", src, re.S)
+            if not m:
+                print("no matchStrings in", name, file=sys.stderr)
+                continue
+            seqs = js_strings(m.group(1))
+            ranges = []
+            strings = set()
+            for seq in seqs:
+                if len(seq) == 1:
+                    ranges.append((seq[0], seq[0]))
+                elif len(seq) > 1:
+                    strings.add(seq)
+            ranges = normalise(ranges)
+            slist = sorted(strings)
+            prop = name[:-3]
+            table[prop] = ranges
+            strtable[prop] = slist
+            files += 1
+
     names = sorted(table)
     records = []
     for alias in names:
         ranges = table[alias]
+        strings = strtable.get(alias, [])
         blob = bytearray(struct.pack(">I", len(ranges)))
         for lo, hi in ranges:
             blob += struct.pack(">II", lo, hi)
+        blob += struct.pack(">I", len(strings))
+        for seq in strings:
+            blob += struct.pack(">H", len(seq))
+            for cp in seq:
+                blob += struct.pack(">I", cp)
         records.append((alias, bytes(blob)))
 
     head_len = len(MAGIC) + 4
@@ -113,8 +209,9 @@ def main():
         f.write(body)
 
     nrange = sum(len(table[a]) for a in names)
-    print("%s: %d files, %d aliases, %d ranges, %d bytes" %
-          (dst, files, len(names), nrange, os.path.getsize(dst)))
+    nstr = sum(len(strtable.get(a, [])) for a in names)
+    print("%s: %d files, %d aliases, %d ranges, %d strings, %d bytes" %
+          (dst, files, len(names), nrange, nstr, os.path.getsize(dst)))
 
 
 if __name__ == "__main__":
