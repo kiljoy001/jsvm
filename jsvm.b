@@ -27062,8 +27062,18 @@ rxmatchat(text: string, pos: int, ai: int): int
 		vs7: array of string;
 		nv7 := 0;
 		(vs7, nv7) = rxvariants(inner7);
+		vsav := array[RX_CAPS] of int;
+		vend := array[RX_CAPS] of int;
+		for(vi7 := 0; vi7 < RX_CAPS; vi7++){
+			vsav[vi7] = rxsave[vi7];
+			vend[vi7] = rxend[vi7];
+		}
 		ok7 := 0;
 		for(v7 := 0; v7 < nv7; v7++){
+			for(vi7 = 0; vi7 < RX_CAPS; vi7++){
+				rxsave[vi7] = vsav[vi7];
+				rxend[vi7] = vend[vi7];
+			}
 			rxn = saveN7;
 			rxnogroup = 0;
 			rxng = b7;
@@ -27081,8 +27091,18 @@ rxmatchat(text: string, pos: int, ai: int): int
 				break;
 			}
 		}
-		if(k == 6)
+		if(k == 6){
 			ok7 = !ok7;
+			for(vi7 = 0; vi7 < RX_CAPS; vi7++){
+				rxsave[vi7] = vsav[vi7];
+				rxend[vi7] = vend[vi7];
+			}
+		}else if(ok7 == 0){
+			for(vi7 = 0; vi7 < RX_CAPS; vi7++){
+				rxsave[vi7] = vsav[vi7];
+				rxend[vi7] = vend[vi7];
+			}
+		}
 		if(!ok7){
 			if(rxmin[ai] == 0)
 				return rxmatchat(text, pos, ai + 1);
