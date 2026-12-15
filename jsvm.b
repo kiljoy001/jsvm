@@ -12905,7 +12905,8 @@ islamicJdn(y: int, m: int, d: int): int
 
 islamicFrom(jdn: int): (int, int, int)
 {
-	y := tfloor(30 * (jdn - 1948440) + 10646, 10631);
+	ynum := big 30 * big (jdn - 1948440) + big 10646;
+	y := int tfloorb(ynum, big 10631);
 	for(guard := 0; guard < 8; guard++){
 		if(islamicStart(y) > jdn)
 			y--;
@@ -12985,9 +12986,22 @@ indianJdn(sy: int, m: int, d: int): int
 
 # Chinese/Dangi lunisolar calendar: embedded month table 1900..2098.
 CHN_Y0: con 1900;
-CHN_N: con 200;
+CHN_N: con 201;
 DAN_Y0: con 1900;
-DAN_N: con 150;
+DAN_N: con 151;
+
+tdchn_out(cal: string, y: int): int
+{
+	y0c := CHN_Y0;
+	n0c := CHN_N;
+	if(cal == "dangi"){
+		y0c = DAN_Y0;
+		n0c = DAN_N;
+	}
+	if(y < y0c || y >= y0c + n0c)
+		return 1;
+	return 0;
+}
 chn_mpy(cal: string, y: int): int
 {
 	y0 := CHN_Y0; n := CHN_N; ll := chn_leap;
@@ -13073,16 +13087,17 @@ chn_fromd(cal: string, d: int): (int, int, int)
 HEB_EPOCH: con -2092590;
 hleap(y: int): int
 {
-	if(((y * 7 + 1) % 19) < 7)
+	if(tdfmod(y * 7 + 1, 19) < 7)
 		return 1;
 	return 0;
 }
 hdelay1(y: int): int
 {
 	months := tfloor(235 * y - 234, 19);
-	parts := 12084 + 13753 * months;
-	day := months * 29 + tfloor(parts, 25920);
-	if((3 * (day + 1)) % 7 < 3)
+	parts := big 12084 + big 13753 * big months;
+	qparts := int tfloorb(parts, big 25920);
+	day := months * 29 + qparts;
+	if(tdfmod(3 * (day + 1), 7) < 3)
 		day++;
 	return day;
 }
@@ -13335,11 +13350,8 @@ tdpstart(y: int): int
 	nz := tdpnoz(y);
 	if(nz >= 19)
 		return daysfrom(y + 621, 3, nz) + 2440588;
-	epbase := y - 474;
-	epyear := 474 + tdfmod(epbase, 2820);
-	return 1948321 + (epyear - 1) * 365 +
-		tdfdiv(epbase, 2820) * 1029983 +
-		tdfdiv(epyear * 682 - 110, 2816);
+	return 1948321 + 365 * (y - 1) +
+		tdfdiv(8 * (y - 1) + 21, 33);
 }
 
 tdpdim(y: int, m: int): int
@@ -13470,6 +13482,8 @@ tdc2i(cal: string, y: int, mo: int, d: int): (int, int, int)
 		return (ry0, rm0, rd0);
 	}
 	if(cal == "chinese" || cal == "dangi"){
+		if(tdchn_out(cal, y) != 0)
+			return (y, mo, d);
 		cd0 := chn_mstart(cal, y, mo) + d - 1;
 		(ry1, rm1, rd1) := civilfrom(cd0);
 		return (ry1, rm1, rd1);
@@ -13520,8 +13534,24 @@ tdi2c(cal: string, iy: int, im: int, id: int): (int, int, int)
 		return (hy0, hm0, hd0);
 	}
 	if(cal == "chinese" || cal == "dangi"){
-		(cy0, cm0, cd0) := chn_fromd(cal, jdn - 2440588);
-		return (cy0, cm0, cd0);
+		y0c := CHN_Y0;
+		n0c := CHN_N;
+		if(cal == "dangi"){
+			y0c = DAN_Y0;
+			n0c = DAN_N;
+		}
+		d0c := chn_ny(cal, y0c);
+		ylc := y0c + n0c - 1;
+		d1c := chn_ny(cal, ylc);
+		mkc := chn_mpy(cal, ylc);
+		for(kk := 1; kk <= mkc; kk++)
+			d1c += chn_mlen(cal, ylc, kk);
+		dcur := jdn - 2440588;
+		if(dcur >= d0c && dcur < d1c){
+			(cy0, cm0, cd0) := chn_fromd(cal, dcur);
+			return (cy0, cm0, cd0);
+		}
+		return (iy, im, id);
 	}
 	if(cal == "islamic-tbla"){
 		(y1, m1, d1) := islamicFrom(jdn + 1);
@@ -13538,8 +13568,11 @@ tdcaljdn(cal: string, y: int, m: int, d: int): int
 			hday = hday + hmonthlen(y, k);
 		return hday + d - 1 + 2440588;
 	}
-	if(cal == "chinese" || cal == "dangi")
+	if(cal == "chinese" || cal == "dangi"){
+		if(tdchn_out(cal, y) != 0)
+			return daysfrom(y, m, d) + 2440588;
 		return chn_mstart(cal, y, m) + d - 1 + 2440588;
+	}
 	if(cal == "ethiopic")
 		return ethjdn(y, m, d);
 	if(cal == "ethioaa")
@@ -13588,8 +13621,11 @@ tdcaldim(cal: string, y: int, m: int): int
 		return tdpdim(y, m);
 	if(cal == "hebrew")
 		return hmonthlen(y, m);
-	if(cal == "chinese" || cal == "dangi")
+	if(cal == "chinese" || cal == "dangi"){
+		if(tdchn_out(cal, y) != 0)
+			return tddim(y, m);
 		return chn_mlen(cal, y, m);
+	}
 	if(cal == "ethiopic" || cal == "ethioaa" || cal == "coptic"){
 		if(m == 13){
 			yy := y;
@@ -13714,7 +13750,12 @@ tdcaladdmonths(cal: string, y: int, m: int, d: int,
 {
 	ny: int;
 	nm: int;
-	if(cal == "chinese" || cal == "dangi"){
+	if((cal == "chinese" || cal == "dangi") &&
+	   tdchn_out(cal, y) != 0){
+		tot := y * 12 + (m - 1) + months;
+		ny = tfloor(tot, 12);
+		nm = tot - ny * 12 + 1;
+	}else if(cal == "chinese" || cal == "dangi"){
 		idx := chn_mcum(cal, y) + (m - 1) + months;
 		ny = CHN_Y0 + tdtrunc(real idx / 12.368);
 		if(ny < CHN_Y0) ny = CHN_Y0;
@@ -20974,6 +21015,134 @@ tdoffstr(v: JsRead->V): string
 	return "";
 }
 
+tdpmd_fromobj(x: JsRead->V, opts: JsRead->V): ref JsRead->Obj
+{
+	calp := tdcalinput(x);
+	if(calp == "")
+		calp = "iso8601";
+	hasera := 0;
+	haserayear := 0;
+	erastr := "";
+	erayear := 0;
+	dv := getprop(x, "day");
+	hasday := dv.tag != JsRead->VUNDEF;
+	d := 0;
+	if(hasday)
+		d = tdint(dv);
+	if(tdhascaleras(calp) != 0){
+		ev := getprop(x, "era");
+		if(ev.tag != JsRead->VUNDEF){
+			hasera = 1;
+			if(ev.tag == JsRead->VSTR)
+				erastr = ev.s;
+			else if(ev.tag == JsRead->VOBJ &&
+			   ev.o.nkind == OK_SYMBOL)
+				typethrow("era must be a string");
+			else
+				erastr = strval(toprim(curg, currr, ev,
+					"string"));
+		}
+		eyv := getprop(x, "eraYear");
+		if(eyv.tag != JsRead->VUNDEF){
+			haserayear = 1;
+			erayear = tdint(eyv);
+		}
+	}
+	mv := getprop(x, "month");
+	hasm := mv.tag != JsRead->VUNDEF;
+	m := 0;
+	if(hasm != 0)
+		m = tdint(mv);
+	mcv := getprop(x, "monthCode");
+	hasmc := mcv.tag != JsRead->VUNDEF;
+	mcstr := "";
+	if(hasmc != 0)
+		mcstr = tdmcodestr(mcv);
+	yv := getprop(x, "year");
+	hasy := yv.tag != JsRead->VUNDEF;
+	yval := 0;
+	if(hasy != 0)
+		yval = tdint(yv);
+	tdsetoverflow(opts);
+	(iyp, imp, idp) := tdpmdresolve(calp, hasy, yval,
+		hasera, erastr, haserayear, erayear, hasm, m,
+		hasmc, mcstr, hasday, d, tdreject);
+	o := tdnew(TD_PMD);
+	o.ty = iyp; o.tm = imp; o.td = idp;
+	o.boxed = calp;
+	return o;
+}
+
+tdpmd_todate_impl(o: ref JsRead->Obj, x: JsRead->V): JsRead->V
+{
+	cald9 := tdcalv(o);
+	(cyd9, cmd9, cdd9) := tdi2c(cald9, o.ty, o.tm, o.td);
+	mc9 := tdcmcode(cald9, cyd9, cmd9);
+	tmpd9 := ref JsRead->Obj;
+	tmpd9.nkind = OK_PLAIN;
+	setplain(tmpd9, "calendar", mkstr(cald9));
+	setplain(tmpd9, "day", mkint(cdd9));
+	setplain(tmpd9, "monthCode", mkstr(mc9));
+	if(tdhascaleras(cald9) != 0){
+		erv9 := getprop(x, "era");
+		if(erv9.tag != JsRead->VUNDEF){
+			if(erv9.tag == JsRead->VSTR)
+				setplain(tmpd9, "era", mkstr(erv9.s));
+			else if(erv9.tag == JsRead->VOBJ &&
+			   erv9.o.nkind == OK_SYMBOL)
+				typethrow("era must be a string");
+			else
+				setplain(tmpd9, "era", mkstr(strval(
+					toprim(curg, currr, erv9,
+					"string"))));
+		}
+		eyv9 := getprop(x, "eraYear");
+		if(eyv9.tag != JsRead->VUNDEF)
+			setplain(tmpd9, "eraYear", mkint(tdint(eyv9)));
+	}
+	yv9 := getprop(x, "year");
+	if(yv9.tag != JsRead->VUNDEF)
+		setplain(tmpd9, "year", mkint(tdint(yv9)));
+	oldrej9 := tdreject;
+	tdreject = 0;
+	dobj9 := tdasdate(mkobj(tmpd9));
+	tdreject = oldrej9;
+	dobj9.boxed = cald9;
+	return mkobj(dobj9);
+}
+
+tdwith_mcval(mcv: JsRead->V, cal: string, y: int,
+           hasmonth: int, mo0: int): (int, int)
+{
+	if(mcv.tag == JsRead->VUNDEF)
+		return (mo0, 0);
+	mcstr := tdmcodestr(mcv);
+	(mc, mcl) := tdmcodeparse(mcstr);
+	if(tdcalreal(cal) == 0 && cal != "hebrew" &&
+	   cal != "chinese" && cal != "dangi"){
+		if(mc < 1 || mc > 12 || mcl != 0)
+			errthrow(E_RANGE, "invalid monthCode");
+	}else
+		tdpmdmccheck(cal, mc, mcl);
+	mo := mo0;
+	mn: int;
+	if(cal == "hebrew" || cal == "chinese" || cal == "dangi"){
+		mn = tdpmdmonthnum(cal, y, mc, mcl);
+		if(mn == 0){
+			if(tdreject != 0)
+				errthrow(E_RANGE, "leap month does not exist");
+			mn = tdmissmonth(cal, y, mc);
+		}
+	}else
+		mn = mc;
+	if(hasmonth != 0){
+		if(mn != mo)
+			errthrow(E_RANGE, "month and monthCode conflict");
+	}else
+		mo = mn;
+	return (mo, 1);
+}
+
 tdzdtwithiso(o: ref JsRead->Obj, xv: JsRead->V, opts: JsRead->V): JsRead->V
 {
 	if(xv.tag != JsRead->VOBJ || xv.o.nkind == OK_SYMBOL ||
@@ -21487,6 +21656,380 @@ tdparse_md(s0: string): (int, int, int)
 	return (0, 0, 0);
 }
 
+tdpmdmccheck(cal: string, mc: int, mcl: int)
+{
+	if(mcl != 0){
+		if(cal == "hebrew"){
+			if(mc != 5)
+				errthrow(E_RANGE, "invalid monthCode");
+			return;
+		}
+		if(cal == "chinese" || cal == "dangi"){
+			if(mc < 1 || mc > 12)
+				errthrow(E_RANGE, "invalid monthCode");
+			return;
+		}
+		errthrow(E_RANGE, "invalid monthCode");
+	}
+	if(mc >= 1 && mc <= 12)
+		return;
+	if((cal == "coptic" || cal == "ethiopic" ||
+	   cal == "ethioaa") && mc == 13)
+		return;
+	errthrow(E_RANGE, "invalid monthCode");
+}
+
+tdpmdmonthnum(cal: string, cy: int, mc: int, mcl: int): int
+{
+	if(cal == "hebrew" || cal == "chinese" || cal == "dangi")
+		return tchnumof(cal, cy, mc, mcl);
+	return mc;
+}
+
+# latest (descending) or earliest (ascending) ISO date in the reference
+# window matching a monthCode/day in a real calendar
+tdpmdrefscan(cal: string, mc: int, mcl: int, day: int,
+             y0: int, y1: int, dir: int): (int, int, int, int)
+{
+	found := 0;
+	by := 0;
+	bm := 0;
+	bd := 0;
+	best := 0;
+	y := y0;
+	while(y != y1 + dir){
+		(cy0, a0, b0) := tdi2c(cal, y, 1, 1);
+		(cy1, a1, b1) := tdi2c(cal, y, 12, 31);
+		if(cy0 > cy1){
+			tmpc := cy0;
+			cy0 = cy1;
+			cy1 = tmpc;
+		}
+		if(cal == "chinese" || cal == "dangi"){
+			y0c := CHN_Y0;
+			n0c := CHN_N;
+			if(cal == "dangi"){
+				y0c = DAN_Y0;
+				n0c = DAN_N;
+			}
+			if(cy0 < y0c)
+				cy0 = y0c;
+			if(cy1 > y0c + n0c - 1)
+				cy1 = y0c + n0c - 1;
+		}
+		cy := cy0;
+		while(cy <= cy1){
+			mn := tdpmdmonthnum(cal, cy, mc, mcl);
+			if(mn > 0 && mn <= tdcalmonthsy(cal, cy) &&
+			   day <= tdcaldim(cal, cy, mn)){
+				(iy, im, id) := tdc2i(cal, cy, mn, day);
+				if(iy == y){
+					cdn := daysfrom(iy, im, id);
+					if(found == 0 ||
+					   (dir < 0 && cdn > best) ||
+					   (dir > 0 && cdn < best)){
+						found = 1;
+						best = cdn;
+						by = iy;
+						bm = im;
+						bd = id;
+					}
+				}
+			}
+			cy++;
+		}
+		y = y + dir;
+	}
+	return (by, bm, bd, found);
+}
+
+tdpmdmaxday(cal: string, mc: int, mcl: int): (int, int)
+{
+	(cy0, a0, b0) := tdi2c(cal, 1900, 1, 1);
+	(cy1, a1, b1) := tdi2c(cal, 2035, 12, 31);
+	if(cy0 > cy1){
+		tmpc := cy0;
+		cy0 = cy1;
+		cy1 = tmpc;
+	}
+	if(cal == "chinese" || cal == "dangi"){
+		y0c := CHN_Y0;
+		n0c := CHN_N;
+		if(cal == "dangi"){
+			y0c = DAN_Y0;
+			n0c = DAN_N;
+		}
+		if(cy0 < y0c)
+			cy0 = y0c;
+		if(cy1 > y0c + n0c - 1)
+			cy1 = y0c + n0c - 1;
+	}
+	maxd := 0;
+	anyv := 0;
+	cy := cy0;
+	while(cy <= cy1){
+		mn := tdpmdmonthnum(cal, cy, mc, mcl);
+		if(mn > 0 && mn <= tdcalmonthsy(cal, cy)){
+			dim := tdcaldim(cal, cy, mn);
+			if(dim > maxd)
+				maxd = dim;
+			anyv = 1;
+		}
+		cy++;
+	}
+	return (maxd, anyv);
+}
+
+tdpmdlookup(cal: string, mc: int, mcl: int, day0: int,
+            reject: int): (int, int, int)
+{
+	tdpmdmccheck(cal, mc, mcl);
+	day := day0;
+	maxd: int;
+	anyv: int;
+	(maxd, anyv) = tdpmdmaxday(cal, mc, mcl);
+	if(anyv == 0){
+		if(reject != 0 || mcl == 0)
+			errthrow(E_RANGE, "invalid month-day");
+		mcl = 0;
+		(maxd, anyv) = tdpmdmaxday(cal, mc, 0);
+		if(anyv == 0)
+			errthrow(E_RANGE, "invalid month-day");
+	}
+	if(day > maxd){
+		if(reject != 0)
+			errthrow(E_RANGE, "invalid month-day");
+		if(mcl != 0 && maxd < 30 &&
+		   (cal == "chinese" || cal == "dangi")){
+			mcl = 0;
+			(maxd, anyv) = tdpmdmaxday(cal, mc, 0);
+		}
+		if(day > maxd)
+			day = maxd;
+	}
+	(iy, im, id, found) := tdpmdrefscan(cal, mc, mcl, day,
+		1972, 1900, -1);
+	if(found == 0)
+		(iy, im, id, found) = tdpmdrefscan(cal, mc, mcl, day,
+			1973, 2035, 1);
+	if(found == 0)
+		errthrow(E_RANGE, "invalid month-day");
+	return (iy, im, id);
+}
+
+# Resolve already-converted month-day fields for a calendar.
+# Returns the stored ISO reference date (y,m,d).
+tdpmdresolve(cal: string, ypresent: int, yfield: int,
+             hasera: int, erastr: string, haserayear: int,
+             erayear: int, hasmonth: int, monthfld: int,
+             hasmc: int, mcstr: string, hasday: int,
+             dayfld: int, reject: int): (int, int, int)
+{
+	if(hasday == 0)
+		typethrow("day is required");
+	if(hasmonth == 0 && hasmc == 0)
+		typethrow("month or monthCode is required");
+	if(cal == "iso8601"){
+		mcnum := 0;
+		mcl := 0;
+		if(hasmc != 0){
+			(mcnum, mcl) = tdmcodeparse(mcstr);
+			if(mcl != 0 || mcnum < 1 || mcnum > 12)
+				errthrow(E_RANGE, "invalid monthCode");
+		}
+		month := 0;
+		if(hasmonth != 0){
+			if(monthfld < 1)
+				errthrow(E_RANGE, "invalid month");
+			month = monthfld;
+			if(hasmc != 0 && month != mcnum)
+				errthrow(E_RANGE,
+				  "month and monthCode conflict");
+		}else{
+			if(hasmc == 0)
+				typethrow("month is required");
+			month = mcnum;
+		}
+		if(dayfld < 1)
+			errthrow(E_RANGE, "invalid day");
+		day := dayfld;
+		if(month > 12){
+			if(reject != 0)
+				errthrow(E_RANGE, "invalid month");
+			month = 12;
+		}
+		ychk := 1972;
+		if(ypresent != 0)
+			ychk = yfield;
+		dim := tddim(ychk, month);
+		if(day > dim){
+			if(reject != 0)
+				errthrow(E_RANGE, "invalid month-day");
+			day = dim;
+		}
+		return (1972, month, day);
+	}
+	# Gregorian-like non-ISO calendars
+	if(cal == "gregory" || cal == "japanese" ||
+	   cal == "buddhist" || cal == "roc"){
+		havey := ypresent;
+		yiso := 0;
+		if(tdhascaleras(cal) != 0){
+			if(hasera != haserayear)
+				typethrow("era and eraYear must be paired");
+			if(hasera != 0){
+				if(tderaok(erastr, cal) == 0)
+					errthrow(E_RANGE, "invalid era");
+				eyiso := yv2iso(erastr, erayear, cal);
+				if(havey != 0){
+					yyo := tdyear2iso(yfield, cal);
+					if(yyo != eyiso)
+						errthrow(E_RANGE,
+						  "eraYear and year conflict");
+					yiso = yyo;
+				}else{
+					yiso = eyiso;
+					havey = 1;
+				}
+			}else if(havey != 0)
+				yiso = tdyear2iso(yfield, cal);
+		}else if(havey != 0)
+			yiso = tdyear2iso(yfield, cal);
+		if(hasmonth != 0 && havey == 0)
+			typethrow("year is required with month");
+		mcnum := 0;
+		mcl := 0;
+		if(hasmc != 0)
+			(mcnum, mcl) = tdmcodeparse(mcstr);
+		month := 0;
+		if(hasmc != 0){
+			if(mcl != 0 || mcnum < 1 || mcnum > 12)
+				errthrow(E_RANGE, "invalid monthCode");
+		}
+		if(hasmonth != 0){
+			month = monthfld;
+			if(hasmc != 0 && month != mcnum)
+				errthrow(E_RANGE,
+				  "month and monthCode conflict");
+		}else{
+			if(hasmc == 0)
+				typethrow("month is required");
+			month = mcnum;
+		}
+		if(hasmonth != 0 && month < 1)
+			errthrow(E_RANGE, "invalid month");
+		if(hasday != 0 && dayfld < 1)
+			errthrow(E_RANGE, "invalid day");
+		day := dayfld;
+		if(havey != 0){
+			if(yiso < -271821 || yiso > 275760)
+				errthrow(E_RANGE, "year out of range");
+			dim := tddim(yiso, month);
+			if(day > dim){
+				if(reject != 0)
+					errthrow(E_RANGE,
+					  "invalid month-day");
+				day = dim;
+			}
+		}else{
+			dim := tddim(1972, month);
+			if(day > dim){
+				if(reject != 0)
+					errthrow(E_RANGE,
+					  "invalid month-day");
+				day = dim;
+			}
+		}
+		return (1972, month, day);
+	}
+	havey := ypresent;
+	ycal := yfield;
+	if(tdhascaleras(cal) != 0){
+		if(hasera != haserayear)
+			typethrow("era and eraYear must be paired");
+		if(hasera != 0){
+			if(tderaok(erastr, cal) == 0)
+				errthrow(E_RANGE, "invalid era");
+			eycal := yv2iso(erastr, erayear, cal);
+			if(havey != 0){
+				if(tdyear2iso(yfield, cal) != eycal)
+					errthrow(E_RANGE,
+					  "eraYear and year conflict");
+			}else{
+				ycal = eycal;
+				havey = 1;
+			}
+		}
+	}
+	if(hasmonth != 0 && havey == 0)
+		typethrow("year is required with month");
+	if(hasday != 0 && dayfld < 1)
+		errthrow(E_RANGE, "invalid day");
+	if(hasmonth != 0 && monthfld < 1)
+		errthrow(E_RANGE, "invalid month");
+	if(havey != 0){
+		(ymin, a0, b0) := tdi2c(cal, -271821, 4, 19);
+		(ymax, a1, b1) := tdi2c(cal, 275760, 9, 13);
+		if(ycal < ymin - 1 || ycal > ymax + 1)
+			errthrow(E_RANGE, "year out of range");
+	}
+	mcnum := 0;
+	mcl := 0;
+	if(hasmc != 0){
+		(mcnum, mcl) = tdmcodeparse(mcstr);
+		tdpmdmccheck(cal, mcnum, mcl);
+	}
+	if(havey == 0){
+		# no year: monthCode is required and alone determines month
+		(iy, im, id) := tdpmdlookup(cal, mcnum, mcl, dayfld,
+			reject);
+		return (iy, im, id);
+	}
+	mn: int;
+	if(hasmonth != 0){
+		if(hasmc != 0){
+			expmn := tdpmdmonthnum(cal, ycal, mcnum, mcl);
+			if(expmn == 0){
+				if(reject != 0)
+					errthrow(E_RANGE,
+					  "invalid monthCode");
+				expmn = tdmissmonth(cal, ycal, mcnum);
+			}
+			if(expmn != monthfld)
+				errthrow(E_RANGE,
+				  "month and monthCode conflict");
+			mn = monthfld;
+		}else{
+			maxm := tdcalmonthsy(cal, ycal);
+			mn = monthfld;
+			if(mn > maxm){
+				if(reject != 0)
+					errthrow(E_RANGE,
+					  "invalid month");
+				mn = maxm;
+			}
+		}
+	}else{
+		mn = tdpmdmonthnum(cal, ycal, mcnum, mcl);
+		if(mn == 0){
+			if(reject != 0)
+				errthrow(E_RANGE, "invalid monthCode");
+			mn = tdmissmonth(cal, ycal, mcnum);
+		}
+	}
+	day := dayfld;
+	dim := tdcaldim(cal, ycal, mn);
+	if(day > dim){
+		if(reject != 0)
+			errthrow(E_RANGE, "invalid month-day");
+		day = dim;
+	}
+	mcres := tdcmcode(cal, ycal, mn);
+	(rmc, rmcl) := tdmcodeparse(mcres);
+	(iy, im, id) := tdpmdlookup(cal, rmc, rmcl, day, reject);
+	return (iy, im, id);
+}
+
 tdapmd2(v: JsRead->V): ref JsRead->Obj
 {
 	if(tdis(v, TD_PMD))
@@ -21567,8 +22110,6 @@ tdapmd2(v: JsRead->V): ref JsRead->Obj
 		(mo0, d0, ok0) := tdparse_md(v.s);
 		if(ok0 == 0)
 			errthrow(E_RANGE, "invalid month-day string");
-		o := tdnew(TD_PMD);
-		o.ty = 1972; o.tm = mo0; o.td = d0;
 		ccp := tdcalinput(v);
 		if(ccp != "" && ccp != "iso8601"){
 			scy := ss0;
@@ -21580,10 +22121,21 @@ tdapmd2(v: JsRead->V): ref JsRead->Obj
 				}
 			(yy1, mm1, dd1, oky1) := tdparse_date(scy);
 			if(oky1 == 0 || yy1 < -271821 ||
-			   yy1 > 275760)
+			   yy1 > 275760 || !tdvalid(yy1, mm1, dd1))
 				errthrow(E_RANGE,
 					"invalid month-day string");
+			(cy1, cm1, cd1) := tdi2c(ccp, yy1, mm1, dd1);
+			mc1 := tdcmcode(ccp, cy1, cm1);
+			(riy1, rim1, rid1) := tdpmdresolve(ccp,
+				0, 0, 0, "", 0, 0, 0, 0, 1, mc1,
+				1, cd1, 0);
+			o := tdnew(TD_PMD);
+			o.ty = riy1; o.tm = rim1; o.td = rid1;
+			o.boxed = ccp;
+			return o;
 		}
+		o := tdnew(TD_PMD);
+		o.ty = 1972; o.tm = mo0; o.td = d0;
 		if(ccp != "")
 			o.boxed = ccp;
 		return o;
@@ -21592,33 +22144,56 @@ tdapmd2(v: JsRead->V): ref JsRead->Obj
 		calp := tdcalinput(v);
 		if(calp == "")
 			calp = "iso8601";
-		mo := tdmonthcode(v);
-		mv := getprop(v, "month");
-		if(mv.tag != JsRead->VUNDEF){
-			if(mo > 0 && mo != tdint(mv))
-				errthrow(E_RANGE, "month and monthCode conflict");
-			mo = tdint(mv);
-		}
+		hasera := 0;
+		haserayear := 0;
+		erastr := "";
+		erayear := 0;
 		dv := getprop(v, "day");
-		if(dv.tag == JsRead->VUNDEF || mo <= 0)
-			typethrow("month and day are required");
-		d := tdint(dv);
-		ry := 1972;
-		yv := getprop(v, "year");
-		if(yv.tag != JsRead->VUNDEF)
-			ry = tdint(yv);
-		if(tdreject != 0){
-			if(!tdvalid(ry, mo, d))
-				errthrow(E_RANGE, "invalid month-day");
-		}else{
-			if(mo < 1) mo = 1;
-			if(mo > 12) mo = 12;
-			if(d < 1) d = 1;
-			dim := tddim(ry, mo);
-			if(d > dim) d = dim;
+		hasday := dv.tag != JsRead->VUNDEF;
+		d := 0;
+		if(hasday != 0)
+			d = tdint(dv);
+		if(tdhascaleras(calp) != 0){
+			ev := getprop(v, "era");
+			if(ev.tag != JsRead->VUNDEF){
+				hasera = 1;
+				if(ev.tag == JsRead->VSTR)
+					erastr = ev.s;
+				else if(ev.tag == JsRead->VOBJ &&
+				   ev.o.nkind == OK_SYMBOL)
+					typethrow("era must be a string");
+				else
+					erastr = strval(toprim(curg,
+						currr, ev, "string"));
+			}
+			eyv := getprop(v, "eraYear");
+			if(eyv.tag != JsRead->VUNDEF){
+				haserayear = 1;
+				erayear = tdint(eyv);
+			}
 		}
+		mv := getprop(v, "month");
+		hasm := mv.tag != JsRead->VUNDEF;
+		m := 0;
+		if(hasm != 0)
+			m = tdint(mv);
+		mcv := getprop(v, "monthCode");
+		hasmc := mcv.tag != JsRead->VUNDEF;
+		mcstr := "";
+		if(hasmc != 0)
+			mcstr = tdmcodestr(mcv);
+		yv := getprop(v, "year");
+		hasy := yv.tag != JsRead->VUNDEF;
+		yv0 := 0;
+		if(hasy != 0)
+			yv0 = tdint(yv);
+		rej0 := 0;
+		(iyp2, imp2, idp2) := tdpmdresolve(calp,
+			hasy, yv0, hasera, erastr, haserayear,
+			erayear, hasm, m, hasmc, mcstr, hasday, d,
+			rej0);
 		o := tdnew(TD_PMD);
-		o.ty = 1972; o.tm = mo; o.td = d;
+		o.ty = iyp2; o.tm = imp2; o.td = idp2;
 		o.boxed = calp;
 		return o;
 	}
@@ -22168,34 +22743,48 @@ tdasdate(v: JsRead->V): ref JsRead->Obj
 		if(yv.tag != JsRead->VUNDEF){
 			y = tdyear2iso(tdint(yv), cal0);
 			yhave = 1;
-			if(tdhascaleras(cal0) != 0){
-				eev := getprop(v, "era");
-				if(eev.tag == JsRead->VSTR &&
-				   tderaok(eev.s, cal0) == 0)
-					errthrow(E_RANGE, "invalid era");
-			}
-		}else{
-			if((cal0 == "chinese" || cal0 == "dangi") &&
-			   getprop(v, "era").tag != JsRead->VUNDEF)
-				typethrow("calendar does not support eras");
+		}
+		if(tdhascaleras(cal0) != 0){
 			ev := getprop(v, "era");
 			eyv := getprop(v, "eraYear");
-			if(cal0 == "iso8601")
-				typethrow("calendar does not support eras");
-			if(ev.tag == JsRead->VSTR && eyv.tag != JsRead->VUNDEF){
-				ey := tdint(eyv);
-				era := ev.s;
-				y = yv2iso(era, ey, cal0);
-			}else
-				typethrow("year and day are required");
+			hasera := ev.tag != JsRead->VUNDEF;
+			haseray := eyv.tag != JsRead->VUNDEF;
+			erastr := "";
+			eyint := 0;
+			if(hasera != 0){
+				if(ev.tag == JsRead->VSTR)
+					erastr = ev.s;
+				else if(ev.tag == JsRead->VOBJ &&
+				   ev.o.nkind == OK_SYMBOL)
+					typethrow("era must be a string");
+				else
+					erastr = strval(toprim(curg, currr,
+						ev, "string"));
+			}
+			if(haseray != 0)
+				eyint = tdint(eyv);
+			if(hasera != haseray)
+				typethrow("era and eraYear must be paired");
+			if(hasera != 0){
+				if(tderaok(erastr, cal0) == 0)
+					errthrow(E_RANGE, "invalid era");
+				eyiso := yv2iso(erastr, eyint, cal0);
+				if(yhave != 0){
+					if(y != eyiso)
+						errthrow(E_RANGE,
+						  "eraYear and year conflict");
+				}else{
+					y = eyiso;
+					yhave = 1;
+				}
+			}
 		}
-		if(dhave == 0)
+		if(dhave == 0 || yhave == 0)
 			typethrow("year and day are required");
 		mo := 0;
 		usedcode := 0;
-		if(mchave != 0 && (mcode > tdmaxmonth(cal0) ||
-		   (mcleap != 0 && tdleapcal(cal0) == 0)))
-			errthrow(E_RANGE, "invalid monthCode");
+		if(mchave != 0)
+			tdpmdmccheck(cal0, mcode, mcleap);
 		if(mhave != 0)
 			mo = mo0;
 		else{
@@ -36159,8 +36748,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					if(hmo != 0 && mcx != mov)
 						errthrow(E_RANGE,
 						  "month and monthCode conflict");
-					if(mcx < 1 || mcx > 12 ||
-					   (mlp != 0 && mcx != 2))
+					if(mcx < 1 || mcx > 12 || mlp != 0)
 						errthrow(E_RANGE,
 						  "invalid monthCode");
 					tmo = mcx;
@@ -36261,13 +36849,14 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				typethrow("calendar does not support eras");
 			if(ecv.tag == JsRead->VSTR && ecy.tag != JsRead->VUNDEF)
 				y = tderatocal(ecv.s, tdint(ecy), calp);
-			v = getprop(x, "month"); if(v.tag != JsRead->VUNDEF) mo = tdint(v);
-			else if(tdmonthcode(x) > 0) mo = tdcodeof(calp, y, x);
-			if(getprop(x, "month").tag != JsRead->VUNDEF &&
-			   tdmonthcode(x) > 0 && tdcodeof(calp, y, x) != mo)
-				errthrow(E_RANGE, "month and monthCode conflict");
-			if(getprop(x, "month").tag == JsRead->VUNDEF &&
-			   tdmonthcode(x) <= 0 && y != oy &&
+			v = getprop(x, "month");
+			hasmvp := v.tag != JsRead->VUNDEF;
+			if(hasmvp != 0) mo = tdint(v);
+			mcvp := getprop(x, "monthCode");
+			(nmop, hasmcp) := tdwith_mcval(mcvp, calp, y,
+				hasmvp, mo);
+			mo = nmop;
+			if(hasmvp == 0 && hasmcp == 0 && y != oy &&
 			   (calp == "hebrew" || calp == "chinese" ||
 			    calp == "dangi")){
 				nm := tchnumof(calp, y, oreg, oisl);
@@ -36592,16 +37181,16 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					typethrow("calendar does not support eras");
 				if(ezv.tag == JsRead->VSTR && ezy.tag != JsRead->VUNDEF)
 					lo.ty = tderatocal(ezv.s, tdint(ezy), calz);
-				if(tdmonthcode(x) > 0)
+				mcvz := getprop(x, "monthCode");
+				if(mcvz.tag != JsRead->VUNDEF)
 					anyz = 1;
-				v = getprop(x, "month"); if(v.tag != JsRead->VUNDEF){ anyz = 1; lo.tm = tdint(v); }
-				else if(tdmonthcode(x) > 0) lo.tm = tdcodeof(calz, lo.ty, x);
-				if(getprop(x, "month").tag != JsRead->VUNDEF &&
-				   tdmonthcode(x) > 0 &&
-				   tdcodeof(calz, lo.ty, x) != lo.tm)
-					errthrow(E_RANGE, "month and monthCode conflict");
-				if(getprop(x, "month").tag ==
-				   JsRead->VUNDEF && tdmonthcode(x) <= 0 &&
+				v = getprop(x, "month");
+				hasmvz := v.tag != JsRead->VUNDEF;
+				if(hasmvz != 0){ anyz = 1; lo.tm = tdint(v); }
+				(nmoz, hasmcz) := tdwith_mcval(mcvz, calz,
+					lo.ty, hasmvz, lo.tm);
+				lo.tm = nmoz;
+				if(hasmvz == 0 && hasmcz == 0 &&
 				   lo.ty != oyz && (calz == "hebrew" ||
 				   calz == "chinese" || calz == "dangi")){
 					nmz := tchnumof(calz, lo.ty,
@@ -37289,6 +37878,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				cc := tdcalinput(x);
 				if(cc != "" && cc != "iso8601"){
 					hasyear := 0;
+					yy2 := 0; mo3 := 0; dd3 := 0;
 					ss2 := tdstripannot(x.s);
 					for(si2 := 0; si2 < len ss2; si2++)
 						if(ss2[si2] == 'T' ||
@@ -37297,19 +37887,31 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 							ss2 = ss2[0:si2];
 							break;
 						}
-					(yy2, mo3, dd3, oky2) :=
+					(yy3, mo4, dd4, oky2) :=
 						tdparse_date(ss2);
 					if(oky2 != 0){
 						hasyear = 1;
-						if(yy2 < -271821 ||
-						   yy2 > 275760 ||
-						   !tdvalid(yy2, mo3, dd3))
+						yy2 = yy3; mo3 = mo4; dd3 = dd4;
+						if(yy3 < -271821 ||
+						   yy3 > 275760 ||
+						   !tdvalid(yy3, mo4, dd4))
 							errthrow(E_RANGE,
 							  "invalid month-day");
 					}
 					if(hasyear == 0)
 						errthrow(E_RANGE,
 						  "non-ISO month-day string needs a year");
+					(cy0, cm0, cd0) := tdi2c(cc, yy2,
+						mo3, dd3);
+					mc0 := tdcmcode(cc, cy0, cm0);
+					(riy, rim, rid) := tdpmdresolve(cc,
+						0, 0, 0, "", 0, 0, 0, 0, 1,
+						mc0, 1, cd0, 0);
+					tdsetoverflow(argat(argv, 1));
+					o := tdnew(TD_PMD);
+					o.ty = riy; o.tm = rim; o.td = rid;
+					o.boxed = cc;
+					return mkobj(o);
 				}
 				tdsetoverflow(argat(argv, 1));
 				o := tdnew(TD_PMD);
@@ -37319,69 +37921,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				return mkobj(o);
 			}
 			if(x.tag == JsRead->VOBJ){
-				calp := tdcalinput(x);
-				if(calp == "")
-					calp = "iso8601";
-				dv := getprop(x, "day");
-				hasday := dv.tag != JsRead->VUNDEF;
-				d := 0;
-				if(hasday)
-					d = tdint(dv);
-				mv := getprop(x, "month");
-				hasm := mv.tag != JsRead->VUNDEF;
-				m := 0;
-				if(hasm)
-					m = tdint(mv);
-				(mcv, hasmc, mcl) := tdmonthcodefull(x, 1);
-				if(hasm != 0 && m < 1)
-					errthrow(E_RANGE, "invalid month");
-				if(hasday != 0 && d < 1)
-					errthrow(E_RANGE, "invalid day");
-				yv := getprop(x, "year");
-				ry := 1972;
-				if(yv.tag != JsRead->VUNDEF)
-					ry = tdint(yv);
-				tdsetoverflow(argat(argv, 1));
-				if(hasday == 0 || (hasmc == 0 && hasm == 0))
-					typethrow("month and day are required");
-				if(hasmc != 0 &&
-				   (mcv < 1 || mcv > tdmaxmonth(calp) ||
-				    (mcl != 0 && tdleapcal(calp) == 0)))
-					errthrow(E_RANGE, "invalid monthCode");
-				if(hasmc != 0 && hasm != 0 && mcv != m)
-					errthrow(E_RANGE,
-						"month and monthCode conflict");
-				mo := m;
-				if(hasmc != 0)
-					mo = mcv;
-				if(hasday == 0 || mo <= 0)
-					typethrow("month and day are required");
-				if(calp != "iso8601" && calp != "gregory" &&
-				   calp != "japanese" && calp != "buddhist" &&
-				   calp != "roc"){
-					(rf, rm, rd, rok) := tdpmdref(calp, x, mo,
-						d, 1 - tdreject);
-					if(rok == 0)
-						errthrow(E_RANGE, "invalid month-day");
-					o := tdnew(TD_PMD);
-					o.ty = rf; o.tm = rm; o.td = rd;
-					o.boxed = calp;
-					return mkobj(o);
-				}
-				if(tdreject != 0){
-					if(!tdvalid(ry, mo, d))
-						errthrow(E_RANGE, "invalid month-day");
-				}else{
-					if(mo < 1) mo = 1;
-					if(mo > tdmaxmonth(calp))
-						mo = tdmaxmonth(calp);
-					if(d < 1) d = 1;
-					dim := tddim(ry, mo);
-					if(d > dim) d = dim;
-				}
-				o := tdnew(TD_PMD);
-				o.ty = 1972; o.tm = mo; o.td = d;
-				o.boxed = calp;
+				o := tdpmd_fromobj(x, argat(argv, 1));
 				return mkobj(o);
 			}
 			typethrow("cannot convert to PlainMonthDay");
@@ -37403,8 +37943,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				hw = 1;
 			}
 			mvw0 := getprop(x, "month");
+			hasmonthw := mvw0.tag != JsRead->VUNDEF;
 			mmw0 := 0;
-			if(mvw0.tag != JsRead->VUNDEF)
+			if(hasmonthw != 0)
 				mmw0 = tdint(mvw0);
 			mcvw0 := getprop(x, "monthCode");
 			mcstrw0 := "";
@@ -37429,18 +37970,21 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			   opts9.tag != JsRead->VFUNC)
 				typethrow("options must be an object");
 			tdsetoverflow(opts9);
-			if(hw == 0 && mmw0 == 0 && mchavew0 == 0 &&
+			if(hw == 0 && hasmonthw == 0 && mchavew0 == 0 &&
 			   ywv0.tag == JsRead->VUNDEF)
 				typethrow("at least one property must be provided");
+			calpw := tdcalv(recv.o);
+			if(calpw != "iso8601" && hasmonthw != 0 &&
+			   ywv0.tag == JsRead->VUNDEF)
+				typethrow("year is required with month");
 			mcw0 := -1;
 			mclw0 := 0;
 			if(mchavew0 != 0)
 				(mcw0, mclw0) = tdmcodeparse(mcstrw0);
 			# a month and monthCode that disagree are rejected after
 			# the options have been read
-			if(mcw0 > 0 && mmw0 != 0 && mcw0 != mmw0)
+			if(mcw0 > 0 && hasmonthw != 0 && mcw0 != mmw0)
 				errthrow(E_RANGE, "month and monthCode conflict");
-			calpw := tdcalv(recv.o);
 			# a monthCode must be valid for the calendar
 			if(mcw0 > 0 && (mcw0 > tdmaxmonth(calpw) ||
 			   (mclw0 != 0 && tdleapcal(calpw) == 0)))
@@ -37495,18 +38039,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			x := argat(argv, 0);
 			if(x.tag != JsRead->VOBJ && x.tag != JsRead->VFUNC)
 				typethrow("item must be an object");
-			yv := getprop(x, "year");
-			if(yv.tag == JsRead->VUNDEF)
-				typethrow("year is required");
-			y := tdint(yv);
-			# ToTemporalDate applies overflow constrain to the reference
-			# date, so 02-29 lands on 02-28 in a common year
-			(_y9, cmo9, cd9) := tdclampdate(y, recv.o.tm, recv.o.td);
-			dyd := daysfrom(_y9, cmo9, cd9);
-			if(dyd < daysfrom(-271821, 4, 19) ||
-			   dyd > daysfrom(275760, 9, 13))
-				errthrow(E_RANGE, "date out of range");
-			return tdmkdate(_y9, cmo9, cd9);
+			return tdpmd_todate_impl(recv.o, x);
 		}
 		if(id == N_TD_WITHCAL){
 			if(recv.tag != JsRead->VOBJ || recv.o.cls < TD_PDATE ||
@@ -38185,7 +38718,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			(psec, poff) := tzutc(ptz, lsecp);
 			pnsec := lnsecp;
 			tdvalidsec(psec);
-			return tdzdt_new(psec, pnsec, ptz);
+			pzv0 := tdzdt_new(psec, pnsec, ptz);
+			pzv0.o.boxed = tdcalv(recv.o);
+			return pzv0;
 		}
 		if(id == N_TD_PDT_TOZDT){
 			tdobjopts(argat(argv, 1));
@@ -38217,7 +38752,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			tdvalidsec(qsec);
 			if(qsec == big 8640000000000 && qnsec != 0)
 				errthrow(E_RANGE, "instant out of range");
-			return tdzdt_new(qsec, qnsec, qtz);
+			qzv0 := tdzdt_new(qsec, qnsec, qtz);
+			qzv0.o.boxed = tdcalv(recv.o);
+			return qzv0;
 		}
 		if(id == N_TD_PDATE_ADD || id == N_TD_PDATE_SUB){
 			if(recv.tag != JsRead->VOBJ || recv.o.cls != TD_PDATE)
@@ -38310,8 +38847,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					if(hmo != 0 && mcx != mov)
 						errthrow(E_RANGE,
 						  "month and monthCode conflict");
-					if(mcx < 1 || mcx > 12 ||
-					   (mlp != 0 && mcx != 2))
+					if(mcx < 1 || mcx > 12 || mlp != 0)
 						errthrow(E_RANGE,
 						  "invalid monthCode");
 					fmo = mcx;
@@ -38363,14 +38899,14 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(ewv.tag == JsRead->VSTR && eyw.tag != JsRead->VUNDEF)
 				y = tderatocal(ewv.s, tdint(eyw), calw);
 			mv := getprop(x, "month");
-			if(mv.tag != JsRead->VUNDEF)
+			hasmvw := mv.tag != JsRead->VUNDEF;
+			if(hasmvw != 0)
 				mo = tdint(mv);
-			else if(tdmonthcode(x) > 0)
-				mo = tdcodeof(calw, y, x);
-			if(mv.tag != JsRead->VUNDEF && tdmonthcode(x) > 0 &&
-			   tdcodeof(calw, y, x) != mo)
-				errthrow(E_RANGE, "month and monthCode conflict");
-			if(mv.tag == JsRead->VUNDEF && tdmonthcode(x) <= 0 &&
+			mcvw := getprop(x, "monthCode");
+			(nmow, hasmcw) := tdwith_mcval(mcvw, calw, y,
+				hasmvw, mo);
+			mo = nmow;
+			if(hasmvw == 0 && hasmcw == 0 &&
 			   y != oy && (calw == "hebrew" ||
 			   calw == "chinese" || calw == "dangi")){
 				nm := tchnumof(calw, y, oreg, oisl);
@@ -38923,13 +39459,13 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					fdigits, hasf, izone, izonegiven));
 			if(o.cls == TD_PYM){
 				out2 := tdyearstr(o.ty) + "-" + tdpad(o.tm, 2);
-				if(showcal)
+				if(showcal || caln != "iso8601")
 					out2 += "-" + tdpad(o.td, 2);
 				return mkstr(out2 + suffix);
 			}
 			if(o.cls == TD_PMD){
 				outp := tdpad(o.tm, 2) + "-" + tdpad(o.td, 2);
-				if(showcal)
+				if(showcal || caln != "iso8601")
 					outp = tdyearstr(o.ty) + "-" + outp;
 				return mkstr(outp + suffix);
 			}
@@ -61617,12 +62153,12 @@ init(nil: ref Draw->Context, argv: list of string)
 	amblist = nil;
 	for(ni := 0; ni < len natlen; ni++)
 		natlen[ni] = -1;
-	chn_year = array[] of {-25537, -25153, -24799, -24444, -24061, -23707, -23352, -22968, -22614, -22259, -21875, -21521, -21137, -20783, -20429, -20045, -19691, -19336, -18952, -18597, -18213, -17859, -17505, -17121, -16767, -16413, -16028, -15674, -15319, -14935, -14581, -14198, -13844, -13489, -13105, -12750, -12396, -12012, -11658, -11274, -10920, -10566, -10182, -9827, -9473, -9088, -8734, -8380, -7996, -7642, -7258, -6904, -6549, -6165, -5811, -5456, -5072, -4718, -4335, -3980, -3626, -3242, -2887, -2533, -2149, -1794, -1441, -1057, -702, -318, 36, 391, 775, 1129, 1483, 1867, 2221, 2605, 2959, 3314, 3698, 4053, 4407, 4791, 5145, 5529, 5883, 6237, 6621, 6976, 7331, 7715, 8069, 8423, 8806, 9161, 9545, 9899, 10254, 10638, 10992, 11346, 11730, 12084, 12439, 12823, 13177, 13562, 13916, 14270, 14654, 15008, 15362, 15746, 16101, 16485, 16839, 17194, 17578, 17932, 18286, 18670, 19024, 19379, 19763, 20117, 20501, 20855, 21209, 21593, 21948, 22302, 22686, 23041, 23425, 23779, 24133, 24517, 24871, 25225, 25609, 25964, 26319, 26703, 27057, 27441, 27795, 28149, 28533, 28887, 29242, 29626, 29981, 30365, 30719, 31073, 31456, 31811, 32165, 32549, 32904, 33258, 33642, 33996, 34380, 34734, 35089, 35473, 35827, 36182, 36566, 36920, 37304, 37658, 38012, 38396, 38751, 39105, 39489, 39844, 40198, 40582, 40936, 41320, 41674, 42029, 42413, 42767, 43122, 43505, 43859, 44243, 44597, 44952, 45336, 45691, 46045, 46429, 46783, 47137};
-	chn_leap = array[] of {8, 0, 0, 5, 0, 0, 4, 0, 0, 2, 0, 6, 0, 0, 5, 0, 0, 2, 0, 7, 0, 0, 5, 0, 0, 4, 0, 0, 2, 0, 6, 0, 0, 5, 0, 0, 3, 0, 7, 0, 0, 6, 0, 0, 4, 0, 0, 2, 0, 7, 0, 0, 5, 0, 0, 3, 0, 8, 0, 0, 6, 0, 0, 4, 0, 0, 3, 0, 7, 0, 0, 5, 0, 0, 4, 0, 8, 0, 0, 6, 0, 0, 4, 0, 10, 0, 0, 6, 0, 0, 5, 0, 0, 3, 0, 8, 0, 0, 5, 0, 0, 4, 0, 0, 2, 0, 7, 0, 0, 5, 0, 0, 4, 0, 9, 0, 0, 6, 0, 0, 4, 0, 0, 2, 0, 6, 0, 0, 5, 0, 0, 3, 0, 11, 0, 0, 6, 0, 0, 5, 0, 0, 2, 0, 7, 0, 0, 5, 0, 0, 3, 0, 8, 0, 0, 6, 0, 0, 4, 0, 0, 3, 0, 7, 0, 0, 5, 0, 0, 4, 0, 8, 0, 0, 6, 0, 0, 4, 0, 0, 3, 0, 7, 0, 0, 5, 0, 0, 4, 0, 8, 0, 0, 6, 0, 0, 4, 0, 0, 2};
-	chn_len = array[] of {29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 0, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 0, 29, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 0, 30, 30, 29, 30, 30, 29, 29, 30, 29, 30, 29, 30, 0, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 0, 30, 29, 29, 30, 30, 29, 30, 29, 30, 30, 29, 30, 0, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 0, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 0, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 29, 30, 0, 30, 30, 29, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 29, 0, 30, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 0, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 0, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 30, 0, 30, 29, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 0, 30, 29, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 0, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 29, 0, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 0, 30, 29, 29, 30, 29, 30, 29, 30, 29, 30, 30, 30, 0, 29, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 30, 0, 29, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 0, 30, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 0, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 30, 29, 30, 0, 29, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 0, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 30, 29, 0, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 29, 30, 0, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 0, 30, 30, 29, 30, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 30, 0, 29, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 0, 30, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 30, 29, 30, 0, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 0, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 0, 30, 29, 30, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 29, 30, 29, 30, 29, 0, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 30, 0, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 29, 30, 30, 29, 30, 30, 29, 30, 29, 0, 30, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 0, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 0, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 29, 30, 30, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 0, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 0, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 0, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 29, 0, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 0, 29, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 0, 30, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 30, 29, 30, 30, 29, 29, 30, 29, 30, 29, 30, 0, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 0, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 0, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 29, 30, 0, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 0, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 29, 30, 0, 30, 30, 29, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 29, 0, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 0, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 0, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 30, 0, 30, 29, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 0, 30, 29, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 0, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 29, 0, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 0, 30, 29, 29, 30, 29, 30, 29, 30, 29, 30, 30, 30, 0, 29, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 30, 0, 29, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 0, 29, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 0, 29, 30, 30, 29, 30, 29, 30, 30, 29, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 30, 29, 29, 0, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 0, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 30, 29, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 30, 29, 0, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 29, 0, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 0, 30, 30, 29, 30, 30, 29, 30, 29, 29, 30, 29, 30, 0, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 0, 30, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 30, 29, 30, 0, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 0, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 0, 30, 29, 30, 30, 29, 30, 29, 29, 30, 29, 30, 29, 0, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 0, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 30, 30, 29, 30, 29, 0, 30, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 0, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 0, 30, 29, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 0, 29, 30, 30, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 0, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 0, 29, 30, 29, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 29, 0, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 30, 29, 0, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 0, 30, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 29, 30, 30, 0, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 0, 29, 30, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 0, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 29, 30, 0, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 0, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 29, 30, 0, 30, 30, 29, 30, 29, 30, 29, 30, 29, 29, 30, 29, 0, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 29, 30, 30, 29, 30, 29, 0, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 0, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 30, 0, 30, 29, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 0, 30, 29, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 0, 30, 29, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 29, 30, 29, 0, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 0, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 30, 30, 0, 29, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 30, 0, 29, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 0, 29, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 0, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 0, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 30, 30, 29, 0, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 30, 29, 0, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 30, 29, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 29, 0, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 0, 30, 30, 29, 30, 30, 29, 30, 29, 29, 30, 29, 30, 0, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 0, 30, 29, 30, 29, 29, 30, 30, 29, 30, 30, 29, 30, 0, 29, 30, 29, 30, 29, 29, 30, 29, 30, 30, 30, 29, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 0, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 0, 30, 29, 30, 30, 29, 30, 29, 29, 30, 29, 30, 29, 0, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 0, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 29, 0, 30, 29, 30, 29, 29, 30, 29, 30, 30, 30, 29, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 0, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 0, 30, 29, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 30, 29, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 0, 29, 30, 30, 30, 29, 29, 30, 29, 30, 29, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 0, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 0, 29, 30, 29, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 29, 0, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 0, 29, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 30, 29, 30, 30, 29, 30, 29, 29, 29, 30, 29, 30, 30, 29, 0, 30, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 29, 30, 29, 0, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 0, 29, 30, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 0, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 0, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 30, 29, 30, 30, 29, 30, 29, 29, 29, 30, 29, 30, 30, 29, 30, 0, 30, 30, 29, 30, 29, 29, 29, 30, 29, 30, 29, 30, 0, 30, 30, 29, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30};
-	dan_year = array[] of {-25537, -25153, -24799, -24444, -24061, -23707, -23352, -22968, -22614, -22259, -21875, -21521, -21137, -20783, -20429, -20045, -19690, -19336, -18952, -18597, -18213, -17859, -17505, -17121, -16767, -16413, -16028, -15674, -15319, -14935, -14581, -14198, -13844, -13489, -13105, -12750, -12396, -12012, -11658, -11274, -10920, -10566, -10182, -9827, -9472, -9088, -8734, -8380, -7996, -7642, -7258, -6904, -6549, -6165, -5810, -5456, -5072, -4718, -4334, -3980, -3626, -3242, -2887, -2533, -2149, -1794, -1440, -1057, -702, -318, 36, 391, 775, 1129, 1483, 1867, 2221, 2605, 2959, 3314, 3698, 4053, 4407, 4791, 5145, 5529, 5883, 6237, 6622, 6976, 7331, 7715, 8069, 8423, 8806, 9161, 9545, 9900, 10254, 10638, 10992, 11346, 11730, 12084, 12439, 12823, 13177, 13562, 13916, 14270, 14654, 15008, 15362, 15746, 16101, 16485, 16839, 17194, 17578, 17932, 18286, 18670, 19024, 19379, 19763, 20117, 20501, 20856, 21210, 21593, 21948, 22302, 22686, 23041, 23425, 23779, 24133, 24517, 24871, 25225, 25609, 25964, 26319, 26703, 27057, 27441, 27795, 28149, 28533, 28887};
-	dan_leap = array[] of {8, 0, 0, 5, 0, 0, 4, 0, 0, 2, 0, 6, 0, 0, 5, 0, 0, 2, 0, 7, 0, 0, 5, 0, 0, 4, 0, 0, 2, 0, 6, 0, 0, 5, 0, 0, 3, 0, 7, 0, 0, 6, 0, 0, 4, 0, 0, 2, 0, 7, 0, 0, 5, 0, 0, 3, 0, 8, 0, 0, 6, 0, 0, 4, 0, 0, 3, 0, 7, 0, 0, 5, 0, 0, 4, 0, 8, 0, 0, 6, 0, 0, 4, 0, 10, 0, 0, 6, 0, 0, 5, 0, 0, 3, 0, 8, 0, 0, 5, 0, 0, 4, 0, 0, 2, 0, 7, 0, 0, 5, 0, 0, 3, 0, 9, 0, 0, 5, 0, 0, 4, 0, 0, 2, 0, 6, 0, 0, 5, 0, 0, 3, 0, 11, 0, 0, 6, 0, 0, 5, 0, 0, 2, 0, 7, 0, 0, 5, 0, 0};
-	dan_len = array[] of {29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 0, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 0, 29, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 0, 30, 30, 29, 30, 30, 29, 29, 30, 29, 30, 29, 30, 0, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 0, 30, 29, 29, 30, 30, 29, 30, 29, 30, 30, 29, 30, 0, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 0, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 0, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 29, 30, 0, 30, 30, 29, 30, 30, 29, 29, 30, 29, 30, 29, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 30, 0, 29, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 0, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 30, 0, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 30, 0, 30, 29, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 0, 30, 29, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 29, 30, 0, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 29, 0, 30, 29, 30, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 0, 30, 29, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 0, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 30, 0, 29, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 29, 0, 30, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 0, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 0, 29, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 0, 30, 29, 29, 30, 29, 30, 29, 30, 29, 30, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 30, 29, 0, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 29, 30, 0, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 0, 30, 30, 29, 30, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 29, 30, 0, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 0, 29, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 30, 29, 30, 0, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 0, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 0, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 29, 30, 29, 30, 29, 0, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 30, 0, 29, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 29, 30, 30, 29, 30, 30, 29, 30, 30, 0, 29, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 0, 30, 29, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 0, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 0, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 0, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 0, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 29, 0, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 0, 29, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 30, 0, 29, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 30, 29, 30, 30, 29, 29, 30, 29, 30, 29, 30, 0, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 0, 30, 29, 29, 30, 30, 29, 30, 29, 30, 30, 29, 30, 0, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 0, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 30, 29, 0, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 29, 30, 0, 30, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 29, 0, 30, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 0, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 0, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 30, 0, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 0, 30, 29, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 0, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 29, 0, 30, 29, 30, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 0, 30, 29, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 0, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 30, 0, 29, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 0, 29, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 0, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 30, 29, 30, 0, 29, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 0, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 30, 29, 0, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 29, 0, 30, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 0, 30, 30, 29, 30, 30, 29, 30, 29, 29, 30, 29, 30, 0, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 29, 0, 30, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 30, 29, 30, 0, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 0, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 0, 30, 29, 30, 30, 29, 30, 29, 29, 30, 29, 30, 29, 0, 30, 29, 30, 30, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 30, 0, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 30, 30, 29, 30, 29, 0, 30, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 0, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 0, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 0, 30, 29, 30, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 0, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 0, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 29, 0, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 0, 29, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 30, 0, 29, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 30, 29, 30, 30, 29, 29, 30, 29, 29, 30, 30, 0, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 0, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 0, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 0, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 0, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 29, 30, 0, 30, 30, 29, 30, 29, 30, 29, 30, 29, 29, 30, 29, 0, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 0, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 0, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 30, 0, 30, 29, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 0, 30, 29, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 0, 30, 29, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 29, 0, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 0};
+	chn_year = array[] of {-25537, -25153, -24799, -24444, -24061, -23707, -23352, -22968, -22614, -22259, -21875, -21521, -21137, -20783, -20429, -20045, -19691, -19336, -18952, -18597, -18213, -17859, -17505, -17121, -16767, -16413, -16028, -15674, -15319, -14935, -14581, -14198, -13844, -13489, -13105, -12750, -12396, -12012, -11658, -11274, -10920, -10566, -10182, -9827, -9473, -9088, -8734, -8380, -7996, -7642, -7258, -6904, -6549, -6165, -5811, -5456, -5072, -4718, -4335, -3980, -3626, -3242, -2887, -2533, -2149, -1794, -1441, -1057, -702, -318, 36, 391, 775, 1129, 1483, 1867, 2221, 2605, 2959, 3314, 3698, 4053, 4407, 4791, 5145, 5529, 5883, 6237, 6621, 6976, 7331, 7715, 8069, 8423, 8806, 9161, 9545, 9899, 10254, 10638, 10992, 11346, 11730, 12084, 12439, 12823, 13177, 13562, 13916, 14270, 14654, 15008, 15362, 15746, 16101, 16485, 16839, 17194, 17578, 17932, 18286, 18670, 19024, 19379, 19763, 20117, 20501, 20855, 21209, 21593, 21948, 22302, 22686, 23041, 23425, 23779, 24133, 24517, 24871, 25225, 25609, 25964, 26319, 26703, 27057, 27441, 27795, 28149, 28533, 28887, 29242, 29626, 29981, 30365, 30719, 31073, 31456, 31811, 32165, 32549, 32904, 33258, 33642, 33996, 34380, 34734, 35089, 35473, 35827, 36182, 36566, 36920, 37304, 37658, 38012, 38396, 38751, 39105, 39489, 39844, 40198, 40582, 40936, 41320, 41674, 42029, 42413, 42767, 43122, 43505, 43859, 44243, 44597, 44952, 45336, 45691, 46045, 46429, 46783, 47137, 47521};
+	chn_leap = array[] of {8, 0, 0, 5, 0, 0, 4, 0, 0, 2, 0, 6, 0, 0, 5, 0, 0, 2, 0, 7, 0, 0, 5, 0, 0, 4, 0, 0, 2, 0, 6, 0, 0, 5, 0, 0, 3, 0, 7, 0, 0, 6, 0, 0, 4, 0, 0, 2, 0, 7, 0, 0, 5, 0, 0, 3, 0, 8, 0, 0, 6, 0, 0, 4, 0, 0, 3, 0, 7, 0, 0, 5, 0, 0, 4, 0, 8, 0, 0, 6, 0, 0, 4, 0, 10, 0, 0, 6, 0, 0, 5, 0, 0, 3, 0, 8, 0, 0, 5, 0, 0, 4, 0, 0, 2, 0, 7, 0, 0, 5, 0, 0, 4, 0, 9, 0, 0, 6, 0, 0, 4, 0, 0, 2, 0, 6, 0, 0, 5, 0, 0, 3, 0, 11, 0, 0, 6, 0, 0, 5, 0, 0, 2, 0, 7, 0, 0, 5, 0, 0, 3, 0, 8, 0, 0, 6, 0, 0, 4, 0, 0, 3, 0, 7, 0, 0, 5, 0, 0, 4, 0, 8, 0, 0, 6, 0, 0, 4, 0, 0, 3, 0, 7, 0, 0, 5, 0, 0, 4, 0, 8, 0, 0, 6, 0, 0, 4, 0, 0, 2, 0};
+	chn_len = array[] of {29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 0, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 0, 29, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 0, 30, 30, 29, 30, 30, 29, 29, 30, 29, 30, 29, 30, 0, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 0, 30, 29, 29, 30, 30, 29, 30, 29, 30, 30, 29, 30, 0, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 0, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 0, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 29, 30, 0, 30, 30, 29, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 29, 0, 30, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 0, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 0, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 30, 0, 30, 29, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 0, 30, 29, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 0, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 29, 0, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 0, 30, 29, 29, 30, 29, 30, 29, 30, 29, 30, 30, 30, 0, 29, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 30, 0, 29, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 0, 30, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 0, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 30, 29, 30, 0, 29, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 0, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 30, 29, 0, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 29, 30, 0, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 0, 30, 30, 29, 30, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 30, 0, 29, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 0, 30, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 30, 29, 30, 0, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 0, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 0, 30, 29, 30, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 29, 30, 29, 30, 29, 0, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 30, 0, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 29, 30, 30, 29, 30, 30, 29, 30, 29, 0, 30, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 0, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 0, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 29, 30, 30, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 0, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 0, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 0, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 29, 0, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 0, 29, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 0, 30, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 30, 29, 30, 30, 29, 29, 30, 29, 30, 29, 30, 0, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 0, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 0, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 29, 30, 0, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 0, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 29, 30, 0, 30, 30, 29, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 29, 0, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 0, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 0, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 30, 0, 30, 29, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 0, 30, 29, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 0, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 29, 0, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 0, 30, 29, 29, 30, 29, 30, 29, 30, 29, 30, 30, 30, 0, 29, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 30, 0, 29, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 0, 29, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 0, 29, 30, 30, 29, 30, 29, 30, 30, 29, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 30, 29, 29, 0, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 0, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 30, 29, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 30, 29, 0, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 29, 0, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 0, 30, 30, 29, 30, 30, 29, 30, 29, 29, 30, 29, 30, 0, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 0, 30, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 30, 29, 30, 0, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 0, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 0, 30, 29, 30, 30, 29, 30, 29, 29, 30, 29, 30, 29, 0, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 0, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 30, 30, 29, 30, 29, 0, 30, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 0, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 0, 30, 29, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 0, 29, 30, 30, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 0, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 0, 29, 30, 29, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 29, 0, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 30, 29, 0, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 0, 30, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 29, 30, 30, 0, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 0, 29, 30, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 0, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 29, 30, 0, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 0, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 29, 30, 0, 30, 30, 29, 30, 29, 30, 29, 30, 29, 29, 30, 29, 0, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 29, 30, 30, 29, 30, 29, 0, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 0, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 30, 0, 30, 29, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 0, 30, 29, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 0, 30, 29, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 29, 30, 29, 0, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 0, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 30, 30, 0, 29, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 30, 0, 29, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 0, 29, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 0, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 0, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 30, 30, 29, 0, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 30, 29, 0, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 30, 29, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 29, 0, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 0, 30, 30, 29, 30, 30, 29, 30, 29, 29, 30, 29, 30, 0, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 0, 30, 29, 30, 29, 29, 30, 30, 29, 30, 30, 29, 30, 0, 29, 30, 29, 30, 29, 29, 30, 29, 30, 30, 30, 29, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 0, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 0, 30, 29, 30, 30, 29, 30, 29, 29, 30, 29, 30, 29, 0, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 0, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 29, 0, 30, 29, 30, 29, 29, 30, 29, 30, 30, 30, 29, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 0, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 0, 30, 29, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 30, 29, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 0, 29, 30, 30, 30, 29, 29, 30, 29, 30, 29, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 0, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 0, 29, 30, 29, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 29, 0, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 0, 29, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 30, 29, 30, 30, 29, 30, 29, 29, 29, 30, 29, 30, 30, 29, 0, 30, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 29, 30, 29, 0, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 0, 29, 30, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 0, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 0, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 30, 29, 30, 30, 29, 30, 29, 29, 29, 30, 29, 30, 30, 29, 30, 0, 30, 30, 29, 30, 29, 29, 29, 30, 29, 30, 29, 30, 0, 30, 30, 29, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 0};
+	dan_year = array[] of {-25537, -25153, -24799, -24444, -24061, -23707, -23352, -22968, -22614, -22259, -21875, -21521, -21137, -20783, -20429, -20045, -19690, -19336, -18952, -18597, -18213, -17859, -17505, -17121, -16767, -16413, -16028, -15674, -15319, -14935, -14581, -14198, -13844, -13489, -13105, -12750, -12396, -12012, -11658, -11274, -10920, -10566, -10182, -9827, -9472, -9088, -8734, -8380, -7996, -7642, -7258, -6904, -6549, -6165, -5810, -5456, -5072, -4718, -4334, -3980, -3626, -3242, -2887, -2533, -2149, -1794, -1440, -1057, -702, -318, 36, 391, 775, 1129, 1483, 1867, 2221, 2605, 2959, 3314, 3698, 4053, 4407, 4791, 5145, 5529, 5883, 6237, 6622, 6976, 7331, 7715, 8069, 8423, 8806, 9161, 9545, 9900, 10254, 10638, 10992, 11346, 11730, 12084, 12439, 12823, 13177, 13562, 13916, 14270, 14654, 15008, 15362, 15746, 16101, 16485, 16839, 17194, 17578, 17932, 18286, 18670, 19024, 19379, 19763, 20117, 20501, 20856, 21210, 21593, 21948, 22302, 22686, 23041, 23425, 23779, 24133, 24517, 24871, 25225, 25609, 25964, 26319, 26703, 27057, 27441, 27795, 28149, 28533, 28887, 29242};
+	dan_leap = array[] of {8, 0, 0, 5, 0, 0, 4, 0, 0, 2, 0, 6, 0, 0, 5, 0, 0, 2, 0, 7, 0, 0, 5, 0, 0, 4, 0, 0, 2, 0, 6, 0, 0, 5, 0, 0, 3, 0, 7, 0, 0, 6, 0, 0, 4, 0, 0, 2, 0, 7, 0, 0, 5, 0, 0, 3, 0, 8, 0, 0, 6, 0, 0, 4, 0, 0, 3, 0, 7, 0, 0, 5, 0, 0, 4, 0, 8, 0, 0, 6, 0, 0, 4, 0, 10, 0, 0, 6, 0, 0, 5, 0, 0, 3, 0, 8, 0, 0, 5, 0, 0, 4, 0, 0, 2, 0, 7, 0, 0, 5, 0, 0, 3, 0, 9, 0, 0, 5, 0, 0, 4, 0, 0, 2, 0, 6, 0, 0, 5, 0, 0, 3, 0, 11, 0, 0, 6, 0, 0, 5, 0, 0, 2, 0, 7, 0, 0, 5, 0, 0, 3};
+	dan_len = array[] of {29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 0, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 0, 29, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 0, 30, 30, 29, 30, 30, 29, 29, 30, 29, 30, 29, 30, 0, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 0, 30, 29, 29, 30, 30, 29, 30, 29, 30, 30, 29, 30, 0, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 0, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 0, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 29, 30, 0, 30, 30, 29, 30, 30, 29, 29, 30, 29, 30, 29, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 30, 0, 29, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 0, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 30, 0, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 30, 0, 30, 29, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 0, 30, 29, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 29, 30, 0, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 29, 0, 30, 29, 30, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 0, 30, 29, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 0, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 30, 0, 29, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 29, 0, 30, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 0, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 0, 29, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 0, 30, 29, 29, 30, 29, 30, 29, 30, 29, 30, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 30, 29, 0, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 29, 30, 0, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 0, 30, 30, 29, 30, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 29, 30, 0, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 0, 29, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 30, 29, 30, 0, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 0, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 0, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 29, 30, 29, 30, 29, 0, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 30, 0, 29, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 29, 30, 30, 29, 30, 30, 29, 30, 30, 0, 29, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 0, 30, 29, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 0, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 0, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 0, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 0, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 29, 0, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 0, 29, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 30, 0, 29, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 30, 29, 30, 30, 29, 29, 30, 29, 30, 29, 30, 0, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 0, 30, 29, 29, 30, 30, 29, 30, 29, 30, 30, 29, 30, 0, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 0, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 30, 29, 0, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 29, 30, 0, 30, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 29, 0, 30, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 0, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 0, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 30, 0, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 0, 30, 29, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 0, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 29, 0, 30, 29, 30, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 0, 30, 29, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 0, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 30, 0, 29, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 0, 29, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 0, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 30, 29, 30, 0, 29, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 0, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 30, 29, 0, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 29, 0, 30, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 0, 30, 30, 29, 30, 30, 29, 30, 29, 29, 30, 29, 30, 0, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 29, 0, 30, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 30, 29, 30, 0, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 0, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 0, 30, 29, 30, 30, 29, 30, 29, 29, 30, 29, 30, 29, 0, 30, 29, 30, 30, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 30, 0, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 30, 30, 29, 30, 29, 0, 30, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 0, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 0, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 0, 30, 29, 30, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 30, 29, 0, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 0, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 29, 0, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 0, 29, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 30, 0, 29, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 30, 29, 30, 30, 29, 29, 30, 29, 29, 30, 30, 0, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 0, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 0, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 30, 29, 0, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 0, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 29, 30, 0, 30, 30, 29, 30, 29, 30, 29, 30, 29, 29, 30, 29, 0, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 0, 30, 29, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 0, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 30, 29, 30, 30, 0, 30, 29, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 30, 30, 29, 30, 29, 29, 30, 29, 29, 30, 29, 30, 30, 0, 30, 29, 30, 30, 29, 29, 30, 29, 29, 30, 29, 30, 0, 30, 29, 30, 30, 29, 30, 29, 30, 29, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 30, 29, 29, 0, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29, 30, 29, 0, 29, 30, 29, 30, 29, 30, 29, 30, 30, 29, 30, 30, 29};
 
 	meta->init();
 	daytime = load Daytime Daytime->PATH;
