@@ -2334,6 +2334,19 @@ parseBinary(minp: int): ref Node
 		}else if(hasprivident(left) != 0 ||
 			 hasprivident(right) != 0)
 			perr = "SyntaxError: invalid private name use";
+		if(op == "??"){
+			if((left.paren == 0 && left.k == NK_LOGIC &&
+			    (left.s == "||" || left.s == "&&")) ||
+			   (right.paren == 0 && right.k == NK_LOGIC &&
+			    (right.s == "||" || right.s == "&&")))
+				perr = "SyntaxError: cannot mix ?? with || or &&";
+		}else if(op == "||" || op == "&&"){
+			if((left.paren == 0 && left.k == NK_LOGIC &&
+			    left.s == "??") ||
+			   (right.paren == 0 && right.k == NK_LOGIC &&
+			    right.s == "??"))
+				perr = "SyntaxError: cannot mix ?? with || or &&";
+		}
 		n := mknode(NK_BIN);
 		n.s = op;
 		n.a = left;
