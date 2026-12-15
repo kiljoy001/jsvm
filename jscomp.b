@@ -1832,7 +1832,7 @@ parseFor(): ref Node
 	expectp("(");
 	n := mknode(NK_FOR);
 	if(punc(";")){
-		tp++;
+		;
 	}else if(ideq("var") || ideq("let") || ideq("const")){
 		# parse a single declarator but keep it as a declaration node
 		k := cur().s;
@@ -2921,6 +2921,10 @@ Ctrl: adt {
 	ncp:	int;
 	ctarget:	int;
 	isloop:	int;
+	islabel:	int;
+	label:	string;
+	labels:	array of string;
+	nlabels:	int;
 };
 
 FinCtx: adt {
@@ -2978,6 +2982,9 @@ CC: adt {
 	fins:	array of ref FinCtx;
 	nfin:	int;
 	fname:	string;
+	pendlabels:	array of string;
+	npendlabels:	int;
+	derivedctor:	int;
 };
 
 ccnew(parent: ref CC): ref CC
@@ -3015,7 +3022,32 @@ ccnew(parent: ref CC): ref CC
 	c.nwith = 0;
 	c.fins = nil;
 	c.nfin = 0;
+	c.pendlabels = nil;
+	c.npendlabels = 0;
+	c.derivedctor = 0;
 	return c;
+}
+
+addpendlabel(c: ref CC, name: string)
+{
+	na := array[c.npendlabels + 1] of string;
+	for(i := 0; i < c.npendlabels; i++)
+		na[i] = c.pendlabels[i];
+	na[c.npendlabels] = name;
+	c.pendlabels = na;
+	c.npendlabels++;
+}
+
+loopislabels(n: ref Node): int
+{
+	if(n == nil)
+		return 0;
+	if(n.k == NK_WHILE || n.k == NK_DOWHILE ||
+	   n.k == NK_FOR || n.k == NK_FORIN)
+		return 1;
+	if(n.k == NK_LABEL)
+		return loopislabels(n.a);
+	return 0;
 }
 
 pushfin(c: ref CC, fc: ref FinCtx)
@@ -4303,17 +4335,56 @@ ctrlpush(c: ref CC, isloop: int)
 	na[c.nctrl].ncp = 0;
 	na[c.nctrl].ctarget = 0;
 	na[c.nctrl].isloop = isloop;
+	na[c.nctrl].islabel = 0;
+	na[c.nctrl].label = "";
+	na[c.nctrl].labels = nil;
+	na[c.nctrl].nlabels = 0;
+	if(isloop != 0 && c.npendlabels > 0){
+		na[c.nctrl].labels = c.pendlabels;
+		na[c.nctrl].nlabels = c.npendlabels;
+		c.pendlabels = nil;
+		c.npendlabels = 0;
+	}
 	c.ctrls = na;
 	c.nctrl++;
 }
 
-ctrlbrk(c: ref CC)
+ctrlpushlabel(c: ref CC, label: string)
 {
-	if(c.nctrl <= 0){
+	ctrlpush(c, 0);
+	c.ctrls[c.nctrl - 1].islabel = 1;
+	c.ctrls[c.nctrl - 1].label = label;
+}
+
+ctrllabmatch(c: ref CC, k: int, label: string): int
+{
+	if(c.ctrls[k].label == label)
+		return 1;
+	for(i := 0; i < c.ctrls[k].nlabels; i++)
+		if(c.ctrls[k].labels[i] == label)
+			return 1;
+	return 0;
+}
+
+ctrlbrk(c: ref CC, label: string)
+{
+	k := -1;
+	for(j := c.nctrl - 1; j >= 0; j--){
+		if(label != ""){
+			if(c.ctrls[j].islabel != 0 &&
+			   c.ctrls[j].label == label){
+				k = j;
+				break;
+			}
+		}else if(c.ctrls[j].islabel == 0){
+			k = j;
+			break;
+		}
+	}
+	if(k < 0){
 		c.err = "SyntaxError: illegal break statement";
 		return;
 	}
-	k := c.nctrl - 1;
 	emitExitFin(c, k);
 	pos := emitjump(c, "goto");
 	na := array[c.ctrls[k].nbp + 1] of int;
@@ -4324,11 +4395,12 @@ ctrlbrk(c: ref CC)
 	c.ctrls[k].nbp++;
 }
 
-ctrlcont(c: ref CC)
+ctrlcont(c: ref CC, label: string)
 {
 	ok := 0;
 	for(k := c.nctrl - 1; k >= 0; k--)
-		if(c.ctrls[k].isloop != 0){
+		if(c.ctrls[k].isloop != 0 &&
+		   (label == "" || ctrllabmatch(c, k, label))){
 			emitExitFin(c, k);
 			pos := emitjump(c, "goto");
 			na := array[c.ctrls[k].ncp + 1] of int;
@@ -4556,6 +4628,16 @@ gen(c: ref CC, n: ref Node)
 	NK_RETURN =>
 		if(n.a != nil) genExpr(c, n.a);
 		else emitop(c, "undefined");
+		if(c.derivedctor != 0){
+			emitop(c, "check_ctor_return");
+			jf := emitjump(c, "if_false");
+			emitop(c, "drop");
+			if(c.thislocal >= 0){
+				emitop(c, "get_loc_checkthis");
+				emit16(c, c.thislocal);
+			}
+			patch(c, jf);
+		}
 		if(c.nfin > 0){
 			rt := newtemp(c);
 			putloc(c, rt);
@@ -4564,9 +4646,9 @@ gen(c: ref CC, n: ref Node)
 		}
 		emitop(c, "return");
 	NK_BREAK =>
-		ctrlbrk(c);
+		ctrlbrk(c, n.s);
 	NK_CONTINUE =>
-		ctrlcont(c);
+		ctrlcont(c, n.s);
 	NK_THROW =>
 		genExpr(c, n.a);
 		emitop(c, "throw");
@@ -4575,7 +4657,13 @@ gen(c: ref CC, n: ref Node)
 	NK_SWITCH =>
 		genSwitch(c, n);
 	NK_LABEL =>
+		ctrlpushlabel(c, n.s);
+		savedpl := c.npendlabels;
+		if(loopislabels(n.a) != 0)
+			addpendlabel(c, n.s);
 		gen(c, n.a);
+		c.npendlabels = savedpl;
+		ctrlpop(c);
 	NK_SEQ =>
 		for(i := 0; i < n.n; i++)
 			gen(c, n.kids[i]);
@@ -6874,6 +6962,7 @@ genClassFunc(c: ref CC, mfn: ref Node, kind: int, fivar: int): JsRead->V
 		emitop(fc, "set_loc_uninitialized");
 		emit16(fc, thisidx + fc.nparam);
 		fc.thislocal = thisidx + fc.nparam;
+		fc.derivedctor = 1;
 		emitop(fc, "check_ctor");
 	}
 	{

@@ -3614,6 +3614,20 @@ isuninit(v: JsRead->V): int
 
 # fresh `this` for a super() call: prototype comes from new.target
 # prototype from new.target for built-in constructors
+checkfnrevoked(v: JsRead->V)
+{
+	rv := v;
+	for(d := 0; d < 64; d++){
+		if(rv.tag != JsRead->VOBJ ||
+		   rv.o.nkind != OK_BOUND)
+			break;
+		rv = rv.o.pval;
+	}
+	if(rv.tag == JsRead->VOBJ &&
+	   rv.o.nkind == OK_PROXY && rv.o.refkind != 0)
+		typethrow("Cannot perform operation on a revoked proxy");
+}
+
 subproto(): ref JsRead->Obj
 {
 	if(newtargetv.tag == JsRead->VFUNC ||
@@ -3627,6 +3641,8 @@ subproto(): ref JsRead->Obj
 		if(pv.tag == JsRead->VOBJ &&
 		   pv.o.nkind != OK_SYMBOL)
 			return pv.o;
+		# GetFunctionRealm(newTarget) throws for a revoked proxy
+		checkfnrevoked(newtargetv);
 	}
 	return nil;
 }
@@ -5850,6 +5866,11 @@ getprop(v: JsRead->V, name: string): JsRead->V
 			}
 			return pvg0;
 		}
+		if(v.o.proto != nil){
+			pg := getproprecv(v.o.proto, v, name);
+			if(pg.tag != JsRead->VUNDEF)
+				return pg;
+		}
 		gvv := getg(curg, name);
 		if(gvv.tag != JsRead->VUNDEF)
 			return gvv;
@@ -7972,6 +7993,24 @@ setprop(v: JsRead->V, name: string, val: JsRead->V)
 		return;
 	}
 	if(v.tag != JsRead->VOBJ){
+		if(v.tag == JsRead->VSTR){
+			if(name == "length" ||
+			   (arrayname(name) >= 0 &&
+			    arrayname(name) < len v.s)){
+				setok = 0;
+				if(curstrict != 0)
+					typethrow("Cannot assign to read only property");
+				return;
+			}
+		}
+		if(v.tag == JsRead->VINT || v.tag == JsRead->VREAL ||
+		   v.tag == JsRead->VSTR || v.tag == JsRead->VBOOL ||
+		   v.tag == JsRead->VBIG){
+			bx := mkboxprim(v);
+			if(bx.tag == JsRead->VOBJ &&
+			   plainsetproto(bx.o, v, name, val) != 0)
+				return;
+		}
 		setok = 0;
 		if(curstrict != 0)
 			typethrow("cannot set property on a primitive value");
@@ -34591,7 +34630,9 @@ doeval(g: ref G, rr: ref JsRead->R, src: string, mode: int,
 	else
 		pendingevalup = nil;
 	recv2 := recv;
-	if(mode == 1 && curfr != nil){
+	if(mode == 0)
+		recv2 = mkobj(gobjref());
+	else if(curfr != nil){
 		tv := frthis(curfr);
 		if(tv.tag != JsRead->VUNDEF)
 			recv2 = tv;
@@ -35099,6 +35140,24 @@ vfrozenstate(v: JsRead->V): int
 
 vsetfrozen(v: JsRead->V, state: int)
 {
+	if(v.tag == JsRead->VOBJ){
+		o := v.o;
+		if(o.frozen != 0 && state >= o.frozen)
+			return;
+		if(state == 1 || state == 2){
+			for(i := 0; i < o.nprop; i++){
+				nm := o.props[i].name;
+				if(len nm >= 2 && nm[0:2] == "@@")
+					continue;
+				o.props[i].flags = o.props[i].flags | P_NONCONF;
+				if(state == 1)
+					o.props[i].flags =
+						o.props[i].flags | P_NONWRITE;
+			}
+		}
+		o.frozen = state;
+		return;
+	}
 	if(v.tag == JsRead->VFUNC){
 		cur := vfrozenstate(v);
 		if(cur == 0 || state < cur)
@@ -42616,13 +42675,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(!callable(ex))
 			typethrow("Promise resolver is not a function");
 		p := newpromise();
-		if(newtargetv.tag == JsRead->VFUNC ||
-		   newtargetv.tag == VNATIVE ||
-		   newtargetv.tag == JsRead->VOBJ){
-			pv9 := getprop(newtargetv, "prototype");
-			if(pv9.tag == JsRead->VOBJ)
-				p.o.proto = pv9.o;
-		}
+		pv9: ref JsRead->Obj;
+		pv9 = subproto();
+		if(pv9 != nil)
+			p.o.proto = pv9;
 		(res, rej) := mkrespair(p);
 		two := array[2] of JsRead->V;
 		two[0] = res;
@@ -43673,13 +43729,13 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(ov.tag == JsRead->VOBJ &&
 			   ov.o.nkind == OK_PROXY)
 				return proxy_isext(ov);
-			return mkbool(ov.o.frozen == 0);
+			return mkbool(vfrozenstate(ov) == 0);
 		}
 		if(id == N_REFLECT_PREVENT){
 			if(ov.tag == JsRead->VOBJ &&
 			   ov.o.nkind == OK_PROXY)
 				return proxy_prevent(ov);
-			ov.o.frozen = 3;
+			vsetfrozen(ov, 3);
 			return mkbool(1);
 		}
 	}
@@ -47367,8 +47423,18 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				setplain(d, "configurable", mkbool(cf));
 				return mkobj(d);
 			}
-			if(id == N_OBJ_PROTO || id == N_OBJ_SETPROTO)
+			if(id == N_OBJ_PROTO){
+				if(ov.o.proto != nil)
+					return mkobj(ov.o.proto);
+				if(ov.o.nullproto != 0)
+					return mknull();
 				return mkobj(objproto);
+			}
+			if(id == N_OBJ_SETPROTO){
+				if(!setslot(ov.o, argat(argv, 1)))
+					typethrow("cannot set prototype");
+				return ov;
+			}
 			if(id == N_OBJ_ISEXT)
 				return mkbool(1);
 			if(id == N_OBJ_ISFROZEN || id == N_OBJ_ISSEALED)
@@ -47541,10 +47607,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					return mkobj(funcproto);
 				}
 				if(ov.tag == VNATIVE){
-					if(ov.b >= N_TYPEERROR &&
-					   ov.b <= N_URIERROR)
-						return mknative(N_ERROR);
-					if(ov.b == N_SUPERR_CTOR)
+					if((ov.b >= N_TYPEERROR &&
+					    ov.b <= N_URIERROR) ||
+					   ov.b == N_SUPERR_CTOR ||
+					   ov.b == N_AGGERR_CTOR)
 						return mknative(N_ERROR);
 					if(ov.b == N_GENF_CTOR ||
 					   ov.b == N_AF_CTOR ||
@@ -49352,11 +49418,30 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			}
 			if(x >= 1.0e21 || x <= -1.0e21)
 				return mkstr(strval(mkreal(x)));
-			if(d > 20){
-				sb0 := sys->sprint("%.*f", 20, x);
-				return mkstr(sb0 + zerosn(d - 20));
+			if(x == 0.0){
+				if(d == 0)
+					return mkstr("0");
+				return mkstr("0." + zerosn(d));
 			}
-			return mkstr(sys->sprint("%.*f", d, x));
+			negf := 0;
+			axf := x;
+			if(axf < 0.0){
+				negf = 1;
+				axf = -axf;
+			}
+			(Df, sf) := exactdecparts(axf);
+			qfs := rounddiv10(Df, sf - d);
+			outf: string;
+			if(d == 0)
+				outf = qfs;
+			else if(len qfs <= d)
+				outf = "0." + zerosn(d - len qfs) + qfs;
+			else
+				outf = qfs[0:len qfs - d] + "." +
+					qfs[len qfs - d:];
+			if(negf != 0)
+				outf = "-" + outf;
+			return mkstr(outf);
 		}
 		if(id == N_NUM_TOEXP){
 			if(isnanx(x))
@@ -49369,12 +49454,36 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(have != 0 && (d < 0 || d > 100))
 				errthrow(E_RANGE,
 					"precision out of range");
-			if(x == 0.0)
-				x = 0.0;
-			if(have != 0)
-				return mkstr(fmtexp(x, d));
-			return mkstr(trimexp(sys->sprint(
-				"%.15e", x)));
+			neg := 0;
+			ax := x;
+			if(ax < 0.0){
+				neg = 1;
+				ax = -ax;
+			}
+			if(ax == 0.0){
+				out0 := "0";
+				if(have != 0 && d > 0)
+					out0 += "." + zerosn(d);
+				out0 += "e+0";
+				return mkstr(out0);
+			}
+			if(have == 0){
+				out0 := shortexp(ax);
+				if(neg != 0)
+					out0 = "-" + out0;
+				return mkstr(out0);
+			}
+			(dg, e) := exactsig(ax, d + 1);
+			res := dg[0:1];
+			if(d > 0)
+				res += "." + dg[1:];
+			if(e < 0)
+				res += "e-" + inttostr(-e, 10);
+			else
+				res += "e+" + inttostr(e, 10);
+			if(neg != 0)
+				res = "-" + res;
+			return mkstr(res);
 		}
 		if(have == 0)
 			return mkstr(strval(mkreal(x)));
@@ -49398,11 +49507,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			neg = 1;
 			ax9 = -ax9;
 		}
-		epr9 := d + 6;
-		if(epr9 < 40)
-			epr9 = 40;
-		(dg9, e9) := exdigits(ax9, epr9);
-		(md, e) := rounddigits(dg9, e9, d);
+		(md, e) := exactsig(ax9, d);
 		if(e < -6 || e >= d){
 			res := md[0:1];
 			if(d > 1)
@@ -53157,6 +53262,206 @@ exdigits(x: real, prec: int): (string, int)
 	return (dg, e);
 }
 
+exactmant(x: real): big
+{
+	u := enc64(x) & big 16r7FFFFFFFFFFFFFFF;
+	expb := int ((u >> 52) & big 16r7FF);
+	frac := u & ((big 1 << 52) - big 1);
+	if(expb == 0)
+		return frac;
+	return (big 1 << 52) | frac;
+}
+
+exactexp(x: real): int
+{
+	u := enc64(x) & big 16r7FFFFFFFFFFFFFFF;
+	expb := int ((u >> 52) & big 16r7FF);
+	if(expb == 0)
+		return -1074;
+	return expb - 1023 - 52;
+}
+
+decstrip(s: string): string
+{
+	i := 0;
+	while(i + 1 < len s && s[i] == '0')
+		i++;
+	return s[i:];
+}
+
+decsmallmul(a: string, k: int): string
+{
+	o := array[len a + 12] of byte;
+	p := 0;
+	carry := 0;
+	for(i := len a - 1; i >= 0; i--){
+		v := (int a[i] - '0') * k + carry;
+		o[p++] = byte ('0' + v % 10);
+		carry = v / 10;
+	}
+	while(carry > 0){
+		o[p++] = byte ('0' + carry % 10);
+		carry = carry / 10;
+	}
+	res := array[p] of byte;
+	for(j := 0; j < p; j++)
+		res[j] = o[p - 1 - j];
+	return string res;
+}
+
+decaddone(a: string): string
+{
+	b := array[len a] of byte;
+	for(j := 0; j < len a; j++)
+		b[j] = byte a[j];
+	i := len a - 1;
+	while(i >= 0 && b[i] == byte '9'){
+		b[i] = byte '0';
+		i--;
+	}
+	if(i < 0)
+		return "1" + string b;
+	b[i] = byte (int b[i] + 1);
+	return string b;
+}
+
+dyadicdec(m: big, e: int): (string, int)
+{
+	D := decstrip(sys->sprint("%bd", m));
+	p5 := array[] of {1, 5, 25, 125, 625, 3125, 15625, 78125,
+		390625, 1953125, 9765625, 48828125};
+	p2 := array[] of {1, 2, 4, 8, 16, 32, 64, 128, 256, 512,
+		1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072,
+		262144, 524288, 1048576};
+	if(e >= 0){
+		r := e;
+		while(r >= 20){
+			D = decsmallmul(D, 1048576);
+			r -= 20;
+		}
+		if(r > 0)
+			D = decsmallmul(D, p2[r]);
+		return (D, 0);
+	}
+	r := -e;
+	while(r >= 11){
+		D = decsmallmul(D, 48828125);
+		r -= 11;
+	}
+	if(r > 0)
+		D = decsmallmul(D, p5[r]);
+	return (D, -e);
+}
+
+# exact decimal digits D and scale s with value = D / 10^s
+exactdecparts(x: real): (string, int)
+{
+	return dyadicdec(exactmant(x), exactexp(x));
+}
+
+declstrcmp(a: string, b: string): int
+{
+	if(len a < len b)
+		return -1;
+	if(len a > len b)
+		return 1;
+	if(a < b)
+		return -1;
+	if(a > b)
+		return 1;
+	return 0;
+}
+
+# compare positive decimals a*10^-sa and b*10^-sb
+decvalcmp(a: string, sa: int, b: string, sb: int): int
+{
+	if(sa > sb)
+		return declstrcmp(a, b + zerosn(sa - sb));
+	if(sb > sa)
+		return declstrcmp(a + zerosn(sb - sa), b);
+	return declstrcmp(a, b);
+}
+
+sigfromdec(D: string, s: int, n: int): (string, int)
+{
+	k := len D - s - 1;
+	if(len D <= n){
+		out := D;
+		while(len out < n)
+			out += "0";
+		return (out, k);
+	}
+	digits := D[0:n];
+	if(int D[n] - '0' >= 5)
+		digits = decaddone(digits);
+	if(len digits > n)
+		return ("1" + zerosn(n - 1), k + 1);
+	return (digits, k);
+}
+
+# round D / 10^t to an integer decimal string (ties away from zero)
+rounddiv10(D: string, t: int): string
+{
+	if(t <= 0)
+		return D + zerosn(-t);
+	cut := len D - t;
+	if(cut > 0){
+		q := D[0:cut];
+		if(int D[cut] - '0' >= 5)
+			q = decaddone(q);
+		return q;
+	}
+	if(cut == 0 && int D[0] - '0' >= 5)
+		return "1";
+	return "0";
+}
+
+# exact decimal significant digits of positive finite nonzero x,
+# rounded to n significant digits (ties away from zero)
+exactsig(x: real, n: int): (string, int)
+{
+	(D, s) := exactdecparts(x);
+	return sigfromdec(D, s, n);
+}
+
+# shortest round-trip exponential form of a positive finite value
+shortexp(ax: real): string
+{
+	s := jsnumstr(ax);
+	ep := indexof(s, "e");
+	if(ep >= 0){
+		# jsnumstr may already use exponential form
+		return s[0:ep] + "e" + s[ep+1:];
+	}
+	dot := indexof(s, ".");
+	intlen := len s;
+	if(dot >= 0)
+		intlen = dot;
+	k := intlen - 1;
+	dg := "";
+	for(i := 0; i < len s; i++)
+		if(s[i] != '.')
+			dg += s[i:i+1];
+	lead := 0;
+	while(lead < len dg && dg[lead] == '0'){
+		lead++;
+		k--;
+	}
+	dg = dg[lead:];
+	end := len dg;
+	while(end > 1 && dg[end-1] == '0')
+		end--;
+	dg = dg[0:end];
+	out := dg[0:1];
+	if(len dg > 1)
+		out += "." + dg[1:];
+	if(k < 0)
+		out += "e-" + inttostr(-k, 10);
+	else
+		out += "e+" + inttostr(k, 10);
+	return out;
+}
+
 # round a decimal digit string to n significant digits, ties away
 rounddigits(dg: string, e: int, n: int): (string, int)
 {
@@ -53243,32 +53548,45 @@ jsnumstr(x: real): string
 		neg = 1;
 		ax = -x;
 	}
-	(dg, e) := exdigits(ax, 40);
+	mx := exactmant(ax);
+	ex := exactexp(ax);
+	ux := enc64(ax) & big 16r7FFFFFFFFFFFFFFF;
+	expbx := int ((ux >> 52) & big 16r7FF);
+	(Dx, sx) := dyadicdec(mx, ex);
+	lowm: big;
+	lowe: int;
+	if(expbx != 0 && mx == (big 1 << 52)){
+		lowm = (mx << 2) - big 1;
+		lowe = ex - 2;
+	}else{
+		lowm = (mx << 1) - big 1;
+		lowe = ex - 1;
+	}
+	upm := (mx << 1) + big 1;
+	(Dl, sl) := dyadicdec(lowm, lowe);
+	(Du, su) := dyadicdec(upm, ex - 1);
+	even := (mx & big 1) == big 0;
 	best := "";
-	be := e;
+	be := 0;
 	bk := 0;
 	for(p := 1; p <= 17; p++){
-		(rd, re) := rounddigits(dg, e, p);
-		cand := rd[0:1];
-		if(p > 1)
-			cand += "." + rd[1:];
-		cand += "e" + inttostr(re, 10);
-		(cv, ce, ok) := decparse(cand, 0);
-		if(ok != 0 && cv == ax){
-			best = rd;
-			be = re;
-			bk = p;
-			break;
-		}
+		(rd, re) := sigfromdec(Dx, sx, p);
+		dc := decstrip(rd);
+		sc := p - 1 - re;
+		cl := decvalcmp(dc, sc, Dl, sl);
+		if(cl < 0 || (cl == 0 && !even))
+			continue;
+		cu := decvalcmp(dc, sc, Du, su);
+		if(cu > 0 || (cu == 0 && !even))
+			continue;
+		best = rd;
+		be = re;
+		bk = p;
+		break;
 	}
 	if(bk == 0){
-		best = dg;
-		be = e;
-		bk = len best;
-		if(bk > 17)
-			best = best[0:17];
-		if(bk > 17)
-			bk = 17;
+		(best, be) = sigfromdec(Dx, sx, 17);
+		bk = 17;
 	}
 	while(bk > 1 && best[bk-1] == '0'){
 		bk--;
@@ -55517,8 +55835,9 @@ proxy_isext(ov: JsRead->V): JsRead->V
 	   tv.tag == JsRead->VOBJ && tv.o.nkind == OK_PROXY)
 		return proxy_isext(tv);
 	actual := 1;
-	if(tv.tag == JsRead->VOBJ)
-		actual = tv.o.frozen == 0;
+	if(tv.tag == JsRead->VOBJ || tv.tag == JsRead->VFUNC ||
+	   tv.tag == VNATIVE)
+		actual = vfrozenstate(tv) == 0;
 	if(!callable(tr))
 		return mkbool(actual);
 	res := 1;
@@ -55539,15 +55858,14 @@ proxy_prevent(ov: JsRead->V): JsRead->V
 		if(!truthy(callv(curg, currr, tr, ov.o.gfn, one)))
 			return mkbool(0);
 		tv := ov.o.pval;
-		if(tv.tag != JsRead->VOBJ || tv.o.frozen == 0)
+		if(vfrozenstate(tv) == 0)
 			typethrow("proxy preventExtensions invariant");
 		return mkbool(1);
 	}
 	tv := ov.o.pval;
 	if(tv.tag == JsRead->VOBJ && tv.o.nkind == OK_PROXY)
 		return proxy_prevent(tv);
-	if(tv.tag == JsRead->VOBJ)
-		tv.o.frozen = 3;
+	vsetfrozen(tv, 3);
 	return mkbool(1);
 }
 
@@ -55916,8 +56234,7 @@ ordinary_set_receiver_block(tv: JsRead->V, name: string,
 			return 1;
 		}
 	}
-	setprop(rcv, name, val);
-	return setok;
+	return define_receiver(rcv, name, val);
 }
 
 # OrdinarySet(target, P, V, Receiver=proxy) when the set trap is absent
@@ -58667,6 +58984,8 @@ constructv0(g: ref G, rr: ref JsRead->R, fv: JsRead->V, recv: JsRead->V,
 		pv := getprop(nt0, "prototype");
 		if(pv.tag == JsRead->VOBJ)
 			th.proto = pv.o;
+		else
+			checkfnrevoked(nt0);
 	}
 	rv2 := ctorcall(g, rr, fv, mkobj(th), argv, nt0);
 	newtargetv = oldnt;
@@ -62086,6 +62405,8 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 					this.proto = vprotoof(pv);
 				else if(pv.tag == VNATIVE)
 					this.proto = funcproto;
+				else
+					checkfnrevoked(ntp);
 			}
 			rv := ctorcall(g, rr, fv, mkobj(this), argv,
 				ntv);
@@ -62151,6 +62472,9 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			return mkundef();
 		K_NEG =>
 			ov := popv(fr);
+			if(ov.tag == JsRead->VOBJ ||
+			   ov.tag == JsRead->VFUNC)
+				ov = toprim(g, rr, ov, "number");
 			if(ov.tag == JsRead->VBIG && ov.g != nil && ov.g.w != 0){
 				ng := ref JsRead->Big;
 				ng.w = 1;
@@ -62165,10 +62489,8 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				pushv(fr, mkbig(-ov.bigv));
 			else if(ov.tag == JsRead->VINT)
 				pushv(fr, mkreal(-numval(ov)));
-			else{
-				ov = toprim(g, rr, ov, "number");
+			else
 				pushv(fr, mkreal(-numval(ov)));
-			}
 		K_PLUS =>
 			ov := toprim(g, rr, popv(fr), "number");
 			pushv(fr, mkreal(numval(ov)));
