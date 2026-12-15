@@ -869,10 +869,12 @@ setmethod_native(g: ref G, rr: ref JsRead->R, av: JsRead->V,
 	res.nkind = OK_SET;
 	res.proto = setproto;
 	if(id == N_SET_INTERSECTION && olive <= osz2){
-		for(i = 0; i < o.nelem; i++){
-			if(setslot_hole(o.elems[i]))
-				continue;
-			iv := o.elems[i];
+		snapI := newlist();
+		for(i = 0; i < o.nelem; i++)
+			if(!setslot_hole(o.elems[i]))
+				listpush(snapI, o.elems[i]);
+		for(i = 0; i < snapI.nelem; i++){
+			iv := snapI.elems[i];
 			if(setrec_has(g, rr, av, hf, iv) &&
 			   !setloc_has(res, iv))
 				listpush(res, iv);
@@ -880,15 +882,14 @@ setmethod_native(g: ref G, rr: ref JsRead->R, av: JsRead->V,
 		return mkobj(res);
 	}
 	if(id == N_SET_DIFFERENCE && olive <= osz2){
+		snapD := newlist();
 		for(i = 0; i < o.nelem; i++)
 			if(!setslot_hole(o.elems[i]))
-				listpush(res, o.elems[i]);
-		for(i = 0; i < o.nelem; i++){
-			ev := o.elems[i];
-			if(setslot_hole(ev))
-				continue;
-			if(setrec_has(g, rr, av, hf, ev))
-				setloc_remove(res, ev);
+				listpush(snapD, o.elems[i]);
+		for(i = 0; i < snapD.nelem; i++){
+			ev := snapD.elems[i];
+			if(!setrec_has(g, rr, av, hf, ev))
+				listpush(res, ev);
 		}
 		return mkobj(res);
 	}
@@ -24485,6 +24486,7 @@ rxclass(s: string, i: int): (string, int)
 		}else if(c == '-' && prev >= 0 && i + 1 < len s && s[i+1] != ']'){
 			i++;
 			hi := int s[i];
+			hi2: int;
 			if(hi == '\\' && i + 1 < len s){
 				hc := int s[i+1];
 				if(hc == 'd' || hc == 'D' || hc == 'w' ||
@@ -24529,7 +24531,7 @@ rxclass(s: string, i: int): (string, int)
 					continue;
 				}
 				i++;
-				(hi, hi2) := rxesc(s, i);
+				(hi, hi2) = rxesc(s, i);
 				i = hi2 - 1;
 			}
 			if(prev < 128 && hi < 128){
@@ -27822,12 +27824,6 @@ rxreplaceg(g: ref G, rr: ref JsRead->R, rx: JsRead->V, sx: string,
 			pos = 0;
 		if(pos > len sx)
 			pos = len sx;
-		if(pos < nextp)
-			continue;
-		if(pos > nextp){
-			out += sx[nextp:pos];
-			nextp = pos;
-		}
 		ncap := rlen - 1;
 		if(ncap < 0)
 			ncap = 0;
@@ -27864,13 +27860,18 @@ rxreplaceg(g: ref G, rr: ref JsRead->R, rx: JsRead->V, sx: string,
 				callv(g, rr, repl, mkundef(), args), "string"));
 		}else
 			replv = rxsubstv(reps, sx, pos, matched, caps, named);
-		out += replv;
-		if(matched != ""){
-			nx := pos + u16len(matched);
-			if(nx > len sx)
-				nx = len sx;
-			if(nx > nextp)
-				nextp = nx;
+		if(pos >= nextp){
+			if(pos > nextp)
+				out += sx[nextp:pos];
+			out += replv;
+			nextp = pos;
+			if(matched != ""){
+				nx := pos + u16len(matched);
+				if(nx > len sx)
+					nx = len sx;
+				if(nx > nextp)
+					nextp = nx;
+			}
 		}
 	}
 	if(nextp < 0)
@@ -45649,7 +45650,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			}
 			if(sp.tag == JsRead->VUNDEF || sp.tag == JsRead->VNULL)
 				sp = mknative(N_ABUF_CTOR);
-			if(sp.tag != JsRead->VFUNC && sp.tag != VNATIVE)
+			if(isctorv(sp) == 0)
 				typethrow("species is not a constructor");
 			nl := hi - lo;
 			spec := constructv(g, rr, sp, mkundef(),
