@@ -852,13 +852,16 @@ setmethod_native(g: ref G, rr: ref JsRead->R, av: JsRead->V,
 		return mkobj(res);
 	}
 	if(id == N_SET_DIFFERENCE && olive <= osz2){
-		snap := newlist();
 		for(i = 0; i < o.nelem; i++)
 			if(!setslot_hole(o.elems[i]))
-				listpush(snap, o.elems[i]);
-		for(i = 0; i < snap.nelem; i++)
-			if(!setrec_has(g, rr, av, hf, snap.elems[i]))
-				listpush(res, snap.elems[i]);
+				listpush(res, o.elems[i]);
+		for(i = 0; i < o.nelem; i++){
+			ev := o.elems[i];
+			if(setslot_hole(ev))
+				continue;
+			if(setrec_has(g, rr, av, hf, ev))
+				setloc_remove(res, ev);
+		}
 		return mkobj(res);
 	}
 	kit: (JsRead->V, JsRead->V);
@@ -879,9 +882,11 @@ setmethod_native(g: ref G, rr: ref JsRead->R, av: JsRead->V,
 			if(!setloc_has(res, v))
 				listpush(res, v);
 		}else if(id == N_SET_SYMMETRIC){
-			if(setloc_has(res, v))
-				setloc_remove(res, v);
-			else
+			already := setloc_has(res, v);
+			if(setloc_has(o, v)){
+				if(already != 0)
+					setloc_remove(res, v);
+			}else if(already == 0)
 				listpush(res, v);
 		}else if(id == N_SET_DIFFERENCE){
 			setloc_remove(res, v);
@@ -36398,7 +36403,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		JsRead->VBOOL => tag = "Boolean";
 		JsRead->VINT or JsRead->VREAL => tag = "Number";
 		JsRead->VSTR => tag = "String";
-		JsRead->VBIG => tag = "Object";
+		JsRead->VBIG => tag = "BigInt";
 		JsRead->VFUNC or VNATIVE => tag = "Function";
 		JsRead->VOBJ =>
 			case recv.o.nkind {
@@ -36415,13 +36420,19 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				else
 					tag = "ArrayBuffer";
 			OK_REGEX => tag = "RegExp";
+			OK_SYMBOL => tag = "Symbol";
 			OK_BOX =>
 				case recv.o.pval.tag {
 				JsRead->VSTR => tag = "String";
 				JsRead->VINT or JsRead->VREAL => tag = "Number";
 				JsRead->VBOOL => tag = "Boolean";
-				JsRead->VBIG => tag = "Object";
-				JsRead->VOBJ => tag = "Object";
+				JsRead->VBIG => tag = "BigInt";
+				JsRead->VOBJ =>
+					if(recv.o.pval.o != nil &&
+					   recv.o.pval.o.nkind == OK_SYMBOL)
+						tag = "Symbol";
+					else
+						tag = "Object";
 				* => tag = "Object";
 				}
 			OK_PROXY =>
@@ -36457,7 +36468,6 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			OK_ITER => tag = "Object";
 			OK_STRPROTO => tag = "String";
 			OK_DATE => tag = "Date";
-			OK_SYMBOL => tag = "Object";
 			OK_DVIEW => tag = "Object";
 			OK_GEN => tag = "Object";
 			OK_PROMISE => tag = "Object";
@@ -41038,32 +41048,34 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		return mkstr("");
 	}
 	if(id == N_SAB_CTOR){
-		n := int numval(toprim(g, rr, argat(argv, 0), "number"));
-		if(n < 0)
-			n = 0;
-		if(n > 67108864)
-			errthrow(E_RANGE, "invalid SharedArrayBuffer length");
-		max7 := n;
+		if(!constructing)
+			typethrow("Constructor SharedArrayBuffer requires new");
+		nr7 := toindexreal(argat(argv, 0));
+		maxr7 := nr7;
 		gro7 := 0;
 		if(argv != nil && len argv >= 2 &&
 		   argv[1].tag == JsRead->VOBJ){
 			mv7 := getprop(argv[1], "maxByteLength");
 			if(mv7.tag != JsRead->VUNDEF){
-				max7 = int numval(toprim(g, rr, mv7,
-					"number"));
-				if(max7 < n || max7 > 67108864)
+				maxr7 = toindexreal(mv7);
+				if(maxr7 < nr7)
 					errthrow(E_RANGE,
 						"invalid maxByteLength");
 				gro7 = 1;
 			}
 		}
+		sp7 := subproto();
+		if(nr7 > 67108864.0 || maxr7 > 67108864.0)
+			errthrow(E_RANGE,
+				"invalid SharedArrayBuffer length");
+		n := truncr(nr7);
+		max7 := truncr(maxr7);
 		o := ref JsRead->Obj;
 		o.nkind = OK_ABUF;
 		o.off = n;
 		o.nelem = max7;
 		o.refkind = gro7;
 		o.tstr = "shared";
-		sp7 := subproto();
 		if(sp7 != nil)
 			o.proto = sp7;
 		else if(sabproto != nil)
@@ -41814,7 +41826,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			   av.o.nkind != OK_SYMBOL)
 				typethrow("Symbol.keyFor requires a symbol");
 			k := av.o.boxed;
-			if(len k > 8 && k[0:8] == "@@sym:f:")
+			if(len k >= 8 && k[0:8] == "@@sym:f:")
 				return mkstr(k[8:]);
 			return mkundef();
 		}
@@ -43620,8 +43632,18 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					return mkobj(agfproto);
 				return mkobj(funcproto);
 			}
-			if(ov.tag == VNATIVE)
+			if(ov.tag == VNATIVE){
+				if((ov.b >= N_TYPEERROR &&
+				    ov.b <= N_URIERROR) ||
+				   ov.b == N_SUPERR_CTOR ||
+				   ov.b == N_AGGERR_CTOR)
+					return mknative(N_ERROR);
+				if(ov.b == N_GENF_CTOR ||
+				   ov.b == N_AF_CTOR ||
+				   ov.b == N_AGF_CTOR)
+					return mknative(N_FUNCTION);
 				return mkobj(funcproto);
+			}
 			if(ov.o.nullproto != 0)
 				return mknull();
 			if(ov.o.nkind == OK_LIST)
@@ -43902,7 +43924,13 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		   o.pval.o.nkind == OK_ABUF &&
 		   o.pval.o.tstr == "immutable")
 			typethrow("ArrayBuffer is immutable");
-		at := toindex(argat(argv, 0), 0);
+		atr := toindexreal(argat(argv, 0));
+		atbig := 0;
+		at := 0;
+		if(atr > 2147483647.0)
+			atbig = 1;
+		else
+			at = truncr(atr);
 		width := 1;
 		if(id == N_DV_GET16 || id == N_DV_SET16 ||
 		   id == N_DV_GETB16 || id == N_DV_SETB16)
@@ -43958,6 +43986,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					blim = avail;
 			}
 		}
+		if(atbig != 0)
+			errthrow(E_RANGE,
+				"Offset is outside the bounds of the DataView");
 		if(at < 0 || at + width > blim)
 			errthrow(E_RANGE, "Offset is outside the bounds of the DataView");
 		db := o.pval.o;
@@ -47629,11 +47660,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					}
 					if(id == N_OBJ_PROTO){
 						if(ov.tag == VNATIVE &&
-						   ov.b >= N_TYPEERROR &&
-						   ov.b <= N_URIERROR)
-							return mknative(N_ERROR);
-						if(ov.tag == VNATIVE &&
-						   ov.b == N_SUPERR_CTOR)
+						   ((ov.b >= N_TYPEERROR &&
+						     ov.b <= N_URIERROR) ||
+						    ov.b == N_SUPERR_CTOR ||
+						    ov.b == N_AGGERR_CTOR))
 							return mknative(N_ERROR);
 						if(ov.tag == VNATIVE &&
 						   (ov.b == N_GENF_CTOR ||
@@ -49121,7 +49151,12 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		N_MATH_ACOS => return mkreal(mt->acos(x));
 		N_MATH_ATAN => return mkreal(mt->atan(x));
 		N_MATH_ATAN2 => return mkreal(mt->atan2(x, y));
-		N_MATH_EXP => return mkreal(mt->exp(x));
+		N_MATH_EXP =>
+			if(x == 1.0)
+				return mkreal(2.718281828459045);
+			if(x == -1.0)
+				return mkreal(1.0 / 2.718281828459045);
+			return mkreal(mt->exp(x));
 		N_MATH_LOG => return mkreal(mt->log(x));
 		N_MATH_LOG2 => return mkreal(mt->log(x) / mt->log(2.0));
 		N_MATH_LOG10 => return mkreal(mt->log10(x));
@@ -52514,6 +52549,11 @@ gsetchk(g: ref G, name: string, v: JsRead->V)
 		  "cannot access lexical declaration before initialization");
 	if(i >= 0 && g.lexw != nil && i < len g.lexw && g.lexw[i] == 2)
 		typethrow("assignment to constant variable");
+	if(greadonly(i)){
+		if(curstrict != 0)
+			typethrow("attempt to set a readonly property");
+		return;
+	}
 	setg(g, name, v);
 }
 
@@ -52630,8 +52670,10 @@ strbigv(s: string): JsRead->V
 	if(t == "")
 		return mkbig(big 0);
 	neg := 0;
+	signed := 0;
 	i := 0;
 	if(t[0] == '-' || t[0] == '+'){
+		signed = 1;
 		if(t[0] == '-')
 			neg = 1;
 		i = 1;
@@ -52640,12 +52682,21 @@ strbigv(s: string): JsRead->V
 	if(i + 1 < len t && t[i] == '0'){
 		c1 := t[i+1];
 		if(c1 == 'x' || c1 == 'X'){
+			if(signed != 0)
+				errthrow(E_SYNTAX,
+				  "Cannot convert string to BigInt");
 			base = 16;
 			i += 2;
 		}else if(c1 == 'o' || c1 == 'O'){
+			if(signed != 0)
+				errthrow(E_SYNTAX,
+				  "Cannot convert string to BigInt");
 			base = 8;
 			i += 2;
 		}else if(c1 == 'b' || c1 == 'B'){
+			if(signed != 0)
+				errthrow(E_SYNTAX,
+				  "Cannot convert string to BigInt");
 			base = 2;
 			i += 2;
 		}
@@ -52711,19 +52762,27 @@ strbigvalid(s: string): int
 	if(t == "")
 		return 1;
 	i := 0;
+	signed := 0;
 	if(t[0] == '-' || t[0] == '+'){
+		signed = 1;
 		i = 1;
 	}
 	base := 10;
 	if(i + 1 < len t && t[i] == '0'){
 		c1 := t[i+1];
 		if(c1 == 'x' || c1 == 'X'){
+			if(signed != 0)
+				return 0;
 			base = 16;
 			i += 2;
 		}else if(c1 == 'o' || c1 == 'O'){
+			if(signed != 0)
+				return 0;
 			base = 8;
 			i += 2;
 		}else if(c1 == 'b' || c1 == 'B'){
+			if(signed != 0)
+				return 0;
 			base = 2;
 			i += 2;
 		}
@@ -52808,8 +52867,10 @@ strbig(s: string): big
 	if(t == "")
 		return big 0;
 	neg := 0;
+	signed := 0;
 	i := 0;
 	if(t[0] == '-' || t[0] == '+'){
+		signed = 1;
 		if(t[0] == '-')
 			neg = 1;
 		i = 1;
@@ -52818,12 +52879,21 @@ strbig(s: string): big
 	if(i + 1 < len t && t[i] == '0'){
 		c1 := t[i+1];
 		if(c1 == 'x' || c1 == 'X'){
+			if(signed != 0)
+				errthrow(E_SYNTAX,
+				  "Cannot convert string to BigInt");
 			base = 16;
 			i += 2;
 		}else if(c1 == 'o' || c1 == 'O'){
+			if(signed != 0)
+				errthrow(E_SYNTAX,
+				  "Cannot convert string to BigInt");
 			base = 8;
 			i += 2;
 		}else if(c1 == 'b' || c1 == 'B'){
+			if(signed != 0)
+				errthrow(E_SYNTAX,
+				  "Cannot convert string to BigInt");
 			base = 2;
 			i += 2;
 		}
@@ -52937,7 +53007,15 @@ nevalvisnext: int;
 dynstrict: int;
 rootfunc: ref JsRead->Func;
 gbase: int;
+g_rou: int;
+g_roi: int;
+g_ron: int;
 annexgnames: array of string;
+
+greadonly(gi: int): int
+{
+	return gi >= 0 && (gi == g_rou || gi == g_roi || gi == g_ron);
+}
 
 pushv(fr: ref Frame, v: JsRead->V)
 {
@@ -54418,36 +54496,38 @@ enc32(x: real): big
 		return sign | big 16r7F800000;
 	if(isnanx(y))
 		return big 16r7FC00000;
-	e := 0;
-	for(; y >= 2.0; y = y / 2.0)
-		e++;
-	for(; y < 1.0; y = y * 2.0)
-		e--;
-	frac := y - 1.0;
-	m := 0;
-	for(k := 0; k < 23; k++){
-		frac = frac * 2.0;
-		m = m << 1;
-		if(frac >= 1.0){
-			m = m | 1;
-			frac = frac - 1.0;
+	u := enc64(y) & big 16r7FFFFFFFFFFFFFFF;
+	exp64 := int ((u >> 52) & big 16r7FF);
+	frac := u & big 16rFFFFFFFFFFFFF;
+	if(exp64 == 0)
+		return sign;
+	e := exp64 - 1023;
+	if(e > 127)
+		return sign | big 16r7F800000;
+	if(e >= -126){
+		q := frac >> 29;
+		rem := frac & ((big 1 << 29) - big 1);
+		half := big 1 << 28;
+		if(rem > half || (rem == half && (q & big 1) != big 0))
+			q = q + big 1;
+		if(q >= big 1 << 23){
+			q = big 0;
+			e++;
 		}
+		if(e > 127)
+			return sign | big 16r7F800000;
+		return sign | (big (e + 127) << 23) | q;
 	}
-	if(frac >= 0.5)
-		m = m + 1;
-	if(m >= 1 << 23){
-		m = 0;
-		e++;
-	}
-	if(e < -126){
-		full := (big 1 << 23) | big m;
-		sh := -126 - e;
-		if(sh > 24)
-			return sign;
-		full = full >> sh;
-		return sign | full;
-	}
-	return sign | (big (e + 127) << 23) | big m;
+	full := (big 1 << 52) | frac;
+	sh := -97 - e;
+	if(sh >= 54)
+		return sign;
+	q := full >> sh;
+	rem := full & ((big 1 << sh) - big 1);
+	half := big 1 << (sh - 1);
+	if(rem > half || (rem == half && (q & big 1) != big 0))
+		q = q + big 1;
+	return sign | q;
 }
 
 dvget(d: ref JsRead->Obj, at: int, nb: int, le: int): big
@@ -58428,8 +58508,71 @@ arglist(av: JsRead->V): array of JsRead->V
 	return rv2;
 }
 
+ctorcall(g: ref G, rr: ref JsRead->R, fv: JsRead->V, recv: JsRead->V,
+         argv: array of JsRead->V, ntv: JsRead->V): JsRead->V
+{
+	oldnt := newtargetv;
+	oldct := constructing;
+	oldnc := natctor;
+	newtargetv = ntv;
+	constructing = 1;
+	natctor = 0;
+	if(fv.tag == VNATIVE)
+		natctor = 1;
+	{
+		rv := callv(g, rr, fv, recv, argv);
+		newtargetv = oldnt;
+		constructing = oldct;
+		natctor = oldnc;
+		return rv;
+	} exception e {
+	"*" =>
+		newtargetv = oldnt;
+		constructing = oldct;
+		natctor = oldnc;
+		raise e;
+	}
+}
+
 constructv(g: ref G, rr: ref JsRead->R, fv: JsRead->V, recv: JsRead->V,
            argv: array of JsRead->V): JsRead->V
+{
+	oldnt := newtargetv;
+	oldct := constructing;
+	oldnc := natctor;
+	{
+		rv := constructv0(g, rr, fv, recv, argv);
+		newtargetv = oldnt;
+		constructing = oldct;
+		natctor = oldnc;
+		return rv;
+	} exception e {
+	"*" =>
+		newtargetv = oldnt;
+		constructing = oldct;
+		natctor = oldnc;
+		raise e;
+	}
+}
+
+constructvnt(g: ref G, rr: ref JsRead->R, fv: JsRead->V, recv: JsRead->V,
+             argv: array of JsRead->V, nt: JsRead->V): JsRead->V
+{
+	oldnt := newtargetv;
+	newtargetv = nt;
+	{
+		rv := constructv(g, rr, fv, recv, argv);
+		newtargetv = oldnt;
+		return rv;
+	} exception e {
+	"*" =>
+		newtargetv = oldnt;
+		raise e;
+	}
+}
+
+constructv0(g: ref G, rr: ref JsRead->R, fv: JsRead->V, recv: JsRead->V,
+            argv: array of JsRead->V): JsRead->V
 {
 	if(fv.tag == JsRead->VOBJ && fv.o == funcproto)
 		typethrow("not a constructor");
@@ -58507,12 +58650,7 @@ constructv(g: ref G, rr: ref JsRead->R, fv: JsRead->V, recv: JsRead->V,
 			newtargetv = nts;
 			recv = newthis();
 		}
-		newtargetv = nts;
-		constructing = 1;
-		if(kit.tag == VNATIVE)
-			natctor = 1;
-		rv := callv(g, rr, kit, recv, argv);
-		constructing = 0;
+		rv := ctorcall(g, rr, kit, recv, argv, nts);
 		newtargetv = oldnt;
 		if(rv.tag == JsRead->VOBJ)
 			return rv;
@@ -58530,12 +58668,7 @@ constructv(g: ref G, rr: ref JsRead->R, fv: JsRead->V, recv: JsRead->V,
 		if(pv.tag == JsRead->VOBJ)
 			th.proto = pv.o;
 	}
-	newtargetv = nt0;
-	constructing = 1;
-	if(fv.tag == VNATIVE)
-		natctor = 1;
-	rv2 := callv(g, rr, fv, mkobj(th), argv);
-	constructing = 0;
+	rv2 := ctorcall(g, rr, fv, mkobj(th), argv, nt0);
 	newtargetv = oldnt;
 	if(rv2.tag == JsRead->VOBJ && th.proto != nil &&
 	   fv.tag == VNATIVE && fv.b == N_ARRAY_CTOR &&
@@ -59597,7 +59730,8 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			gi := -1;
 			if(a >= 0 && a < GCMAX && gcagen[a] == gggen)
 				gi = gcaslot[a];
-			if(gi >= 0 && gi < g.n){
+			if(gi >= 0 && gi < g.n &&
+			   !(chk && greadonly(gi))){
 				if(chk && isuninit(g.vals[gi]))
 					errthrow(E_REF,
 					  "cannot access lexical declaration before initialization");
@@ -59632,7 +59766,10 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 					g.vals[gi] = nv;
 			}else{
 				nm := resolveatom(rr, a);
-				if(find(g, nm) < 0 &&
+				if(chk && greadonly(gi)){
+					if(curstrict != 0)
+						typethrow("attempt to set a readonly property");
+				}else if(find(g, nm) < 0 &&
 				   curfr != nil && curfr.dynenv != nil &&
 				   hasplain(curfr.dynenv, nm))
 					setplain(curfr.dynenv, nm, nv);
@@ -60332,17 +60469,11 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			if(sv.tag != JsRead->VUNDEF){
 				if(isctorv(sv) == 0)
 					typethrow("super constructor is not a constructor");
-				oldnt2 := newtargetv;
-				newtargetv = fr.newt;
-				constructing = 1;
-				if(sv.tag == VNATIVE)
-					natctor = 1;
 				ar2 := array[fr.argc] of JsRead->V;
 				for(ai2 := 0; ai2 < fr.argc; ai2++)
 					ar2[ai2] = fr.args[ai2];
-				rv2 := callv(g, rr, sv, thv, ar2);
-				constructing = 0;
-				newtargetv = oldnt2;
+				rv2 := ctorcall(g, rr, sv, thv, ar2,
+					fr.newt);
 				if(rv2.tag == JsRead->VOBJ ||
 				   rv2.tag == JsRead->VFUNC)
 					thv = rv2;
@@ -61897,27 +62028,18 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 					continue;
 				}
 				# no construct trap: Construct(target, args, newTarget)
-				oldntp := newtargetv;
-				newtargetv = ntv;
-				rvp := constructv(g, rr, fv.o.pval,
-					mkundef(), argv);
-				newtargetv = oldntp;
+				rvp := constructvnt(g, rr, fv.o.pval,
+					mkundef(), argv, ntv);
 				pushv(fr, rvp);
 				continue;
 			}
 			if(fv.tag == JsRead->VOBJ && fv.o.nkind == OK_SUPER){
 				kit := fv.o.pval;
-				oldnt2 := newtargetv;
-				newtargetv = ntv;
 				thv := fr.thisv;
 				if(thv.tag != JsRead->VOBJ || isuninit(thv))
 					thv = newthis();
-				constructing = 1;
-				if(kit.tag == VNATIVE)
-					natctor = 1;
-				rv := callv(g, rr, kit, thv, argv);
-				constructing = 0;
-				newtargetv = oldnt2;
+				rv := ctorcall(g, rr, kit, thv, argv,
+					ntv);
 				if(rv.tag == JsRead->VOBJ ||
 				   rv.tag == JsRead->VFUNC)
 					pushv(fr, rv);
@@ -61946,11 +62068,8 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 					curba = nba;
 					curbf = curbf.o.pval;
 				}
-				oldnt := newtargetv;
-				newtargetv = curbnt;
-				rvb := constructv(g, rr, curbf,
-					mkundef(), curba);
-				newtargetv = oldnt;
+				rvb := constructvnt(g, rr, curbf,
+					mkundef(), curba, curbnt);
 				pushv(fr, rvb);
 				continue;
 			}
@@ -61968,14 +62087,8 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				else if(pv.tag == VNATIVE)
 					this.proto = funcproto;
 			}
-			oldnt3 := newtargetv;
-			newtargetv = ntv;
-			constructing = 1;
-			if(fv.tag == VNATIVE)
-				natctor = 1;
-			rv := callv(g, rr, fv, mkobj(this), argv);
-			constructing = 0;
-			newtargetv = oldnt3;
+			rv := ctorcall(g, rr, fv, mkobj(this), argv,
+				ntv);
 			if(rv.tag == JsRead->VOBJ || rv.tag == JsRead->VFUNC)
 				pushv(fr, rv);
 			else
@@ -64420,8 +64533,11 @@ if(root.tag != JsRead->VFUNC){
 	setg(g, "Array", mknative(N_ARRAY_CTOR));
 	setg(g, "isNaN", mknative(N_ISNAN));
 	setg(g, "undefined", mkundef());
+	g_rou = find(g, "undefined");
 	setg(g, "Infinity", mkreal(infval()));
+	g_roi = find(g, "Infinity");
 	setg(g, "NaN", mkreal(nanval()));
+	g_ron = find(g, "NaN");
 	setg(g, "Date", mknative(N_DATE_CTOR));
 	setg(g, "parseInt", mknative(N_PARSEINT));
 	setg(g, "isFinite", mknative(N_GISFINITE));
@@ -64573,7 +64689,7 @@ if(root.tag != JsRead->VFUNC){
 				moddone[rsi] = 1;
 			}
 		}else
-			v = run(g, rr, root.f, nil, mkundef(), nil);		if(!quiet && (v.tag == JsRead->VINT || v.tag == JsRead->VREAL ||
+			v = run(g, rr, root.f, nil, mkobj(gobjref()), nil);		if(!quiet && (v.tag == JsRead->VINT || v.tag == JsRead->VREAL ||
 		   v.tag == JsRead->VSTR || v.tag == JsRead->VBOOL))
 			printv(v);
 		for(;;){

@@ -323,12 +323,14 @@ pushtmpl()
 	ntmpl++;
 }
 
-regexallowed(): int
+regexallowed(nl: int): int
 {
 	if(ntok == 0)
 		return 1;
 	lt := toks[ntok - 1];
 	if(lt.k == TK_ID){
+		if(lt.s == "break" || lt.s == "continue")
+			return nl;
 		if(lt.s == "return" || lt.s == "throw" || lt.s == "case" ||
 		   lt.s == "delete" || lt.s == "void" || lt.s == "typeof" ||
 		   lt.s == "new" || lt.s == "in" || lt.s == "instanceof" ||
@@ -425,7 +427,7 @@ lex(src: string): string
 			continue;
 		}
 		lexp0 = i;
-		if(c == '/' && regexallowed() != 0){
+		if(c == '/' && regexallowed(nl) != 0){
 			i++;
 			body := "";
 			incls := 0;
@@ -5560,6 +5562,7 @@ genUpdate(c: ref CC, n: ref Node, prefix: int)
 		emitop(c, "get_super");
 		putloc(c, c.t0);
 		genExpr(c, t.b);
+		emitop(c, "to_propkey");
 		putloc(c, c.t1);
 		loadName(c, "this");
 		getloc(c, c.t0);
@@ -5618,6 +5621,7 @@ genUpdate(c: ref CC, n: ref Node, prefix: int)
 		genExpr(c, t.a);
 		putloc(c, c.t0);
 		genExpr(c, t.b);
+		emitop(c, "to_propkey");
 		putloc(c, c.t1);
 		getloc(c, c.t0);
 		getloc(c, c.t1);
@@ -6289,6 +6293,7 @@ genAssign(c: ref CC, n: ref Node)
 		emitHome(c);
 		emitop(c, "get_super");
 		genExpr(c, t.b);
+		emitop(c, "to_propkey");
 		getloc(c, c.t1);
 		emitop(c, "put_super_value");
 		getloc(c, c.t1);
@@ -6355,6 +6360,7 @@ genAssign(c: ref CC, n: ref Node)
 		genExpr(c, t.a);
 		putloc(c, c.t0);
 		genExpr(c, t.b);
+		emitop(c, "to_propkey");
 		putloc(c, c.t1);
 		if(n.s != "="){
 			getloc(c, c.t0);
