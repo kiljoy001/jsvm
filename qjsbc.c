@@ -82,6 +82,36 @@ pp_idpart(int c)
     return pp_idstart(c) || (c >= '0' && c <= '9');
 }
 
+static int
+pp_hex(int c)
+{
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+        (c >= 'A' && c <= 'F');
+}
+
+/* consume a JS Unicode escape \uXXXX or \u{...} at p, return end or -1 */
+static long
+pp_uescape(const char *s, long n, long p)
+{
+    long q;
+    if(p + 1 >= n || s[p] != '\\' || s[p + 1] != 'u')
+        return -1;
+    q = p + 2;
+    if(q < n && s[q] == '{'){
+        q++;
+        long h = q;
+        while(q < n && pp_hex((unsigned char)s[q]))
+            q++;
+        if(q == h || q - h > 6 || q >= n || s[q] != '}')
+            return -1;
+        return q + 1;
+    }
+    for(int i = 0; i < 4; i++, q++)
+        if(q >= n || !pp_hex((unsigned char)s[q]))
+            return -1;
+    return q;
+}
+
 static void
 pp_app(char **buf, size_t *len, size_t *cap, const char *s, size_t n)
 {
@@ -317,12 +347,26 @@ preprocess_accessors(const char *src, long n, long *outlen)
                             p++;
                         }
                         ne = p;
-                    }else if(pp_idstart((unsigned char)src[p])){
-                        p++;
-                        while(p < n && pp_idpart((unsigned char)src[p]))
-                            p++;
-                        ne = p;
-                    }else if(src[p] >= '0' && src[p] <= '9'){
+                    }else{
+                        long ue = pp_uescape(src, n, p);
+                        if(pp_idstart((unsigned char)src[p]) || ue >= 0){
+                            if(ue >= 0)
+                                p = ue;
+                            else
+                                p++;
+                            for(;;){
+                                if(p < n &&
+                                   pp_idpart((unsigned char)src[p])){
+                                    p++;
+                                    continue;
+                                }
+                                long ue2 = pp_uescape(src, n, p);
+                                if(ue2 < 0)
+                                    break;
+                                p = ue2;
+                            }
+                            ne = p;
+                        }else if(src[p] >= '0' && src[p] <= '9'){
                         p++;
                         while(p < n && (pp_idpart((unsigned char)src[p]) ||
                               src[p] == '.'))
@@ -330,6 +374,7 @@ preprocess_accessors(const char *src, long n, long *outlen)
                         ne = p;
                     }else
                         okp = 0;
+                    }
                 }
                 if(okp){
                     while(p < n && (src[p] == ' ' || src[p] == '\t'))

@@ -113,6 +113,7 @@ Obj: adt {
 	hkeys:	array of int;	# weak collection hash table
 	hvals:	array of int;
 	wid:	int;		# weak collection key identity
+	phash:	array of int;	# property-name hash table (index + 1)
 };
 
 Func: adt {

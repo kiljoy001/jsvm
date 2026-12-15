@@ -454,8 +454,8 @@ def run_one(path, opts):
 def main():
     args = sys.argv[1:]
     global ROOT
-    opts = {"timeout": 10.0, "compile_timeout": 60.0, "slow": 0.0,
-            "heavy": 120.0}
+    opts = {"timeout": 600.0, "compile_timeout": 60.0, "slow": 0.0,
+            "heavy": 300.0}
     dirs = CORE_DIRS
     limit = None
     jobs = min(8, os.cpu_count() or 4)

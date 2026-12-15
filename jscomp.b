@@ -49,6 +49,7 @@ Node: adt {
 	a,b,c,d:	ref Node;
 	kids:	array of ref Node;
 	n:	int;
+	cap:	int;
 	paren:	int;
 	opt:	int;
 	src:	string;
@@ -116,11 +117,43 @@ listjoin(a: array of ref Node, n: int, b: array of ref Node, m: int): array of r
 	return na;
 }
 
+nodeadd(n: ref Node, v: ref Node)
+{
+	if(n.n >= n.cap){
+		nc := n.cap * 2;
+		if(nc < 8)
+			nc = 8;
+		na := array[nc] of ref Node;
+		for(i := 0; i < n.n; i++)
+			na[i] = n.kids[i];
+		n.kids = na;
+		n.cap = nc;
+	}
+	n.kids[n.n] = v;
+	n.n++;
+}
+
 # ---------------- tokenizer ----------------
 
-toks: array of Tok;
+TOKCH: con 65536;
+
+TokChunk: adt {
+	k:	array of byte;
+	aux:	array of int;
+	iv:	array of int;
+	nl:	array of byte;
+	esc:	array of byte;
+	p0:	array of int;
+	p1:	array of int;
+};
+
+tokchunks: array of ref TokChunk;
+toknch: int;
+tokstrs: array of string;
+toknstr: int;
+tokstrcap: int;
+punctab: array of string;
 ntok: int;
-tokcap: int;
 tmplBr: array of int;
 ntmpl: int;
 tp: int;
@@ -229,27 +262,188 @@ isalnum(c: int): int
 	return 0;
 }
 
-puttok(k: int, s: string, iv: int, rv: real, nl: int)
+tokslot(): (ref TokChunk, int)
 {
-	if(ntok >= tokcap){
-		nc := tokcap * 2;
+	bi := ntok / TOKCH;
+	if(bi >= toknch){
+		if(toknch >= len tokchunks){
+			nc := len tokchunks * 2;
+			if(nc < 4)
+				nc = 4;
+			na := array[nc] of ref TokChunk;
+			for(i := 0; i < toknch; i++)
+				na[i] = tokchunks[i];
+			tokchunks = na;
+		}
+		c := ref TokChunk;
+		c.k = array[TOKCH] of byte;
+		c.aux = array[TOKCH] of int;
+		c.iv = array[TOKCH] of int;
+		c.nl = array[TOKCH] of byte;
+		c.esc = array[TOKCH] of byte;
+		c.p0 = array[TOKCH] of int;
+		c.p1 = array[TOKCH] of int;
+		tokchunks[toknch] = c;
+		toknch++;
+	}
+	return (tokchunks[bi], ntok % TOKCH);
+}
+
+tokkind(i: int): int
+{
+	if(i < 0 || i >= ntok)
+		return TK_EOF;
+	return int tokchunks[i / TOKCH].k[i % TOKCH];
+}
+
+tokauxget(i: int): int
+{
+	if(i < 0 || i >= ntok)
+		return -1;
+	return tokchunks[i / TOKCH].aux[i % TOKCH];
+}
+
+tokivget(i: int): int
+{
+	if(i < 0 || i >= ntok)
+		return 0;
+	return tokchunks[i / TOKCH].iv[i % TOKCH];
+}
+
+toknlget(i: int): int
+{
+	if(i < 0 || i >= ntok)
+		return 0;
+	return int tokchunks[i / TOKCH].nl[i % TOKCH];
+}
+
+tokescget(i: int): int
+{
+	if(i < 0 || i >= ntok)
+		return 0;
+	return int tokchunks[i / TOKCH].esc[i % TOKCH];
+}
+
+tokescset(i: int, v: int)
+{
+	if(i >= 0 && i < ntok)
+		tokchunks[i / TOKCH].esc[i % TOKCH] = byte v;
+}
+
+tokp0get(i: int): int
+{
+	if(i < 0 || i >= ntok)
+		return 0;
+	return tokchunks[i / TOKCH].p0[i % TOKCH];
+}
+
+tokp1get(i: int): int
+{
+	if(i < 0 || i >= ntok)
+		return 0;
+	return tokchunks[i / TOKCH].p1[i % TOKCH];
+}
+
+strpooladd(s: string): int
+{
+	if(s == "")
+		return -1;
+	if(toknstr >= tokstrcap){
+		nc := tokstrcap * 2;
 		if(nc < 64)
 			nc = 64;
-		na := array[nc] of Tok;
-		for(i := 0; i < ntok; i++)
-			na[i] = toks[i];
-		toks = na;
-		tokcap = nc;
+		na := array[nc] of string;
+		for(i := 0; i < toknstr; i++)
+			na[i] = tokstrs[i];
+		tokstrs = na;
+		tokstrcap = nc;
 	}
-	toks[ntok].k = k;
-	toks[ntok].s = s;
-	toks[ntok].iv = iv;
-	toks[ntok].rv = rv;
-	toks[ntok].nl = nl;
-	toks[ntok].p0 = lexp0;
-	toks[ntok].p1 = lexp1;
-	toks[ntok].esc = 0;
+	tokstrs[toknstr] = s;
+	toknstr++;
+	return toknstr - 1;
+}
+
+puttok(k: int, s: string, iv: int, rv: real, nl: int)
+{
+	(c, j) := tokslot();
+	c.k[j] = byte k;
+	c.aux[j] = strpooladd(s);
+	c.iv[j] = iv;
+	c.nl[j] = byte nl;
+	c.esc[j] = byte 0;
+	c.p0[j] = lexp0;
+	c.p1[j] = lexp1;
 	ntok++;
+}
+
+puttokp(pi: int, iv: int, nl: int)
+{
+	(c, j) := tokslot();
+	c.k[j] = byte TK_PUNC;
+	c.aux[j] = pi;
+	c.iv[j] = iv;
+	c.nl[j] = byte nl;
+	c.esc[j] = byte 0;
+	c.p0[j] = lexp0;
+	c.p1[j] = lexp1;
+	ntok++;
+}
+
+tokstr(i: int): string
+{
+	if(i < 0 || i >= ntok)
+		return "";
+	ci := i / TOKCH;
+	cj := i % TOKCH;
+	k := int tokchunks[ci].k[cj];
+	if(k == TK_PUNC){
+		pi := tokchunks[ci].aux[cj];
+		if(pi >= 0 && pi < len punctab)
+			return punctab[pi];
+		return "";
+	}
+	if(k == TK_EOF)
+		return "";
+	si := tokchunks[ci].aux[cj];
+	if(si >= 0 && si < toknstr)
+		return tokstrs[si];
+	return "";
+}
+
+tokget(i: int): Tok
+{
+	t: Tok;
+	if(i < 0 || i >= ntok){
+		t.k = TK_EOF;
+		t.s = "";
+		t.rv = 0.0;
+		t.iv = 0;
+		t.nl = 0;
+		t.p0 = 0;
+		t.p1 = 0;
+		t.esc = 0;
+		return t;
+	}
+	ci := i / TOKCH;
+	cj := i % TOKCH;
+	c := tokchunks[ci];
+	t.k = int c.k[cj];
+	t.s = tokstr(i);
+	t.rv = 0.0;
+	t.iv = c.iv[cj];
+	t.nl = int c.nl[cj];
+	t.p0 = c.p0[cj];
+	t.p1 = c.p1[cj];
+	t.esc = int c.esc[cj];
+	if(t.k == TK_NUM){
+		ishex := 0;
+		if(len t.s >= 2 && t.s[0] == '0' &&
+		   (t.s[1] == 'x' || t.s[1] == 'X'))
+			ishex = 1;
+		(ivx, rvx) := numvaltxt(t.s, ishex);
+		t.rv = rvx;
+	}
+	return t;
 }
 
 haspre(i: int, p: string): int
@@ -373,14 +567,14 @@ regexallowed(nl: int): int
 {
 	if(ntok == 0)
 		return 1;
-	lt := toks[ntok - 1];
+	lt := tokget(ntok - 1);
 	if(lt.k == TK_ID){
 		if(lt.s == "break" || lt.s == "continue")
 			return nl;
 		if(lt.s == "return" || lt.s == "throw" || lt.s == "case" ||
 		   lt.s == "delete" || lt.s == "void" || lt.s == "typeof" ||
 		   lt.s == "new" || lt.s == "in" || lt.s == "instanceof" ||
-		   lt.s == "yield" || lt.s == "await" || lt.s == "else" ||
+		   lt.s == "yield" || lt.s == "else" ||
 		   lt.s == "do")
 			return 1;
 		return 0;
@@ -400,9 +594,21 @@ regexallowed(nl: int): int
 
 lex(src: string): string
 {
-	toks = nil;
+	tokchunks = nil;
+	toknch = 0;
+	tokstrs = nil;
+	toknstr = 0;
+	tokstrcap = 0;
 	ntok = 0;
-	tokcap = 0;
+	pl := array[] of {
+		">>>=", "===", "!==", "**=", "<<=", ">>=", "&&=", "||=", "??=",
+		"...", ">>>", "=>", "==", "!=", "<=", ">=", "&&", "||", "??",
+		"++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=",
+		"**", "<<", ">>", "?.",
+		"{", "}", "(", ")", "[", "]", ";", ",", "<", ">", "+", "-",
+		"*", "/", "%", "&", "|", "^", "!", "~", "?", ":", "=", ".", "#"
+	};
+	punctab = pl;
 	tmplBr = nil;
 	ntmpl = 0;
 	srcs = src;
@@ -473,6 +679,54 @@ lex(src: string): string
 			continue;
 		}
 		lexp0 = i;
+		if((c == '{' || c == '}') &&
+		   !(c == '}' && ntmpl > 0 && tmplBr[ntmpl-1] == 0)){
+			lexp1 = i + 1;
+			piv := 0;
+			if(c == '{'){
+				blk := 0;
+				if(ntok == 0)
+					blk = 1;
+				else{
+					lt := tokget(ntok-1);
+					if(lt.k == TK_PUNC &&
+					   (lt.s == ")" || lt.s == ";" ||
+					    lt.s == "}" || lt.s == "{"))
+						blk = 1;
+					else if(lt.k == TK_ID &&
+					   (lt.s == "else" ||
+					    lt.s == "do" ||
+					    lt.s == "try" ||
+					    lt.s == "finally"))
+						blk = 1;
+					else if(lt.k == TK_ID &&
+					   ntok >= 2 &&
+					   tokstr(ntok-2) == "class")
+						blk = 1;
+				}
+				if(nbt < 256)
+					bt[nbt++] = blk;
+				piv = blk;
+				puttokp(33, piv, nl);
+			}else{
+				if(nbt > 0){
+					nbt--;
+					piv = bt[nbt];
+				}
+				puttokp(34, piv, nl);
+			}
+			if(ntmpl > 0){
+				if(c == '{')
+					tmplBr[ntmpl-1] =
+						tmplBr[ntmpl-1] + 1;
+				else
+					tmplBr[ntmpl-1] =
+						tmplBr[ntmpl-1] - 1;
+			}
+			i++;
+			nl = 0;
+			continue;
+		}
 		if(c == '/' && regexallowed(nl) != 0){
 			i++;
 			body := "";
@@ -589,7 +843,7 @@ lex(src: string): string
 				return "SyntaxError: invalid identifier";
 			lexp1 = i;
 			puttok(TK_ID, name, 0, 0.0, nl);
-			toks[ntok-1].esc = hadEsc;
+			tokescset(ntok-1, hadEsc);
 			nl = 0;
 			continue;
 		}
@@ -813,14 +1067,6 @@ lex(src: string): string
 			continue;
 		}
 		# punctuators, longest first
-		pl := array[] of {
-			">>>=", "===", "!==", "**=", "<<=", ">>=", "&&=", "||=", "??=",
-			"...", ">>>", "=>", "==", "!=", "<=", ">=", "&&", "||", "??",
-			"++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=",
-			"**", "<<", ">>", "?.",
-			"{", "}", "(", ")", "[", "]", ";", ",", "<", ">", "+", "-",
-			"*", "/", "%", "&", "|", "^", "!", "~", "?", ":", "=", ".", "#"
-		};
 		got := 0;
 		for(pi := 0; pi < len pl; pi++){
 			if(haspre(i, pl[pi])){
@@ -830,7 +1076,7 @@ lex(src: string): string
 					if(ntok == 0)
 						blk = 1;
 					else{
-						lt := toks[ntok-1];
+						lt := tokget(ntok-1);
 						if(lt.k == TK_PUNC &&
 						   (lt.s == ")" || lt.s == ";" ||
 						    lt.s == "}" || lt.s == "{"))
@@ -843,7 +1089,7 @@ lex(src: string): string
 							blk = 1;
 						else if(lt.k == TK_ID &&
 						   ntok >= 2 &&
-						   toks[ntok-2].s == "class")
+						   tokstr(ntok-2) == "class")
 							blk = 1;
 					}
 					if(nbt < 256)
@@ -856,7 +1102,7 @@ lex(src: string): string
 					}
 				}
 				lexp1 = i + len pl[pi];
-				puttok(TK_PUNC, pl[pi], piv, 0.0, nl);
+				puttokp(pi, piv, nl);
 				if(ntmpl > 0){
 					if(pl[pi] == "{")
 						tmplBr[ntmpl-1] =
@@ -980,8 +1226,8 @@ numkey(t: Tok): string
 cur(): Tok
 {
 	if(tp >= ntok || tp < 0)
-		return toks[ntok - 1];
-	return toks[tp];
+		return tokget(ntok - 1);
+	return tokget(tp);
 }
 
 tokis(k: int, s: string): int
@@ -989,7 +1235,7 @@ tokis(k: int, s: string): int
 	if(tp < 0)
 		return 0;
 	if(tp >= ntok) return 0;
-	t := toks[tp];
+	t := tokget(tp);
 	return t.k == k && t.s == s;
 }
 
@@ -1002,13 +1248,14 @@ ideq(s: string): int
 {
 	if(tp < 0 || tp >= ntok)
 		return 0;
-	t := toks[tp];
+	t := tokget(tp);
 	return t.k == TK_ID && t.s == s && t.esc == 0;
 }
 
 adv(): ref Tok
 {
-	t := ref toks[tp];
+	tt := tokget(tp);
+	t := ref tt;
 	if(tp < ntok - 1)
 		tp++;
 	return t;
@@ -1068,7 +1315,7 @@ semi()
 	if(eatp(";"))
 		return;
 	if(tp < ntok){
-		t := toks[tp];
+		t := tokget(tp);
 		if(t.k == TK_EOF || t.s == "}" || t.nl != 0)
 			return;
 	}
@@ -1080,13 +1327,17 @@ parseProgram(): ref Node
 	n := mknode(NK_PROGRAM);
 	n.kids = nil;
 	n.n = 0;
-	while(tp < ntok && toks[tp].k != TK_EOF){
+	while(tp < ntok && tokkind(tp) != TK_EOF){
+		if(tp + 1 < ntok &&
+		   tokkind(tp) == TK_PUNC && tokstr(tp) == "{" &&
+		   tokkind(tp+1) == TK_PUNC && tokstr(tp+1) == "}"){
+			tp += 2;
+			continue;
+		}
 		s := parseStatement();
 		if(perr != "") return n;
-		if(s != nil){
-			n.kids = listadd(n.kids, n.n, s);
-			n.n++;
-		}
+		if(s != nil)
+			nodeadd(n, s);
 	}
 	return n;
 }
@@ -1135,11 +1386,20 @@ parseBlock(): ref Node
 	n := mknode(NK_BLOCK);
 	expectp("{");
 	while(perr == "" && tp < ntok && !punc("}")){
-		s := parseStatement();
-		if(s != nil){
-			n.kids = listadd(n.kids, n.n, s);
-			n.n++;
+		if(cur().k == TK_EOF)
+			break;
+		if(tp + 1 < ntok &&
+		   tokkind(tp) == TK_PUNC && tokstr(tp) == "{" &&
+		   tokkind(tp+1) == TK_PUNC && tokstr(tp+1) == "}"){
+			tp += 2;
+			continue;
 		}
+		oldtp := tp;
+		s := parseStatement();
+		if(s != nil)
+			nodeadd(n, s);
+		if(tp == oldtp && s == nil && perr == "")
+			break;
 	}
 	expectp("}");
 	noin = sv;
@@ -1204,23 +1464,23 @@ parseStatement(): ref Node
 			return nil;
 		}
 		if(t.s == "let" && tp + 1 < ntok &&
-		   toks[tp+1].k == TK_PUNC && toks[tp+1].s == ":")
+		   tokkind(tp+1) == TK_PUNC && tokstr(tp+1) == ":")
 			return parseLabelStmt();
 		if(usingok != 0 && t.s == "using" && t.esc == 0 &&
-		   tp + 1 < ntok && toks[tp+1].k == TK_ID &&
-		   toks[tp+1].nl == 0)
+		   tp + 1 < ntok && tokkind(tp+1) == TK_ID &&
+		   toknlget(tp+1) == 0)
 			return parseUsing();
 		if(t.s == "var" || t.s == "const" ||
 		   (t.s == "let" && tp + 1 < ntok &&
-		    (toks[tp+1].k == TK_ID ||
-		     (toks[tp+1].k == TK_PUNC &&
-		      (toks[tp+1].s == "[" || toks[tp+1].s == "{")))))
+		    (tokkind(tp+1) == TK_ID ||
+		     (tokkind(tp+1) == TK_PUNC &&
+		      (tokstr(tp+1) == "[" || tokstr(tp+1) == "{")))))
 			return parseVar(t.s);
 		if(t.s == "function")
 			return parseFunctionDecl(0);
 		if(t.s == "async" && t.esc == 0 && tp + 1 < ntok &&
-		   toks[tp+1].s == "function" &&
-		   toks[tp+1].esc == 0){
+		   tokstr(tp+1) == "function" &&
+		   tokescget(tp+1) == 0){
 			tp++;
 			ad := parseFunctionDecl(1);
 			if(ad != nil && ad.a != nil)
@@ -1253,7 +1513,7 @@ parseStatement(): ref Node
 			return mknode(NK_EMPTY);
 		}
 		if(t.s == "class" && tp + 1 < ntok &&
-		   toks[tp+1].k == TK_ID){
+		   tokkind(tp+1) == TK_ID){
 			cn := parseClass();
 			d := mknode(NK_CLASSDECL);
 			d.s = cn.s;
@@ -1261,8 +1521,8 @@ parseStatement(): ref Node
 			return d;
 		}
 		# label?
-		if(tp + 1 < ntok && toks[tp+1].k == TK_PUNC &&
-		   toks[tp+1].s == ":")
+		if(tp + 1 < ntok && tokkind(tp+1) == TK_PUNC &&
+		   tokstr(tp+1) == ":")
 			return parseLabelStmt();
 	}
 	e := parseExpr();
@@ -1316,9 +1576,9 @@ parseVar(kind: string): ref Node
 
 parseFunctionExpr(asyncf: int): ref Node
 {
-	start0 := toks[tp].p0;
+	start0 := tokp0get(tp);
 	if(asyncf != 0 && tp > 0)
-		start0 = toks[tp-1].p0;
+		start0 = tokp0get(tp-1);
 	tp++;
 	gen := 0;
 	if(punc("*")){
@@ -1360,8 +1620,8 @@ parseFunctionExpr(asyncf: int): ref Node
 	n.n = len params;
 	n.a = body;
 	if(tp > 0 && tp - 1 < ntok &&
-	   start0 <= toks[tp-1].p1)
-		n.src = srcs[start0:toks[tp-1].p1];
+	   start0 <= tokp1get(tp-1))
+		n.src = srcs[start0:tokp1get(tp-1)];
 	if(name != "")
 		n.iv = n.iv | F_NAMEDEXPR;
 	if(gen != 0)
@@ -1373,9 +1633,9 @@ parseFunctionExpr(asyncf: int): ref Node
 
 parseFunctionDecl(asyncf: int): ref Node
 {
-	start0 := toks[tp].p0;
+	start0 := tokp0get(tp);
 	if(asyncf != 0 && tp > 0)
-		start0 = toks[tp-1].p0;
+		start0 = tokp0get(tp-1);
 	tp++;
 	gen := 0;
 	if(punc("*")){
@@ -1413,8 +1673,8 @@ parseFunctionDecl(asyncf: int): ref Node
 	fnode.n = len params;
 	fnode.a = body;
 	if(tp > 0 && tp - 1 < ntok &&
-	   start0 <= toks[tp-1].p1)
-		fnode.src = srcs[start0:toks[tp-1].p1];
+	   start0 <= tokp1get(tp-1))
+		fnode.src = srcs[start0:tokp1get(tp-1)];
 	if(gen != 0)
 		fnode.iv = fnode.iv | F_GEN;
 	d := mknode(NK_FUNCDECL);
@@ -1575,6 +1835,10 @@ parseBindingTarget(): ref Node
 		return mkid("");
 	if(kwd(name))
 		perr = "SyntaxError: reserved word as identifier";
+	if(name == "await" && asyncparse > 0)
+		perr = "SyntaxError: await is not allowed";
+	if(name == "yield" && genparse > 0)
+		perr = "SyntaxError: yield is not allowed";
 	t := mkid(name);
 	if(eatp("=")){
 		as := mknode(NK_ASSIGN);
@@ -1691,7 +1955,7 @@ parseClassElement(): ref Node
 		# `static` is a member name when followed by a call or initializer
 		nm := "";
 		if(tp + 1 < ntok)
-			nm = toks[tp+1].s;
+			nm = tokstr(tp+1);
 		if(nm == "(" || nm == "=" || nm == ";" || nm == "}"){
 			# plain member named static
 		}else{
@@ -1708,7 +1972,7 @@ parseClassElement(): ref Node
 	if(ideq("async")){
 		nm := "";
 		if(tp + 1 < ntok)
-			nm = toks[tp+1].s;
+			nm = tokstr(tp+1);
 		if(nm != "(" && nm != "=" && nm != ";"){
 			tp++;
 			asyncf = 1;
@@ -1717,7 +1981,7 @@ parseClassElement(): ref Node
 	if(ideq("get") || ideq("set")){
 		nm := "";
 		if(tp + 1 < ntok)
-			nm = toks[tp+1].s;
+			nm = tokstr(tp+1);
 		if(nm != "(" && nm != "=" && nm != ";"){
 			if(ideq("get"))
 				kind = 2;
@@ -2082,7 +2346,7 @@ parseReturn(): ref Node
 {
 	tp++;
 	n := mknode(NK_RETURN);
-	if(!punc(";") && !punc("}") && toks[tp].k != TK_EOF && toks[tp].nl == 0)
+	if(!punc(";") && !punc("}") && tokkind(tp) != TK_EOF && toknlget(tp) == 0)
 		n.a = parseExpr();
 	semi();
 	return n;
@@ -2246,7 +2510,7 @@ parseAssign(): ref Node
 	left := parseConditional();
 	if(left == nil || perr != "") return left;
 	if(punc("=>")){
-		if(toks[tp].nl != 0)
+		if(toknlget(tp) != 0)
 			perr = "SyntaxError: line terminator before =>";
 		tp++;
 		params: array of ref Node = nil;
@@ -2463,7 +2727,7 @@ parseUnary(): ref Node
 		ctor: ref Node;
 		tp++;
 		if(punc(".") && tp + 1 < ntok &&
-		   toks[tp+1].s == "target" && toks[tp+1].esc == 0){
+		   tokstr(tp+1) == "target" && tokescget(tp+1) == 0){
 			if((evallow & 16r40) == 0)
 				perr = "SyntaxError: new.target not allowed";
 			tp += 2;
@@ -2663,7 +2927,7 @@ parsePostfix(e: ref Node): ref Node
 			e = n;
 			continue;
 		}
-		if((punc("++") || punc("--")) && toks[tp].nl == 0){
+		if((punc("++") || punc("--")) && toknlget(tp) == 0){
 			n := mknode(NK_POST);
 			n.s = cur().s;
 			n.a = e;
@@ -2774,14 +3038,14 @@ parsePrimary(): ref Node
 		if(t.s == "function")
 			return parseFunctionExpr(0);
 		if(t.s == "async" && t.esc == 0 && tp + 1 < ntok &&
-		   toks[tp+1].s == "function" &&
-		   toks[tp+1].esc == 0){
+		   tokstr(tp+1) == "function" &&
+		   tokescget(tp+1) == 0){
 			tp++;
 			return parseFunctionExpr(1);
 		}
 		if(t.s == "async" && t.esc == 0 && tp + 1 < ntok &&
-		   (toks[tp+1].s == "(" ||
-		    (toks[tp+1].k == TK_ID && toks[tp+1].s != "await"))){
+		   (tokstr(tp+1) == "(" ||
+		    (tokkind(tp+1) == TK_ID && tokstr(tp+1) != "await"))){
 			savea := tp;
 			savda := perr;
 			tp++;
@@ -2795,7 +3059,7 @@ parsePrimary(): ref Node
 				asyncparse = oldasp2;
 				inparams = oldinp2;
 				if(perr == "" && punc("=>")){
-					if(toks[tp].nl != 0)
+					if(toknlget(tp) != 0)
 						perr = "SyntaxError: line terminator before =>";
 					tp++;
 					aexpr := 1;
@@ -2817,7 +3081,7 @@ parsePrimary(): ref Node
 					return ar;
 				}
 			}else if(cur().k == TK_ID && cur().s != "await" &&
-			   tp + 1 < ntok && toks[tp+1].s == "=>"){
+			   tp + 1 < ntok && tokstr(tp+1) == "=>"){
 				aparams2 := listadd(nil, 0, mkid(cur().s));
 				tp += 2;
 				aexpr2 := 1;
@@ -2869,7 +3133,7 @@ parsePrimary(): ref Node
 		(nilp3, params) := parseParams();
 		inparams = oldinpl;
 		if(perr == "" && punc("=>")){
-			if(toks[tp].nl != 0)
+			if(toknlget(tp) != 0)
 				perr = "SyntaxError: line terminator before =>";
 			tp++;
 			isexpr := 1;
@@ -2934,19 +3198,19 @@ parsePrimary(): ref Node
 		n.n = 0;
 		hasproto := 0;
 		while(perr == "" && tp < ntok && !punc("}")){
-			propstart := toks[tp].p0;
+			propstart := tokp0get(tp);
 			computed := 0;
 			kind := 0;
 			gen := 0;
 			asyncf := 0;
 			if(ideq("async") && tp + 1 < ntok &&
-			   (propkeytok(toks[tp+1]) ||
-			    toks[tp+1].s == "*")){
+			   (propkeytok(tokget(tp+1)) ||
+			    tokstr(tp+1) == "*")){
 				tp++;
 				asyncf = 1;
 			}
 			if((ideq("get") || ideq("set")) &&
-			   tp + 1 < ntok && propkeytok(toks[tp+1])){
+			   tp + 1 < ntok && propkeytok(tokget(tp+1))){
 				if(ideq("get"))
 					kind = OF_GET;
 				else
@@ -3008,8 +3272,8 @@ parsePrimary(): ref Node
 				mfn.n = len params;
 				mfn.a = mbody;
 				if(tp > 0 && tp - 1 < ntok &&
-				   propstart <= toks[tp-1].p1)
-					mfn.src = srcs[propstart:toks[tp-1].p1];
+				   propstart <= tokp1get(tp-1))
+					mfn.src = srcs[propstart:tokp1get(tp-1)];
 				mfn.iv = mfn.iv | F_METHOD;
 				if(gen != 0)
 					mfn.iv = mfn.iv | F_GEN;
