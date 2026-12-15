@@ -9442,10 +9442,16 @@ veq(a: JsRead->V, b: JsRead->V): int
 		}
 		return a.bigv == b.bigv;
 	}
-	if(a.tag == JsRead->VBIG && (b.tag == JsRead->VINT || b.tag == JsRead->VBOOL))
+	if(a.tag == JsRead->VBIG && (b.tag == JsRead->VINT || b.tag == JsRead->VBOOL)){
+		if(a.g != nil && a.g.w != 0)
+			return wbcmp(a.g, wbfrombig(tobig(b))) == 0;
 		return a.bigv == tobig(b);
-	if((a.tag == JsRead->VINT || a.tag == JsRead->VBOOL) && b.tag == JsRead->VBIG)
+	}
+	if((a.tag == JsRead->VINT || a.tag == JsRead->VBOOL) && b.tag == JsRead->VBIG){
+		if(b.g != nil && b.g.w != 0)
+			return wbcmp(b.g, wbfrombig(tobig(a))) == 0;
 		return tobig(a) == b.bigv;
+	}
 	if(a.tag == VNATIVE)
 		return a.b == b.b;
 	if(a.tag == JsRead->VFUNC)
@@ -18751,31 +18757,84 @@ tdbig2ep(ns: big): (big, int)
 # limbs (up to 1e36), enough for Temporal's +-8.64e21 nanosecond range.
 
 WBASE: con big 1000000000000000000;
+WB9: con big 1000000000;
+WBL: con 48;
+
+wblimb(g: ref JsRead->Big, i: int): big
+{
+	if(g == nil || g.limbs == nil || i < 0 || i >= len g.limbs)
+		return big 0;
+	return g.limbs[i];
+}
+
+wbzero(g: ref JsRead->Big): int
+{
+	for(i := 0; i < WBL; i++)
+		if(wblimb(g, i) != big 0)
+			return 0;
+	return 1;
+}
+
+wbisone(g: ref JsRead->Big): int
+{
+	if(wblimb(g, 0) != big 1)
+		return 0;
+	for(i := 1; i < WBL; i++)
+		if(wblimb(g, i) != big 0)
+			return 0;
+	return 1;
+}
+
+wblen(g: ref JsRead->Big): int
+{
+	for(i := WBL - 1; i >= 0; i--)
+		if(wblimb(g, i) != big 0)
+			return i + 1;
+	return 0;
+}
 
 wbnorm(g: ref JsRead->Big): ref JsRead->Big
 {
-	lo := big 0;
-	hi := big 0;
-	if(g.nlimb > 0)
-		lo = g.limbs[0];
-	if(g.nlimb > 1)
-		hi = g.limbs[1];
-	if(lo >= WBASE){
-		hi += lo / WBASE;
-		lo = lo % WBASE;
+	old := g.limbs;
+	limbs: array of big;
+	if(old == nil || len old != WBL){
+		limbs = array[WBL] of big;
+		if(old != nil)
+			for(i := 0; i < len old && i < WBL; i++)
+				limbs[i] = old[i];
+	}else
+		limbs = old;
+	carry := big 0;
+	for(i := 0; i < WBL; i++){
+		v := limbs[i] + carry;
+		q := v / WBASE;
+		r := v % WBASE;
+		if(r < big 0){
+			r = r + WBASE;
+			q = q - big 1;
+		}
+		limbs[i] = r;
+		carry = q;
 	}
-	if(lo < big 0){
-		hi--;
-		lo += WBASE;
-	}
-	limbs := array[2] of big;
-	limbs[0] = lo;
-	limbs[1] = hi;
 	g.limbs = limbs;
-	g.nlimb = 2;
-	if(lo == big 0 && hi == big 0)
+	g.nlimb = WBL;
+	if(wbzero(g))
 		g.neg = 0;
 	return g;
+}
+
+wbmkall(neg: int, src: array of big): ref JsRead->Big
+{
+	g := ref JsRead->Big;
+	g.w = 1;
+	g.neg = neg;
+	limbs := array[WBL] of big;
+	if(src != nil)
+		for(i := 0; i < len src && i < WBL; i++)
+			limbs[i] = src[i];
+	g.limbs = limbs;
+	g.nlimb = WBL;
+	return wbnorm(g);
 }
 
 wbmk(neg: int, lo: big, hi: big): ref JsRead->Big
@@ -18783,11 +18842,11 @@ wbmk(neg: int, lo: big, hi: big): ref JsRead->Big
 	g := ref JsRead->Big;
 	g.w = 1;
 	g.neg = neg;
-	limbs := array[2] of big;
+	limbs := array[WBL] of big;
 	limbs[0] = lo;
 	limbs[1] = hi;
 	g.limbs = limbs;
-	g.nlimb = 2;
+	g.nlimb = WBL;
 	return wbnorm(g);
 }
 
@@ -18846,17 +18905,16 @@ wb2ep(g: ref JsRead->Big): (big, int)
 
 wbstr(g: ref JsRead->Big): string
 {
-	lo := g.limbs[0];
-	hi := g.limbs[1];
-	out := "";
-	if(hi != big 0){
-		out = sys->sprint("%bd", hi);
-		ls := sys->sprint("%bd", lo);
+	hi := WBL - 1;
+	while(hi > 0 && wblimb(g, hi) == big 0)
+		hi--;
+	out := sys->sprint("%bd", wblimb(g, hi));
+	for(j := hi - 1; j >= 0; j--){
+		ls := sys->sprint("%bd", wblimb(g, j));
 		while(len ls < 18)
 			ls = "0" + ls;
 		out += ls;
-	}else
-		out = sys->sprint("%bd", lo);
+	}
 	if(g.neg != 0 && out != "0")
 		return "-" + out;
 	return out;
@@ -18898,14 +18956,14 @@ wbmkep(sec: big, nsec: int): JsRead->V
 
 wbcmpmag(a: ref JsRead->Big, b: ref JsRead->Big): int
 {
-	if(a.limbs[1] < b.limbs[1])
-		return -1;
-	if(a.limbs[1] > b.limbs[1])
-		return 1;
-	if(a.limbs[0] < b.limbs[0])
-		return -1;
-	if(a.limbs[0] > b.limbs[0])
-		return 1;
+	for(i := WBL - 1; i >= 0; i--){
+		x := wblimb(a, i);
+		y := wblimb(b, i);
+		if(x < y)
+			return -1;
+		if(x > y)
+			return 1;
+	}
 	return 0;
 }
 
@@ -18930,16 +18988,26 @@ wbadd(a: ref JsRead->Big, b: ref JsRead->Big,
 	if(sub != 0)
 		bn = 1 - bn;
 	if(an == bn){
-		lo := a.limbs[0] + b.limbs[0];
-		hi := a.limbs[1] + b.limbs[1];
-		return wbmk(an, lo, hi);
+		limbs := array[WBL] of big;
+		carry := big 0;
+		for(i := 0; i < WBL; i++){
+			v := wblimb(a, i) + wblimb(b, i) + carry;
+			q := v / WBASE;
+			r := v % WBASE;
+			limbs[i] = r;
+			carry = q;
+		}
+		return wbmkall(an, limbs);
 	}
 	# differing signs: subtract the smaller magnitude from the larger
-	if(wbcmpmag(a, b) >= 0)
-		return wbmk(an, a.limbs[0] - b.limbs[0],
-			a.limbs[1] - b.limbs[1]);
-	return wbmk(bn, b.limbs[0] - a.limbs[0],
-		b.limbs[1] - a.limbs[1]);
+	if(wbcmpmag(a, b) >= 0){
+		r := wbsubmag(a, b);
+		r.neg = an;
+		return wbnorm(r);
+	}
+	r := wbsubmag(b, a);
+	r.neg = bn;
+	return wbnorm(r);
 }
 
 # narrow view of a wide value when it fits, else the truncated int64
@@ -18972,112 +19040,218 @@ wbbuild(neg: int, p: array of big): ref JsRead->Big
 	return wbmk(neg, lo, hi);
 }
 
-wbmulbig(g: ref JsRead->Big, m: big): ref JsRead->Big
+wbtodigits(g: ref JsRead->Big): (array of big, int)
 {
-	(a2, a1, a0) := wblimbs9(g);
-	m1 := m / big 1000000000;
-	m0 := m % big 1000000000;
-	aa := array[3] of big;
-	aa[0] = a0; aa[1] = a1; aa[2] = a2;
-	bb := array[2] of big;
-	bb[0] = m0; bb[1] = m1;
-	prod := array[6] of big;
-	for(i := 0; i < 6; i++)
-		prod[i] = big 0;
-	for(i = 0; i < 3; i++)
-		for(j := 0; j < 2; j++)
-			prod[i+j] += aa[i] * bb[j];
-	carry := big 0;
-	for(i = 0; i < 6; i++){
-		t := prod[i] + carry;
-		prod[i] = t % big 1000000000;
-		carry = t / big 1000000000;
+	nl := wblen(g);
+	if(nl == 0){
+		d0 := array[1] of big;
+		d0[0] = big 0;
+		return (d0, 1);
 	}
-	lo := prod[0] + prod[1] * big 1000000000;
-	hi := prod[2] + prod[3] * big 1000000000;
-	if(prod[4] != big 0)
-		hi += prod[4] * big 1000000000000000000;
-	return wbmk(g.neg, lo, hi);
+	nd := 2 * nl;
+	d := array[nd] of big;
+	for(i := 0; i < nl; i++){
+		v := wblimb(g, i);
+		d[2*i] = v % WB9;
+		d[2*i+1] = v / WB9;
+	}
+	while(nd > 1 && d[nd-1] == big 0)
+		nd--;
+	return (d, nd);
 }
 
-# wide multiplication (both operands up to 2 decimal limbs of 1e18)
+wbfromdigits(neg: int, d: array of big, nd0: int): ref JsRead->Big
+{
+	nd := nd0;
+	dd := d;
+	carry := big 0;
+	for(i := 0; i < nd || carry != big 0; i++){
+		if(i >= len dd){
+			nn := array[len dd * 2 + 2] of big;
+			for(j := 0; j < len dd; j++)
+				nn[j] = dd[j];
+			dd = nn;
+		}
+		v := dd[i] + carry;
+		dd[i] = v % WB9;
+		carry = v / WB9;
+		if(i >= nd - 1 && v != big 0)
+			nd = i + 1;
+	}
+	limbs := array[WBL] of big;
+	for(i2 := 0; i2 < WBL; i2++){
+		lo := big 0;
+		hi := big 0;
+		if(2*i2 < nd)
+			lo = dd[2*i2];
+		if(2*i2+1 < nd)
+			hi = dd[2*i2+1];
+		limbs[i2] = lo + hi * WB9;
+	}
+	return wbmkall(neg, limbs);
+}
+
+wbmulbig(g: ref JsRead->Big, m: big): ref JsRead->Big
+{
+	(a, na) := wbtodigits(g);
+	mm := m;
+	if(mm < big 0)
+		mm = -mm;
+	md := array[4] of big;
+	nm := 0;
+	for(; mm > big 0; mm = mm / WB9){
+		md[nm] = mm % WB9;
+		nm++;
+	}
+	if(nm == 0){
+		md[0] = big 0;
+		nm = 1;
+	}
+	prod := array[na + nm + 2] of big;
+	for(i0 := 0; i0 < len prod; i0++)
+		prod[i0] = big 0;
+	for(i := 0; i < na; i++){
+		carry := big 0;
+		for(j := 0; j < nm; j++){
+			cur := prod[i+j] + a[i] * md[j] + carry;
+			prod[i+j] = cur % WB9;
+			carry = cur / WB9;
+		}
+		k := i + nm;
+		for(; carry > big 0; k++){
+			cur := prod[k] + carry;
+			prod[k] = cur % WB9;
+			carry = cur / WB9;
+		}
+	}
+	return wbfromdigits(g.neg, prod, len prod);
+}
+
+# wide multiplication
 wbmul(a: ref JsRead->Big, b: ref JsRead->Big): ref JsRead->Big
 {
-	(a2, a1, a0) := wblimbs9(a);
-	(b2, b1, b0) := wblimbs9(b);
-	aa := array[3] of big;
-	aa[0] = a0; aa[1] = a1; aa[2] = a2;
-	bb := array[3] of big;
-	bb[0] = b0; bb[1] = b1; bb[2] = b2;
-	prod := array[6] of big;
-	for(i := 0; i < 6; i++)
-		prod[i] = big 0;
-	for(i = 0; i < 3; i++)
-		for(j := 0; j < 3; j++)
-			prod[i+j] += aa[i] * bb[j];
-	carry := big 0;
-	for(i = 0; i < 6; i++){
-		t := prod[i] + carry;
-		prod[i] = t % big 1000000000;
-		carry = t / big 1000000000;
+	(aa, na) := wbtodigits(a);
+	(bb, nb) := wbtodigits(b);
+	prod := array[na + nb + 2] of big;
+	for(i0 := 0; i0 < len prod; i0++)
+		prod[i0] = big 0;
+	for(i := 0; i < na; i++){
+		carry := big 0;
+		for(j := 0; j < nb; j++){
+			cur := prod[i+j] + aa[i] * bb[j] + carry;
+			prod[i+j] = cur % WB9;
+			carry = cur / WB9;
+		}
+		k := i + nb;
+		for(; carry > big 0; k++){
+			cur := prod[k] + carry;
+			prod[k] = cur % WB9;
+			carry = cur / WB9;
+		}
 	}
-	lo := prod[0] + prod[1] * big 1000000000;
-	hi := prod[2] + prod[3] * big 1000000000 +
-		prod[4] * big 1000000000000000000;
 	neg := 0;
 	if(a.neg != b.neg)
 		neg = 1;
-	return wbmk(neg, lo, hi);
+	return wbfromdigits(neg, prod, len prod);
 }
 
-# a wide value as a BigInt value, narrowed when it fits in int64
-# a wide value divided by a small factor that divides 1e18 exactly
+# a wide value divided by a small positive factor
 wbdivsmall(g: ref JsRead->Big, m: big): ref JsRead->Big
 {
-	hi := g.limbs[1];
-	lo := g.limbs[0];
-	qhi := hi / m;
-	rem := hi % m;
-	lowv := lo / m + rem * (big 1000000000000000000 / m);
-	return wbmk(g.neg, lowv, qhi);
+	(a, na) := wbtodigits(g);
+	q := array[na] of big;
+	rem := big 0;
+	for(i := na - 1; i >= 0; i--){
+		cur := rem * WB9 + a[i];
+		q[i] = cur / m;
+		rem = cur % m;
+	}
+	return wbfromdigits(g.neg, q, na);
+}
+
+# magnitude divided by small positive factor: returns (quotient, remainder)
+wbdivmodsmall(g: ref JsRead->Big, m: big): (ref JsRead->Big, big)
+{
+	(a, na) := wbtodigits(g);
+	q := array[na] of big;
+	rem := big 0;
+	for(i := na - 1; i >= 0; i--){
+		cur := rem * WB9 + a[i];
+		q[i] = cur / m;
+		rem = cur % m;
+	}
+	return (wbfromdigits(0, q, na), rem);
+}
+
+wbtostr(g: ref JsRead->Big, radix: int): string
+{
+	digits := "0123456789abcdefghijklmnopqrstuvwxyz";
+	if(wbzero(g))
+		return "0";
+	out := "";
+	mag := wbmkall(0, g.limbs);
+	for(; !wbzero(mag); ){
+		(q, rem) := wbdivmodsmall(mag, big radix);
+		d := int rem;
+		out = digits[d:d+1] + out;
+		mag = q;
+	}
+	if(g.neg != 0)
+		out = "-" + out;
+	return out;
 }
 
 # doubling and halving a wide magnitude
 wbmul2(g: ref JsRead->Big): ref JsRead->Big
 {
-	lo := g.limbs[0];
-	hi := g.limbs[1];
-	lo2 := lo * big 2;
-	carry := lo2 / big 1000000000000000000;
-	return wbmk(0, lo2 % big 1000000000000000000, hi * big 2 + carry);
+	limbs := array[WBL] of big;
+	carry := big 0;
+	for(i := 0; i < WBL; i++){
+		v := wblimb(g, i) * big 2 + carry;
+		limbs[i] = v % WBASE;
+		carry = v / WBASE;
+	}
+	return wbmkall(0, limbs);
 }
 
 wbdiv2(g: ref JsRead->Big): ref JsRead->Big
 {
-	lo := g.limbs[0];
-	hi := g.limbs[1];
-	r := hi % big 2;
-	qhi := hi / big 2;
-	qlo := (lo + r * big 1000000000000000000) / big 2;
-	return wbmk(0, qlo, qhi);
+	limbs := array[WBL] of big;
+	rem := big 0;
+	for(i := WBL - 1; i >= 0; i--){
+		cur := rem * WBASE + wblimb(g, i);
+		limbs[i] = cur / big 2;
+		rem = cur % big 2;
+	}
+	return wbmkall(0, limbs);
 }
 
 wbsubmag(a: ref JsRead->Big, b: ref JsRead->Big): ref JsRead->Big
 {
-	return wbmk(0, a.limbs[0] - b.limbs[0], a.limbs[1] - b.limbs[1]);
+	limbs := array[WBL] of big;
+	borrow := big 0;
+	for(i := 0; i < WBL; i++){
+		v := wblimb(a, i) - wblimb(b, i) - borrow;
+		if(v < big 0){
+			v = v + WBASE;
+			borrow = big 1;
+		}else
+			borrow = big 0;
+		limbs[i] = v;
+	}
+	return wbmkall(0, limbs);
 }
 
 # exact division of two magnitudes: returns (quotient, remainder)
 wbdivmod(a: ref JsRead->Big, b: ref JsRead->Big): (ref JsRead->Big, ref JsRead->Big)
 {
 	q := wbmk(0, big 0, big 0);
-	rem := wbmk(0, a.limbs[0], a.limbs[1]);
-	one := wbmk(0, big 1, big 0);
-	if(b.limbs[0] == big 0 && b.limbs[1] == big 0)
+	rem := wbmkall(0, a.limbs);
+	if(wbzero(b))
 		errthrow(E_RANGE, "Division by zero");
 	if(wbcmpmag(rem, b) < 0)
 		return (q, rem);
-	k := wbmk(0, b.limbs[0], b.limbs[1]);
+	k := wbmkall(0, b.limbs);
 	bit := wbmk(0, big 1, big 0);
 	for(;;){
 		k2 := wbmul2(k);
@@ -19091,7 +19265,7 @@ wbdivmod(a: ref JsRead->Big, b: ref JsRead->Big): (ref JsRead->Big, ref JsRead->
 			rem = wbsubmag(rem, k);
 			q = wbadd(q, bit, 0);
 		}
-		if(bit.limbs[1] == big 0 && bit.limbs[0] == big 1)
+		if(wbisone(bit))
 			break;
 		k = wbdiv2(k);
 		bit = wbdiv2(bit);
@@ -19100,7 +19274,7 @@ wbdivmod(a: ref JsRead->Big, b: ref JsRead->Big): (ref JsRead->Big, ref JsRead->
 }
 
 # ---- bit-level wide operations (base 2^32 words) ----
-WBW: con 5;
+WBW: con 96;
 
 # magnitude + sign -> 160-bit two's complement words
 wbwords(g: ref JsRead->Big): array of big
@@ -19108,7 +19282,7 @@ wbwords(g: ref JsRead->Big): array of big
 	w := array[WBW] of big;
 	for(i := 0; i < WBW; i++)
 		w[i] = big 0;
-	v := wbmk(0, g.limbs[0], g.limbs[1]);
+	v := wbmkall(0, g.limbs);
 	for(k := 0; k < WBW; k++){
 		x := big 0;
 		for(b := 0; b < 32; b++){
@@ -19185,7 +19359,7 @@ wbshift(a: ref JsRead->Big, n: int, left: int): ref JsRead->Big
 {
 	if(n == 0)
 		return a;
-	if(n > 159){
+	if(n > WBW * 32 - 1){
 		if(left != 0)
 			return wbmk(0, big 0, big 0);
 		if(a.neg != 0)
@@ -19249,9 +19423,14 @@ wbv(g: ref JsRead->Big): JsRead->V
 {
 	v: JsRead->V;
 	v.tag = JsRead->VBIG;
-	if(g.limbs[1] == big 0 &&
-	   g.limbs[0] <= big 9223372036854775807){
-		v.bigv = g.limbs[0];
+	wide := 0;
+	for(i := 1; i < WBL; i++)
+		if(wblimb(g, i) != big 0){
+			wide = 1;
+			break;
+		}
+	if(wide == 0 && wblimb(g, 0) <= big 9223372036854775807){
+		v.bigv = wblimb(g, 0);
 		if(g.neg != 0)
 			v.bigv = -v.bigv;
 		return v;
@@ -19337,8 +19516,102 @@ wbdivd(g: ref JsRead->Big, d: big): (ref JsRead->Big, big)
 
 wb2real(g: ref JsRead->Big): real
 {
-	# exact decimal string round-trips through the JS number parser
-	return strnum(wbstr(g));
+	if(wbzero(g))
+		return 0.0;
+	(d, nd) := wbtodigits(g);
+	chunks := array[128] of big;
+	nc := 0;
+	while(nd > 0){
+		rem := big 0;
+		for(i := nd - 1; i >= 0; i--){
+			cur := rem * WB9 + d[i];
+			d[i] = cur / big 1073741824;
+			rem = cur % big 1073741824;
+		}
+		chunks[nc] = rem;
+		nc++;
+		while(nd > 0 && d[nd-1] == big 0)
+			nd--;
+	}
+	t := int chunks[nc-1];
+	nb := 0;
+	while(t > 0){
+		t = t / 2;
+		nb++;
+	}
+	L := (nc - 1) * 30 + nb;
+	q := big 0;
+	sh := 0;
+	if(L <= 53){
+		for(i := nc - 1; i >= 0; i--)
+			q = q * big 1073741824 + chunks[i];
+	}else{
+		sh = L - 53;
+		for(p := L - 1; p >= sh; p--){
+			ci := p / 30;
+			bi := p % 30;
+			bit := (chunks[ci] >> bi) % big 2;
+			q = q * big 2 + bit;
+		}
+		gp := sh - 1;
+		gi := gp / 30;
+		gb := gp % 30;
+		guard := (chunks[gi] >> gb) % big 2;
+		sticky := 0;
+		for(i := 0; i < gi; i++)
+			if(chunks[i] != big 0)
+				sticky = 1;
+		if(chunks[gi] % (big 1 << gb) != big 0)
+			sticky = 1;
+		if(guard != big 0 && (sticky != 0 || q % big 2 != big 0))
+			q = q + big 1;
+		if(q == big 9007199254740992){
+			q = q / big 2;
+			sh++;
+		}
+	}
+	xv := real q;
+	if(sh > 0){
+		if(mt != nil)
+			xv = mt->scalbn(xv, sh);
+		else
+			for(ke := 0; ke < sh; ke++)
+				xv = xv * 2.0;
+	}
+	if(g.neg != 0)
+		xv = -xv;
+	return xv;
+}
+
+# exact integer value of a finite integral double as a wide BigInt
+wbdblint(x: real): ref JsRead->Big
+{
+	if(x == 0.0)
+		return wbmk(0, big 0, big 0);
+	v := strbigv(sys->sprint("%.0f", x));
+	if(v.tag == JsRead->VBIG && v.g != nil && v.g.w != 0)
+		return v.g;
+	return wbfrombig(v.bigv);
+}
+
+bigvEqNum(bv: JsRead->V, x: real): int
+{
+	if(isnanx(x) || isinfx(x))
+		return 0;
+	fx: real;
+	fx = x;
+	if(mt != nil)
+		fx = mt->floor(x);
+	else if(x < 0.0){
+		n0 := int x;
+		fx = real n0;
+		if(fx > x)
+			fx = fx - 1.0;
+	}else
+		fx = real int x;
+	if(fx != x)
+		return 0;
+	return wbcmp(bigvnorm(bv), wbdblint(x)) == 0;
 }
 
 tdwbdec2real(nw0: ref JsRead->Big, scaleExp: int): real
@@ -19447,9 +19720,9 @@ tdwbdec2real(nw0: ref JsRead->Big, scaleExp: int): real
 
 wbbitlen(g: ref JsRead->Big): int
 {
-	if(g.limbs[0] == big 0 && g.limbs[1] == big 0)
+	if(wbzero(g))
 		return 0;
-	w := wbwords(wbmk(0, g.limbs[0], g.limbs[1]));
+	w := wbwords(wbmkall(0, g.limbs));
 	for(i := WBW - 1; i >= 0; i--){
 		if(w[i] == big 0)
 			continue;
@@ -41286,8 +41559,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		}
 		bits: int;
 		bits = 0;
-		if(bitsr <= 120.0)
+		if(bitsr <= 2800.0)
 			bits = int bitsr;
+		else
+			bits = 2801;
 		# ToBigInt(value)
 		xv := argat(argv, 1);
 		if(xv.tag == JsRead->VOBJ || xv.tag == JsRead->VFUNC){
@@ -41308,7 +41583,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			x = big xv.b;
 		else
 			typethrow("Cannot convert to a BigInt");
-		if(bitsr > 120.0){
+		if(bits > 2800){
 			# the modulus exceeds any representable value
 			if(xw != nil)
 				return wbv(xw);
@@ -41318,14 +41593,11 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return mkbig(big 0);
 		if(xw != nil){
 			# reduce a wide value modulo 2^bits in wide arithmetic
-			mod := wbmk(0, big 1, big 0);
-			for(i := 0; i < bits; i++)
-				mod = wbmul2(mod);
+			mod := wbshift(wbmk(0, big 1, big 0), bits, 1);
 			(q2, r2) := wbdivmod(xw, mod);
 			sgn2 := xw.neg;
 			r2.neg = 0;
-			if(sgn2 != 0 &&
-			   (r2.limbs[0] != big 0 || r2.limbs[1] != big 0))
+			if(sgn2 != 0 && !wbzero(r2))
 				r2 = wbadd(mod, r2, 1);
 			r2.neg = 0;
 			if(id == N_BIGINT_ASINT){
@@ -44709,41 +44981,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		buf: JsRead->V;
 		buf = mkundef();
 		if(x.tag == JsRead->VOBJ && x.o.nkind == OK_ABUF){
-			boff := 0;
-			blen := 0;
-			haslen := 0;
-			if(argv != nil && len argv >= 2 &&
-			   argv[1].tag != JsRead->VUNDEF)
-				boff = tointarg(argv[1], 0);
-			if(argv != nil && len argv >= 3 &&
-			   argv[2].tag != JsRead->VUNDEF){
-				blen = tointarg(argv[2], 0);
-				haslen = 1;
-			}
-			if(x.o.tstr == "detached")
-				typethrow("buffer is detached");
-			nb0 := tabytes(k);
-			if(boff < 0)
-				errthrow(E_RANGE, "invalid byteOffset");
-			if(boff % nb0 != 0)
-				errthrow(E_RANGE,
-					"byteOffset is not a multiple of the element size");
-			if(haslen == 0){
-				if(boff > x.o.off)
-					errthrow(E_RANGE,
-						"byteOffset is out of range");
-				if(x.o.refkind == 0 &&
-				   (x.o.off - boff) % nb0 != 0)
-					errthrow(E_RANGE,
-						"buffer length is not a multiple of the element size");
-				n = (x.o.off - boff) / nb0;
-			}else{
-				if(blen < 0 || boff + blen * nb0 > x.o.off)
-					errthrow(E_RANGE,
-						"invalid typed array length");
-				n = blen;
-			}
-			buf = x;
+			spb := subproto();
+			return tactorbuf(argv, k, x, spb);
 		}else if(x.tag == JsRead->VOBJ &&
 		   x.o.nkind == OK_LIST && x.o.takind != 0){
 			# from another typed array: validate and read live elements
@@ -49431,7 +49670,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(recv.g != nil && recv.g.w != 0){
 			if(rd == 10)
 				return mkstr(wbstr(recv.g));
-			return mkstr(bigtostr(wbtrunc(recv.g), rd));
+			return mkstr(wbtostr(recv.g, rd));
 		}
 		return mkstr(bigtostr(recv.bigv, rd));
 	}
@@ -51614,8 +51853,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				else if(nv0.tag == JsRead->VBIG){
 					if(nv0.g != nil &&
 					   nv0.g.w != 0)
-						pv = mknum(strnum(
-							wbstr(nv0.g)));
+						pv = mknum(wb2real(
+							nv0.g));
 					else
 						pv = mknum(real nv0.bigv);
 				}else
@@ -53037,7 +53276,7 @@ strbigv(s: string): JsRead->V
 			i += 2;
 		}
 	}
-	limbs := array[8] of big;
+	limbs := array[2 * WBL] of big;
 	nl := 1;
 	limbs[0] = big 0;
 	# a radix prefix must be followed by at least one digit
@@ -53057,38 +53296,49 @@ strbigv(s: string): JsRead->V
 		cc := big d;
 		for(j := 0; j < nl; j++){
 			t2 := limbs[j] * big base + cc;
-			limbs[j] = t2 % big 1000000000;
-			cc = t2 / big 1000000000;
+			limbs[j] = t2 % WB9;
+			cc = t2 / WB9;
 		}
 		while(cc > big 0){
-			if(nl < 8){
-				limbs[nl] = cc % big 1000000000;
+			if(nl < 2 * WBL){
+				limbs[nl] = cc % WB9;
 				nl++;
 			}
-			cc = cc / big 1000000000;
+			cc = cc / WB9;
 		}
 	}
-	lo := limbs[0];
-	if(nl > 1)
-		lo = lo + limbs[1] * big 1000000000;
-	hi := big 0;
-	if(nl > 2)
-		hi = limbs[2];
-	if(nl > 3)
-		hi = hi + limbs[3] * big 1000000000;
+	wd := array[WBL] of big;
+	for(j2 := 0; j2 < WBL; j2++){
+		lo9 := big 0;
+		hi9 := big 0;
+		if(2*j2 < nl)
+			lo9 = limbs[2*j2];
+		if(2*j2+1 < nl)
+			hi9 = limbs[2*j2+1];
+		wd[j2] = lo9 + hi9 * WB9;
+	}
 	v: JsRead->V;
 	v.tag = JsRead->VBIG;
 	v.bigv = big 0;
 	v.g = nil;
-	if(hi == big 0 && lo <= big 9223372036854775807){
-		if(neg == 0){
-			v.bigv = lo;
+	hi := 0;
+	for(j3 := 2; j3 < WBL; j3++)
+		if(wd[j3] != big 0){
+			hi = 1;
+			break;
+		}
+	if(hi == 0 && wd[1] <= big 9){
+		lo := wd[0] + wd[1] * WBASE;
+		if(lo <= big 9223372036854775807){
+			if(neg == 0){
+				v.bigv = lo;
+				return v;
+			}
+			v.bigv = -lo;
 			return v;
 		}
-		v.bigv = -lo;
-		return v;
 	}
-	v.g = wbmk(neg, lo, hi);
+	v.g = wbmkall(neg, wd);
 	return v;
 }
 
@@ -53171,10 +53421,6 @@ bigvnumcmp(bv: JsRead->V, x: real): int
 			return -1;
 		return 1;
 	}
-	if(x >= 9223372036854775807.0)
-		return -1;
-	if(x <= -9223372036854775808.0)
-		return 1;
 	ag := bigvnorm(bv);
 	fx: real;
 	fx = x;
@@ -53187,8 +53433,7 @@ bigvnumcmp(bv: JsRead->V, x: real): int
 			fx = fx - 1.0;
 	}else
 		fx = real int x;
-	k := real2big(fx);
-	bg := wbfrombig(k);
+	bg := wbdblint(fx);
 	c := wbcmp(ag, bg);
 	if(fx == x)
 		return c;
@@ -54913,11 +55158,11 @@ powop(g: ref G, rr: ref JsRead->R, av: JsRead->V,
 			if(b.g.neg != 0)
 				errthrow(E_RANGE,
 					"Exponent must be non-negative");
-			if(b.g.limbs[1] != big 0 ||
-			   b.g.limbs[0] > big 1000000)
+			if(wblen(b.g) > 1 ||
+			   wblimb(b.g, 0) > big 1000000)
 				errthrow(E_RANGE,
 					"Maximum BigInt size exceeded");
-			n = b.g.limbs[0];
+			n = wblimb(b.g, 0);
 		}else
 			n = b.bigv;
 		if(n < big 0)
@@ -57452,6 +57697,63 @@ tacoerce(k: int, v: JsRead->V): JsRead->V
 	return mkint(n);
 }
 
+tactorbuf(argv: array of JsRead->V, k: int, x: JsRead->V,
+          sp: ref JsRead->Obj): JsRead->V
+{
+	nb := tabytes(k);
+	boffr: real;
+	boffr = 0.0;
+	if(argv != nil && len argv >= 2)
+		boffr = toindexreal(argv[1]);
+	bobb := real2big(boffr);
+	if(bobb % big nb != big 0)
+		errthrow(E_RANGE,
+			"byteOffset is not a multiple of the element size");
+	haslen := 0;
+	lenr: real;
+	lenr = 0.0;
+	if(argv != nil && len argv >= 3 && argv[2].tag != JsRead->VUNDEF){
+		lenr = toindexreal(argv[2]);
+		haslen = 1;
+	}
+	if(x.o.tstr == "detached")
+		typethrow("buffer is detached");
+	bsize := big x.o.off;
+	if(bobb > big 2147483647)
+		errthrow(E_RANGE, "byteOffset is out of range");
+	boff := int bobb;
+	n: int;
+	if(haslen == 0){
+		if(x.o.refkind == 0 && bsize % big nb != big 0)
+			errthrow(E_RANGE,
+				"buffer length is not a multiple of the element size");
+		if(bobb > bsize)
+			errthrow(E_RANGE, "byteOffset is out of range");
+		n = int ((bsize - bobb) / big nb);
+	}else{
+		lrbig := real2big(lenr);
+		if(lrbig > big 16777216)
+			errthrow(E_RANGE, "invalid typed array length");
+		if(bobb + lrbig * big nb > bsize)
+			errthrow(E_RANGE, "invalid typed array length");
+		n = int lrbig;
+	}
+	if(n > 16777216)
+		errthrow(E_RANGE, "invalid typed array length");
+	o := newtyped(k, n);
+	if(sp != nil)
+		o.proto = sp;
+	o.pval = x;
+	o.off = boff;
+	if(haslen == 0 && x.o.refkind != 0)
+		o.etype = 1;
+	bd := x.o;
+	tabytesof(bd);
+	for(i := 0; i < o.nelem; i++)
+		o.elems[i] = tadec1(bd, boff + i * nb, k);
+	return mkobj(o);
+}
+
 newtyped(k: int, n: int): ref JsRead->Obj
 {
 	o := newlist();
@@ -58418,16 +58720,22 @@ abseq(g: ref G, rr: ref JsRead->R, a: JsRead->V, b: JsRead->V): int
 		return !isnanx(x) && !isnanx(y) && x == y;
 	}
 	if(a.tag == JsRead->VBIG && (isnumtag(b) || b.tag == JsRead->VBOOL)){
-		if(b.tag == JsRead->VREAL && (isnanx(b.r) || isinfx(b.r) ||
-		   (mt != nil && b.r != mt->floor(b.r))))
-			return 0;
-		return a.bigv == tobig(b);
+		if(b.tag == JsRead->VBOOL || b.tag == JsRead->VINT){
+			k := tobig(b);
+			if(a.g != nil && a.g.w != 0)
+				return wbcmp(a.g, wbfrombig(k)) == 0;
+			return a.bigv == k;
+		}
+		return bigvEqNum(a, b.r);
 	}
 	if(b.tag == JsRead->VBIG && (isnumtag(a) || a.tag == JsRead->VBOOL)){
-		if(a.tag == JsRead->VREAL && (isnanx(a.r) || isinfx(a.r) ||
-		   (mt != nil && a.r != mt->floor(a.r))))
-			return 0;
-		return tobig(a) == b.bigv;
+		if(a.tag == JsRead->VBOOL || a.tag == JsRead->VINT){
+			k := tobig(a);
+			if(b.g != nil && b.g.w != 0)
+				return wbcmp(b.g, wbfrombig(k)) == 0;
+			return tobig(a) == b.bigv;
+		}
+		return bigvEqNum(b, a.r);
 	}
 	if(a.tag == JsRead->VBIG && b.tag == JsRead->VSTR){
 		if(strbigvalid(b.s) == 0)
@@ -58466,8 +58774,14 @@ arith(g: ref G, rr: ref JsRead->R, k: int, a: JsRead->V, b: JsRead->V): JsRead->
 		hint = "default";
 	if(a.tag == JsRead->VOBJ || a.tag == JsRead->VFUNC)
 		a = toprim(g, rr, a, hint);
+	if(k != K_ADD && a.tag == JsRead->VOBJ &&
+	   a.o.nkind == OK_SYMBOL)
+		typethrow("Cannot convert a Symbol to a number");
 	if(b.tag == JsRead->VOBJ || b.tag == JsRead->VFUNC)
 		b = toprim(g, rr, b, hint);
+	if((a.tag == JsRead->VOBJ && a.o.nkind == OK_SYMBOL) ||
+	   (b.tag == JsRead->VOBJ && b.o.nkind == OK_SYMBOL))
+		typethrow("Cannot convert a Symbol to a number");
 	if(k == K_ADD && (a.tag == JsRead->VSTR || b.tag == JsRead->VSTR)){
 		v.tag = JsRead->VSTR;
 		v.s = symstr(a) + symstr(b);
@@ -58514,7 +58828,7 @@ arith(g: ref G, rr: ref JsRead->R, k: int, a: JsRead->V, b: JsRead->V): JsRead->
 				ag = wbfrombig(a.bigv);
 			if(bg == nil || bg.w == 0)
 				bg = wbfrombig(b.bigv);
-			if(bg.limbs[0] == big 0 && bg.limbs[1] == big 0)
+			if(wbzero(bg))
 				errthrow(E_RANGE, "Division by zero");
 			(qg, rg) := wbdivmod(ag, bg);
 			qn := 0;
@@ -60426,8 +60740,17 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 					pushv(fr, doeval(g, rr,
 						argv[0].s, 1, fr.thisv));
 				}
-			}else
-				pushv(fr, callv(g, rr, fv, mkundef(), argv));
+			}else{
+				if(fr.pc < len fr.f.code &&
+				   kind[int fr.f.code[fr.pc]] == K_RETURN){
+					if(reenter(fr, fv, argv, mkundef()))
+						continue;
+					return callv(g, rr, fv, mkundef(),
+						argv);
+				}
+				pushv(fr, callv(g, rr, fv, mkundef(),
+					argv));
+			}
 		K_PUT_VAR_STRICT =>
 			nm := resolveatom(rr, op32(fr.f.code, fr.pc));
 			fr.pc += 4;
@@ -60718,7 +61041,7 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 					ag = wbfrombig(tobig(av));
 				if(bg == nil || bg.w == 0)
 					bg = wbfrombig(tobig(bv));
-				if(bg.limbs[0] == big 0 && bg.limbs[1] == big 0)
+				if(wbzero(bg))
 					errthrow(E_RANGE, "Division by zero");
 				(qm, rm) := wbdivmod(ag, bg);
 				rm.neg = ag.neg;
@@ -61782,7 +62105,8 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 					typethrow("BigInts have no unsigned right shift");
 				aw2 := av.g != nil && av.g.w != 0;
 				bw2 := bv.g != nil && bv.g.w != 0;
-				if(aw2 || bw2){
+				if(aw2 || bw2 || kind[op] == K_SHL ||
+				   kind[op] == K_SAR){
 					ag2 := av.g;
 					if(ag2 == nil || ag2.w == 0)
 						ag2 = wbfrombig(av.bigv);
@@ -61801,16 +62125,30 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 						pushv(fr, wbv(wbbitop(ag2, bg2, 2)));
 						continue;
 					}
-					shb := tobig(bv);
-					left := kind[op] == K_SHL;
-					if(shb < big 0){
-						left = left == 0;
-						shb = -shb;
+					shneg := 0;
+					shv := big 0;
+					if(bv.g != nil && bv.g.w != 0){
+						if(bv.g.neg != 0)
+							shneg = 1;
+						if(wblen(bv.g) > 1 ||
+						   wblimb(bv.g, 0) > big 4000)
+							shv = big 4000;
+						else
+							shv = wblimb(bv.g, 0);
+					}else{
+						shv = bv.bigv;
+						if(shv < big 0){
+							shneg = 1;
+							shv = -shv;
+						}
 					}
-					if(shb > big 1000)
-						shb = big 1000;
+					left := kind[op] == K_SHL;
+					if(shneg != 0)
+						left = left == 0;
+					if(shv > big 3071)
+						shv = big 3071;
 					pushv(fr, wbv(wbshift(ag2,
-						int shb, left)));
+						int shv, left)));
 					continue;
 				}
 				xb := tobig(av);

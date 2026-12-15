@@ -423,12 +423,14 @@ bigfrombytes(b: ref Big): big
 }
 
 # fill in the wide (base 1e18 limb) form for literals beyond int64
+JSWBL: con 48;
+
 biglimbs(b: ref Big)
 {
 	n := len b.bytes;
 	if(n <= 0)
 		return;
-	limbs := array[8] of big;
+	limbs := array[2 * JSWBL] of big;
 	nl := 1;
 	limbs[0] = big 0;
 	carry := 0;
@@ -451,32 +453,38 @@ biglimbs(b: ref Big)
 			c = t / big 1000000000;
 		}
 		while(c > big 0){
-			if(nl < 8){
+			if(nl < 2 * JSWBL){
 				limbs[nl] = c % big 1000000000;
 				nl++;
 			}
 			c = c / big 1000000000;
 		}
 	}
-	lo := limbs[0];
-	if(nl > 1)
-		lo = lo + limbs[1] * big 1000000000;
-	hi := big 0;
-	if(nl > 2)
-		hi = limbs[2];
-	if(nl > 3)
-		hi = hi + limbs[3] * big 1000000000;
-	lb := array[2] of big;
-	lb[0] = lo;
-	lb[1] = hi;
+	lb := array[JSWBL] of big;
+	for(j2 := 0; j2 < JSWBL; j2++){
+		lo9 := big 0;
+		hi9 := big 0;
+		if(2*j2 < nl)
+			lo9 = limbs[2*j2];
+		if(2*j2+1 < nl)
+			hi9 = limbs[2*j2+1];
+		lb[j2] = lo9 + hi9 * big 1000000000;
+	}
 	b.limbs = lb;
-	b.nlimb = 2;
+	b.nlimb = JSWBL;
 	b.w = 0;
-	if(hi != big 0)
-		b.w = 1;
-	else if(b.neg == 0 && lo > big 9223372036854775807)
-		b.w = 1;
-	else if(b.neg != 0 && lo > big 9223372036854775808)
+	for(j3 := 2; j3 < JSWBL; j3++)
+		if(lb[j3] != big 0){
+			b.w = 1;
+			break;
+		}
+	if(b.w == 0 && lb[1] <= big 9){
+		lo := lb[0] + lb[1] * big 1000000000000000000;
+		if(b.neg == 0 && lo > big 9223372036854775807)
+			b.w = 1;
+		else if(b.neg != 0 && lo > big 9223372036854775808)
+			b.w = 1;
+	}else if(b.w == 0)
 		b.w = 1;
 }
 
