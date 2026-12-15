@@ -430,23 +430,29 @@ biglimbs(b: ref Big)
 	n := len b.bytes;
 	if(n <= 0)
 		return;
-	limbs := array[2 * JSWBL] of big;
-	nl := 1;
-	limbs[0] = big 0;
+	mag := array[n] of byte;
 	carry := 0;
-	if(b.neg != 0)
+	i: int;
+	if(b.neg != 0){
 		carry = 1;
-	for(i := n - 1; i >= 0; i--){
-		v := int b.bytes[i];
-		if(b.neg != 0){
-			v = (255 - v) + carry;
+		for(i = 0; i < n; i++){
+			v := (255 - int b.bytes[i]) + carry;
 			if(v > 255){
 				v = v - 256;
 				carry = 1;
 			}else
 				carry = 0;
+			mag[i] = byte v;
 		}
-		c := big v;
+	}else{
+		for(i = 0; i < n; i++)
+			mag[i] = b.bytes[i];
+	}
+	limbs := array[2 * JSWBL] of big;
+	nl := 1;
+	limbs[0] = big 0;
+	for(i = n - 1; i >= 0; i--){
+		c := big int mag[i];
 		for(j := 0; j < nl; j++){
 			t := limbs[j] * big 256 + c;
 			limbs[j] = t % big 1000000000;
@@ -478,14 +484,18 @@ biglimbs(b: ref Big)
 			b.w = 1;
 			break;
 		}
-	if(b.w == 0 && lb[1] <= big 9){
-		lo := lb[0] + lb[1] * big 1000000000000000000;
-		if(b.neg == 0 && lo > big 9223372036854775807)
+	if(b.w == 0){
+		fits := 0;
+		if(lb[1] < big 9)
+			fits = 1;
+		else if(lb[1] == big 9 &&
+		    lb[0] <= big 223372036854775807)
+			fits = 1;
+		if(fits == 0)
 			b.w = 1;
-		else if(b.neg != 0 && lo > big 9223372036854775808)
-			b.w = 1;
-	}else if(b.w == 0)
-		b.w = 1;
+		if(b.neg != 0 && lb[1] == big 0 && lb[0] == big 0)
+			b.w = 0;
+	}
 }
 
 getbig(r: ref R): ref Big
