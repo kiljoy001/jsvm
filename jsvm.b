@@ -10862,7 +10862,7 @@ atomvalidate(o: ref JsRead->Obj)
 		typethrow("ArrayBuffer is detached");
 }
 
-atomidx(v: JsRead->V, o: ref JsRead->Obj): int
+atomidx(v: JsRead->V, o: ref JsRead->Obj, chk: int): int
 {
 	tasync(o);
 	ln := talen(o);
@@ -10885,7 +10885,8 @@ atomidx(v: JsRead->V, o: ref JsRead->Obj): int
 	t := truncr(x);
 	if(t < 0 || t >= ln)
 		errthrow(E_RANGE, "index out of range");
-	atomvalidate(o);
+	if(chk != 0)
+		atomvalidate(o);
 	return t;
 }
 
@@ -11029,7 +11030,7 @@ atomics_native(g: ref G, rr: ref JsRead->R, id: int,
 	if(id == N_ATOMICS_WAIT || id == N_ATOMICS_WAITASYNC){
 		if(atomshared(o) == 0)
 			typethrow("not a SharedArrayBuffer");
-		i := atomidx(argat(argv, 1), o);
+		i := atomidx(argat(argv, 1), o, 1);
 		vconv := atomval(k, argat(argv, 2));
 		tmo := atomtoint(argat(argv, 3), o, 1);
 		atomvalidate(o);
@@ -11043,8 +11044,13 @@ atomics_native(g: ref G, rr: ref JsRead->R, id: int,
 			setplain(resne, "value", mkstr("not-equal"));
 			return mkobj(resne);
 		}
-		if(id == N_ATOMICS_WAIT)
+		if(id == N_ATOMICS_WAIT){
+			if(argv != nil && len argv >= 4 &&
+			   argv[3].tag == JsRead->VINT &&
+			   argv[3].b == 0)
+				typethrow("Atomics.wait cannot block");
 			return mkstr("timed-out");
+		}
 		res := ref JsRead->Obj;
 		res.nkind = OK_PLAIN;
 		if(tmo == 0){
@@ -11065,9 +11071,8 @@ atomics_native(g: ref G, rr: ref JsRead->R, id: int,
 		return mkobj(res);
 	}
 	if(id == N_ATOMICS_NOTIFY){
-		i := atomidx(argat(argv, 1), o);
+		i := atomidx(argat(argv, 1), o, 0);
 		cnt := atomtoint(argat(argv, 2), o, 0);
-		atomvalidate(o);
 		if(atomshared(o) == 0)
 			return mkint(0);
 		if(cnt == 0)
@@ -11102,7 +11107,7 @@ atomics_native(g: ref G, rr: ref JsRead->R, id: int,
 		}
 		return mkint(woken);
 	}
-	i := atomidx(argat(argv, 1), o);
+	i := atomidx(argat(argv, 1), o, 1);
 	if(id == N_ATOMICS_LOAD)
 		return taelem(o, i);
 	if(id == N_ATOMICS_STORE){

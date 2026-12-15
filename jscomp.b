@@ -7444,6 +7444,16 @@ genClassFunc(c: ref CC, mfn: ref Node, kind: int, fivar: int): JsRead->V
 	if(fc.err != "" && c.err == "")
 		c.err = fc.err;
 	f := buildfunc(fc, "");
+	if(kind == 0 || kind == 2){
+		capv: JsRead->V;
+		capv.tag = JsRead->VINT;
+		capv.b = 16r100;
+		if(kind == 2)
+			capv.b = 16r180;
+		f.props = array[1] of JsRead->Prop;
+		f.props[0] = JsRead->Prop("@@caps", capv, 0);
+		f.nprop = 1;
+	}
 	fv: JsRead->V;
 	fv.tag = JsRead->VFUNC;
 	fv.f = f;
@@ -7787,6 +7797,10 @@ compile(r: ref JsRead->R, src: string, mode: int,
 			}else if(parent.props[pi].name == "@@super"){
 				evalsuperv = parent.props[pi].val;
 				has_evalsuper = 1;
+			}else if(parent.props[pi].name == "@@caps" &&
+			   parent.props[pi].val.tag == JsRead->VINT){
+				evallow = evallow |
+					parent.props[pi].val.b;
 			}
 		}
 	}
