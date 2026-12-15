@@ -15727,6 +15727,22 @@ tdmcodestr(x: JsRead->V): string
 	return xs.s;
 }
 
+tdmcodesyntax(s: string): int
+{
+	if(len s == 4 && s[3] == 'L'){
+		if(s[0] == 'M' && s[1] >= '0' && s[1] <= '9' &&
+		   s[2] >= '0' && s[2] <= '9')
+			return 1;
+		return 0;
+	}
+	if(len s == 3){
+		if(s[0] == 'M' && s[1] >= '0' && s[1] <= '9' &&
+		   s[2] >= '0' && s[2] <= '9')
+			return 1;
+	}
+	return 0;
+}
+
 # parse a monthCode string: (month number, is leap month), RangeError if bad
 tdmcodeparse(s: string): (int, int)
 {
@@ -15887,6 +15903,112 @@ tdaddmonths(y: int, mo: int, d: int, months: int): (int, int, int)
 		errthrow(E_RANGE, "invalid date");
 	(y, nm, d) = tdclampdate(ny, nm, d);
 	return (y, nm, d);
+}
+
+tdurtimedays(r: ref Dur): big
+{
+	if(r.ovf != 0 && r.wn != nil){
+		(its, itn) := wb2ep(r.wn);
+		if(r.wn.neg == 0)
+			return its / big 86400;
+		if(itn == 0)
+			return -((-its) / big 86400);
+		return -(((-its) - big 1) / big 86400);
+	}
+	neg := 0;
+	ah := r.h;
+	if(ah < big 0){ ah = -ah; neg = 1; }
+	ami := r.mi;
+	if(ami < big 0){ ami = -ami; neg = 1; }
+	as := r.s;
+	if(as < big 0){ as = -as; neg = 1; }
+	ams := r.ms;
+	if(ams < big 0){ ams = -ams; neg = 1; }
+	aus := r.us;
+	if(aus < big 0){ aus = -aus; neg = 1; }
+	ans := r.ns;
+	if(ans < big 0){ ans = -ans; neg = 1; }
+	whole := ah * big 3600 + ami * big 60 + as;
+	whole += ams / big 1000;
+	whole += aus / big 1000000;
+	whole += ans / big 1000000000;
+	rem := (ams % big 1000) * big 1000000 +
+		(aus % big 1000000) * big 1000 +
+		ans % big 1000000000;
+	whole += rem / big 1000000000;
+	d := whole / big 86400;
+	if(neg != 0)
+		return -d;
+	return d;
+}
+
+tdpadddate(o: ref JsRead->Obj, r: ref Dur, sg: int): JsRead->V
+{
+	cal := tdcalv(o);
+	mpy := 12;
+	if(tdcalreal(cal) == 1)
+		mpy = tdcalmonths(cal);
+	monthsb := big sg * (r.y * big mpy + r.mo);
+	if(monthsb > big 10000000 || monthsb < big -10000000)
+		errthrow(E_RANGE, "date out of range");
+	months := int monthsb;
+	ny: int;
+	nm: int;
+	nd: int;
+	if(tdcalreal(cal) == 1){
+		(cy, cm, cd) := tdi2c(cal, o.ty, o.tm, o.td);
+		(cny, cnm, cnd) := tdcaladdup(cal, cy, cm, cd,
+			sg * int r.y, sg * int r.mo);
+		(ny, nm, nd) = tdc2i(cal, cny, cnm, cnd);
+	}else{
+		(ny, nm, nd) = tdaddmonths(o.ty, o.tm, o.td, months);
+	}
+	daysb := big daysfrom(ny, nm, nd) +
+		big sg * (r.w * big 7 + r.d) +
+		big sg * tdurtimedays(r);
+	if(daysb > big 2147483000 || daysb < big -2147483000)
+		errthrow(E_RANGE, "date out of range");
+	(fy, fm, fd) := civilfrom(int daysb);
+	if(!tdvalidiso(fy, fm, fd))
+		errthrow(E_RANGE, "date out of range");
+	av := tdmkdate(fy, fm, fd);
+	av.o.boxed = cal;
+	return av;
+}
+
+tdymroundchk(y: int, mo: int, d: int, cal: string, mi: int,
+             since: int, su: string, inc: int)
+{
+	if(inc <= 1 || mi == 0)
+		return;
+	mn := 0;
+	if(su == "year"){
+		if(inc > 547581)
+			errthrow(E_RANGE, "rounded date out of range");
+		mn = inc * 12;
+	}else if(su == "month" || su == ""){
+		if(inc > 6570976)
+			errthrow(E_RANGE, "rounded date out of range");
+		mn = inc;
+	}else
+		return;
+	sgn := 1;
+	if(mi < 0)
+		sgn = -1;
+	if(since != 0)
+		sgn = -sgn;
+	mn = sgn * mn;
+	if(tdcalreal(cal) == 1){
+		(cy, cm, cd) := tdi2c(cal, y, mo, d);
+		(cny, cnm, cnd) := tdcaladdup(cal, cy, cm, cd, 0, mn);
+		(ny, nm, nd) := tdc2i(cal, cny, cnm, cnd);
+		if(!tdvalidiso(ny, nm, nd))
+			errthrow(E_RANGE, "rounded date out of range");
+	}else{
+		(ny, nm, nd) := tdaddmonths(y, mo, d, mn);
+		if(!tdvalidiso(ny, nm, nd))
+			errthrow(E_RANGE, "rounded date out of range");
+	}
 }
 
 tdacc(o: ref JsRead->Obj, name: string, id: int)
@@ -18919,12 +19041,25 @@ tddiffdt(a0: ref JsRead->Obj, b0: ref JsRead->Obj, largest: string,
 	    }else{
 		trem8 = tdroundto(trem8,
 			tdunitns(smallest) * big inc, mode8);
+		carry8 := 0;
 		if(trem8 >= daylen){
 			trem8 = trem8 - daylen;
-			ld8++;
+			carry8 = 1;
 		}else if(trem8 <= -daylen){
 			trem8 = trem8 + daylen;
-			ld8--;
+			carry8 = -1;
+		}
+		if(carry8 != 0){
+			(nby8, nbm8, nbd8) := civilfrom(bday8 + carry8);
+			pb2 := tdnew(TD_PDATE);
+			pb2.ty = nby8; pb2.tm = nbm8; pb2.td = nbd8;
+			pb2.boxed = cal2;
+			dv3 := tddate_until(pa, pb2, largest);
+			dd3 := tdreaddur(dv3);
+			ly8 = int dd3.y;
+			lmo8 = int dd3.mo;
+			lw8 = int dd3.w;
+			ld8 = int dd3.d;
 		}
 		r.y = big ly8;
 		r.mo = big lmo8;
@@ -18962,54 +19097,110 @@ tdreldurcheck(r: ref Dur)
 		errthrow(E_RANGE, "time duration is out of range");
 }
 
-tdaddpdt(o: ref JsRead->Obj, r: ref Dur, sg: int): ref JsRead->Obj
+tdpdtaddobj(o: ref JsRead->Obj, r: ref Dur, sg: int): ref JsRead->Obj
 {
-	months := sg * int (r.y * big 12 + r.mo);
-	(ny, nm, nd) := tdaddmonths(o.ty, o.tm, o.td, months);
-	day0 := daysfrom(ny, nm, nd) + sg * int (r.w * big 7 + r.d);
-	# seconds plus a nanosecond remainder: a date near the representable
-	# limit does not fit in int64 nanoseconds
-	bsec := (big day0) * (big 86400);
-	bsec = bsec + (big o.th) * (big 3600);
-	bsec = bsec + (big o.tmi) * (big 60);
-	bsec = bsec + (big o.ts);
-	bns := (big o.tms) * (big 1000000);
-	bns = bns + (big o.tus) * (big 1000);
-	bns = bns + (big o.tns);
-	dsec := r.h * (big 3600);
-	dsec = dsec + r.mi * (big 60);
-	dsec = dsec + r.s;
-	dsec = dsec * (big sg);
-	dns := r.ms * (big 1000000);
-	dns = dns + r.us * (big 1000);
-	dns = dns + r.ns;
-	dns = dns * (big sg);
-	tsec := bsec + dsec;
-	tns := bns + dns;
-	while(tns < big 0){
-		tns = tns + big 1000000000;
-		tsec = tsec - big 1;
-	}
-	while(tns >= big 1000000000){
-		tns = tns - big 1000000000;
-		tsec = tsec + big 1;
-	}
-	fd := tfloorb(tsec, big 86400);
-	remsec := tsec - fd * (big 86400);
-	if(fd > big 2147483647 || fd < -big 2147483647)
+	cal := tdcalv(o);
+	mpy := 12;
+	if(tdcalreal(cal) == 1)
+		mpy = tdcalmonths(cal);
+	monthsb := big sg * (r.y * big mpy + r.mo);
+	if(monthsb > big 10000000 || monthsb < big -10000000)
 		errthrow(E_RANGE, "datetime out of range");
+	months := int monthsb;
+	(ny, nm, nd) := tdaddmonths(o.ty, o.tm, o.td, months);
+	daybase := daysfrom(ny, nm, nd);
+	lt := wbfromep(big daybase * big 86400 +
+		big (o.th * 3600 + o.tmi * 60 + o.ts),
+		o.tms * 1000000 + o.tus * 1000 + o.tns);
+	dpart := r.d + big 7 * r.w;
+	if(dpart != big 0){
+		dns := wbmulbig(wbfrombig(dpart), big 86400000000000);
+		if(sg < 0)
+			lt = wbadd(lt, dns, 1);
+		else
+			lt = wbadd(lt, dns, 0);
+	}
+	dn: ref JsRead->Big;
+	if(r.ovf != 0 && r.wn != nil)
+		dn = r.wn;
+	else{
+		dn = wbmulbig(wbfrombig(r.h), big 3600000000000);
+		dn = wbadd(dn, wbmulbig(wbfrombig(r.mi),
+			big 60000000000), 0);
+		dn = wbadd(dn, wbmulbig(wbfrombig(r.s),
+			big 1000000000), 0);
+		dn = wbadd(dn, wbmulbig(wbfrombig(r.ms),
+			big 1000000), 0);
+		dn = wbadd(dn, wbmulbig(wbfrombig(r.us),
+			big 1000), 0);
+		dn = wbadd(dn, wbfrombig(r.ns), 0);
+	}
+	if(sg < 0)
+		lt = wbadd(lt, dn, 1);
+	else
+		lt = wbadd(lt, dn, 0);
+	(fsec, fnsec) := wb2ep(lt);
+	fd := tfloorb(fsec, big 86400);
+	if(fd > big 2147483647 || fd < big -2147483647)
+		errthrow(E_RANGE, "datetime out of range");
+	remsec := fsec - fd * big 86400;
 	(fy, fm, fdd) := civilfrom(int fd);
-	h := int (remsec / (big 3600));
-	remsec = remsec - (big h) * (big 3600);
-	mi := int (remsec / (big 60));
-	se := int (remsec - (big mi) * (big 60));
-	frac := int tns;
+	h := int (remsec / big 3600);
+	remsec = remsec - big h * big 3600;
+	mi := int (remsec / big 60);
+	se := int (remsec - big mi * big 60);
+	frac := fnsec;
 	o2 := tdnew(TD_DATETIME);
+	o2.boxed = cal;
 	o2.ty = fy; o2.tm = fm; o2.td = fdd;
 	o2.th = h; o2.tmi = mi; o2.ts = se;
 	o2.tms = frac / 1000000; o2.tus = frac / 1000 % 1000;
 	o2.tns = frac % 1000;
+	if(!tdvalidpdt(fy, fm, fdd, h, mi, se,
+	   o2.tms, o2.tus, o2.tns))
+		errthrow(E_RANGE, "datetime out of range");
 	return o2;
+}
+
+tdaddpdt(o: ref JsRead->Obj, r: ref Dur, sg: int): ref JsRead->Obj
+{
+	return tdpdtaddobj(o, r, sg);
+}
+
+tdpdtrnd(o: ref JsRead->Obj, unit: string, inc: int,
+         mode: string): JsRead->V
+{
+	daylen := big 86400000000000;
+	step := tdunitns(unit) * big inc;
+	t := big (o.th * 3600 + o.tmi * 60 + o.ts) * big 1000000000 +
+		big (o.tms * 1000000 + o.tus * 1000 + o.tns);
+	nt := tdroundto(t, step, mode);
+	d := daysfrom(o.ty, o.tm, o.td);
+	if(nt >= daylen){
+		d += int (nt / daylen);
+		nt = nt - big (int (nt / daylen)) * daylen;
+	}else if(nt < big 0){
+		q := tfloorb(nt, daylen);
+		d += int q;
+		nt = nt - q * daylen;
+	}
+	(fy, fm, fd) := civilfrom(d);
+	h := int (nt / big 3600000000000);
+	nt = nt - big h * big 3600000000000;
+	mi := int (nt / big 60000000000);
+	nt = nt - big mi * big 60000000000;
+	se := int (nt / big 1000000000);
+	frac := int (nt - big se * big 1000000000);
+	o2 := tdnew(TD_DATETIME);
+	o2.boxed = tdcalv(o);
+	o2.ty = fy; o2.tm = fm; o2.td = fd;
+	o2.th = h; o2.tmi = mi; o2.ts = se;
+	o2.tms = frac / 1000000; o2.tus = frac / 1000 % 1000;
+	o2.tns = frac % 1000;
+	if(!tdvalidpdt(fy, fm, fd, h, mi, se,
+	   o2.tms, o2.tus, o2.tns))
+		errthrow(E_RANGE, "datetime out of range");
+	return mkobj(o2);
 }
 
 # does an ISO date-time string carry an explicit UTC offset?
@@ -20195,12 +20386,95 @@ tdapmd2(v: JsRead->V): ref JsRead->Obj
 		tdcheckannots(v.s);
 		tdcheckcalannots(v.s);
 		tdcheckdtpart(v.s);
+		tdnouz(v.s);
+		ss0 := tdstripannot(v.s);
+		hadt := 0;
+		for(si0 := 0; si0 < len ss0; si0++)
+			if(ss0[si0] == 'T' || ss0[si0] == 't' ||
+			   ss0[si0] == ' '){
+				hadt = 1;
+				break;
+			}
+		if(hadt == 0){
+			okshape := 0;
+			ls0 := len ss0;
+			if(ls0 == 4 || ls0 == 8){
+				okshape = 1;
+				for(sj0 := 0; sj0 < ls0; sj0++)
+					if(ss0[sj0] < '0' ||
+					   ss0[sj0] > '9')
+						okshape = 0;
+			}else if(ls0 == 5 && ss0[2] == '-'){
+				okshape = 1;
+				for(sj0 := 0; sj0 < ls0; sj0++)
+					if(sj0 != 2 &&
+					   (ss0[sj0] < '0' ||
+					    ss0[sj0] > '9'))
+						okshape = 0;
+			}else if(ls0 == 7 && ss0[0] == '-' &&
+			   ss0[1] == '-' && ss0[4] == '-'){
+				okshape = 1;
+				for(sj0 := 2; sj0 < ls0; sj0++)
+					if(sj0 != 4 &&
+					   (ss0[sj0] < '0' ||
+					    ss0[sj0] > '9'))
+						okshape = 0;
+			}else if(ls0 == 6 && ss0[0] == '-' &&
+			   ss0[1] == '-'){
+				okshape = 1;
+				for(sj0 := 2; sj0 < ls0; sj0++)
+					if(ss0[sj0] < '0' ||
+					   ss0[sj0] > '9')
+						okshape = 0;
+			}else if(ls0 == 10 && ss0[4] == '-' &&
+			   ss0[7] == '-'){
+				okshape = 1;
+				for(sj0 := 0; sj0 < ls0; sj0++)
+					if(sj0 != 4 && sj0 != 7 &&
+					   (ss0[sj0] < '0' ||
+					    ss0[sj0] > '9'))
+						okshape = 0;
+			}else if(ls0 == 11 &&
+			   (ss0[0] == '+' || ss0[0] == '-')){
+				okshape = 1;
+				for(sj0 := 1; sj0 < ls0; sj0++)
+					if(ss0[sj0] < '0' ||
+					   ss0[sj0] > '9')
+						okshape = 0;
+			}else if(ls0 == 13 &&
+			   (ss0[0] == '+' || ss0[0] == '-') &&
+			   ss0[7] == '-' && ss0[10] == '-'){
+				okshape = 1;
+				for(sj0 := 1; sj0 < ls0; sj0++)
+					if(sj0 != 7 && sj0 != 10 &&
+					   (ss0[sj0] < '0' ||
+					    ss0[sj0] > '9'))
+						okshape = 0;
+			}
+			if(okshape == 0)
+				errthrow(E_RANGE,
+					"invalid month-day string");
+		}
 		(mo0, d0, ok0) := tdparse_md(v.s);
 		if(ok0 == 0)
 			errthrow(E_RANGE, "invalid month-day string");
 		o := tdnew(TD_PMD);
 		o.ty = 1972; o.tm = mo0; o.td = d0;
 		ccp := tdcalinput(v);
+		if(ccp != "" && ccp != "iso8601"){
+			scy := ss0;
+			for(si1 := 0; si1 < len scy; si1++)
+				if(scy[si1] == 'T' || scy[si1] == 't' ||
+				   scy[si1] == ' '){
+					scy = scy[0:si1];
+					break;
+				}
+			(yy1, mm1, dd1, oky1) := tdparse_date(scy);
+			if(oky1 == 0 || yy1 < -271821 ||
+			   yy1 > 275760)
+				errthrow(E_RANGE,
+					"invalid month-day string");
+		}
 		if(ccp != "")
 			o.boxed = ccp;
 		return o;
@@ -34642,71 +34916,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			sg := 1;
 			if(id == N_TD_PDT_SUB)
 				sg = -1;
-			o := recv.o;
-			calp2 := tdcalv(o);
-			mpy2 := 12;
-			if(tdcalreal(calp2) == 1)
-				mpy2 = tdcalmonths(calp2);
-			months := sg * int (r.y * big mpy2 + r.mo);
-			ny: int;
-			nm: int;
-			nd: int;
-			if(tdcalreal(calp2) == 1){
-				(cy2, cm2, cd2) := tdi2c(calp2, o.ty, o.tm, o.td);
-				(cny2, cnm2, cnd2) := tdcaladdup(calp2, cy2, cm2, cd2,
-					sg * int r.y, sg * int r.mo);
-				(ny, nm, nd) = tdc2i(calp2, cny2, cnm2, cnd2);
-			}else{
-				(ny, nm, nd) = tdaddmonths(o.ty, o.tm, o.td, months);
-			}
-			day0 := daysfrom(ny, nm, nd) + sg * int (r.w * big 7 + r.d);
-			# work in seconds plus a nanosecond remainder: a day count
-			# near the representable limit does not fit in int64 ns
-			bsec := (big day0) * (big 86400);
-			bsec = bsec + (big o.th) * (big 3600);
-			bsec = bsec + (big o.tmi) * (big 60);
-			bsec = bsec + (big o.ts);
-			bns := (big o.tms) * (big 1000000);
-			bns = bns + (big o.tus) * (big 1000);
-			bns = bns + (big o.tns);
-			dsec := r.h * (big 3600);
-			dsec = dsec + r.mi * (big 60);
-			dsec = dsec + r.s;
-			dsec = dsec * (big sg);
-			dns := r.ms * (big 1000000);
-			dns = dns + r.us * (big 1000);
-			dns = dns + r.ns;
-			dns = dns * (big sg);
-			tsec := bsec + dsec;
-			tns := bns + dns;
-			while(tns < big 0){
-				tns = tns + big 1000000000;
-				tsec = tsec - big 1;
-			}
-			while(tns >= big 1000000000){
-				tns = tns - big 1000000000;
-				tsec = tsec + big 1;
-			}
-			fd := tfloorb(tsec, big 86400);
-			remsec := tsec - fd * big 86400;
-			if(fd > big 2147483647 || fd < -big 2147483647)
-				errthrow(E_RANGE, "datetime out of range");
-			(fy, fm, fdd) := civilfrom(int fd);
-			h := int (remsec / big 3600);
-			remsec = remsec - big h * big 3600;
-			mi := int (remsec / big 60);
-			se := int (remsec - big mi * big 60);
-			frac := int tns;
-			if(!tdvalidpdt(fy, fm, fdd, h, mi, se,
-			   frac / 1000000, frac / 1000 % 1000, frac % 1000))
-				errthrow(E_RANGE, "datetime out of range");
-			o2 := tdnew(TD_DATETIME);
-			o2.boxed = tdcalv(o);
-			o2.ty = fy; o2.tm = fm; o2.td = fdd;
-			o2.th = h; o2.tmi = mi; o2.ts = se;
-			o2.tms = frac / 1000000; o2.tus = frac / 1000 % 1000;
-			o2.tns = frac % 1000;
-			return mkobj(o2);
+			return mkobj(tdpdtaddobj(recv.o, r, sg));
 		}
 		if(id == N_TD_PDT_WITH){
 			if(recv.tag != JsRead->VOBJ || recv.o.cls != TD_DATETIME)
@@ -35465,6 +35675,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				if(mcv2.tag != JsRead->VUNDEF){
 					mcstr2 = tdmcodestr(mcv2);
 					mchave = 1;
+					if(tdmcodesyntax(mcstr2) == 0)
+						errthrow(E_RANGE,
+						    "invalid monthCode");
 				}
 				yv := getprop(x, "year");
 				y: int;
@@ -35621,6 +35834,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				if(v3.tag != JsRead->VUNDEF){
 					mpnum = tdint(v3);
 					mphave = 1;
+					if(mpnum < 1)
+						errthrow(E_RANGE,
+						    "invalid month");
 				}
 				mc3 := getprop(x, "monthCode");
 				if(mc3.tag != JsRead->VUNDEF){
@@ -35657,8 +35873,13 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			}
 			mcpp := 0;
 			mcleapp := 0;
-			if(mcphave != 0)
+			if(mcphave != 0){
 				(mcpp, mcleapp) = tdmcodeparse(mcpstr);
+				if(mcpp < 1 || mcpp > tdmaxmonth(calp) ||
+				   (mcleapp != 0 && tdleapcal(calp) == 0))
+					errthrow(E_RANGE,
+					    "invalid monthCode");
+			}
 			if(mphave != 0){
 				mo = mpnum;
 				foundp = 1;
@@ -35687,6 +35908,17 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				y = y - 543;
 			else if(calp == "roc")
 				y = y + 1911;
+			if(tdcalreal(calp) == 0 && calp != "japanese"){
+				if(mo < 1 || mo > 12){
+					if(tdreject != 0)
+						errthrow(E_RANGE,
+						  "invalid ISO year-month");
+					if(mo < 1)
+						mo = 1;
+					else
+						mo = 12;
+				}
+			}
 			if(!tdvalidym(y, mo))
 				errthrow(E_RANGE, "invalid ISO year-month");
 			o2 := tdnew(TD_PYM);
@@ -35705,6 +35937,13 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				oth = tdaspym2(x);
 			else
 				typethrow("cannot convert to PlainYearMonth");
+			if(x.tag == JsRead->VSTR){
+				d1m := daysfrom(oth.ty, oth.tm, 1);
+				if(d1m < daysfrom(-271821, 4, 19) ||
+				   d1m > daysfrom(275760, 9, 13))
+					errthrow(E_RANGE,
+					    "year-month outside range");
+			}
 			a := recv.o;
 			calm := tdcalv(a);
 			if(calm != tdcalv(oth))
@@ -35733,6 +35972,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			dvm := tddate_until(pa, pb, "month");
 			ddm := tdreaddur(dvm);
 			mi := int ddm.mo;
+			if(inc > 1)
+				tdymroundchk(a.ty, a.tm, a.td, calm, mi,
+				    id == N_TD_PYM_SINCE, su, inc);
 			dvy := tddate_until(pa, pb, "year");
 			ddy := tdreaddur(dvy);
 			byears := int ddy.y;
@@ -35747,20 +35989,35 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					real bmonths / real mpy;
 				rv := tdroundrealf(tot, real inc, mode);
 				r.y = big trealint(rv);
-			}else if(su == "month" && inc > 1){
-				nm := trealint(tdroundrealf(real mi,
+			}else if(lu == "month"){
+				nm3m := trealint(tdroundrealf(real mi,
 					real inc, mode));
-				if(lu == "month")
-					r.mo = big nm;
-				else{
-					r.y = big (nm / mpy);
-					r.mo = big (nm % mpy);
+				r.mo = big nm3m;
+			}else if(su == "month" || su == ""){
+				nm3y := trealint(tdroundrealf(real bmonths,
+					real inc, mode));
+				r.y = big byears;
+				r.mo = big nm3y;
+				if(r.mo >= big mpy){
+					r.y = r.y + r.mo / big mpy;
+					r.mo = r.mo % big mpy;
+				}else if(r.mo <= -big mpy){
+					r.y = r.y + r.mo / big mpy;
+					r.mo = r.mo % big mpy;
 				}
-			}else if(lu == "month")
-				r.mo = big mi;
-			else{
+			}else{
 				r.y = big byears;
 				r.mo = big bmonths;
+			}
+			if(r.y != big 0 || r.mo != big 0){
+				da1 := daysfrom(a.ty, a.tm, 1);
+				db1 := daysfrom(oth.ty, oth.tm, 1);
+				lo1 := daysfrom(-271821, 4, 19);
+				hi1 := daysfrom(275760, 9, 13);
+				if(da1 < lo1 || da1 > hi1 ||
+				   db1 < lo1 || db1 > hi1)
+					errthrow(E_RANGE,
+					    "year-month outside range");
 			}
 			dvv2 := tdmkdur(r);
 			if(id == N_TD_PYM_SINCE)
@@ -35777,16 +36034,35 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(v.tag == JsRead->VUNDEF)
 				typethrow("day is required");
 			d := tdint(v);
+			tdsetoverflow(argat(argv, 1));
 			pc := tdcalv(recv.o);
 			cy := recv.o.ty; cm := recv.o.tm; cd := recv.o.td;
 			if(pc != "iso8601")
 				(cy, cm, cd) = tdi2c(pc, cy, cm, cd);
 			if(tdcalreal(pc) == 1 &&
-			   (d < 1 || d > tdcaldim(pc, cy, cm)))
-				errthrow(E_RANGE, "invalid date");
+			   (d < 1 || d > tdcaldim(pc, cy, cm))){
+				if(tdreject != 0)
+					errthrow(E_RANGE, "invalid date");
+				if(d < 1)
+					d = 1;
+				else
+					d = tdcaldim(pc, cy, cm);
+			}
 			(iy, im, id) := tdc2i(pc, cy, cm, d);
-			if(!tdvalid(iy, im, id))
-				errthrow(E_RANGE, "invalid date");
+			if(!tdvalid(iy, im, id)){
+				if(tdreject != 0)
+					errthrow(E_RANGE, "invalid date");
+				if(id > tddim(iy, im))
+					id = tddim(iy, im);
+				if(id < 1)
+					id = 1;
+				if(!tdvalid(iy, im, id))
+					errthrow(E_RANGE, "invalid date");
+			}
+			dydp := daysfrom(iy, im, id);
+			if(dydp < daysfrom(-271821, 4, 19) ||
+			   dydp > daysfrom(275760, 9, 13))
+				errthrow(E_RANGE, "date out of range");
 			dv := tdmkdate(iy, im, id);
 			dv.o.boxed = pc;
 			return dv;
@@ -35806,6 +36082,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			   argv[3].tag != JsRead->VUNDEF)
 				ry = tdint(argv[3]);
 			if(!tdvalid(ry, mo, d))
+				errthrow(E_RANGE, "invalid ISO month-day");
+			ryd := daysfrom(ry, mo, d);
+			if(ryd < daysfrom(-271821, 4, 19) ||
+			   ryd > daysfrom(275760, 9, 13))
 				errthrow(E_RANGE, "invalid ISO month-day");
 			o := tdnew(TD_PMD);
 			o.ty = ry; o.tm = mo; o.td = d;
@@ -36033,10 +36313,14 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(mmw0 != 0) mo = mmw0;
 			else if(mcw0 > 0) mo = mcw0;
 			if(hw != 0) d = ddw0;
-			if(!tdvalid(1972, mo, d)){
+			refyw := 1972;
+			if(ywv0.tag != JsRead->VUNDEF)
+				refyw = yyw0;
+			if(mo < 1 || mo > 12 || d < 1 ||
+			   d > tddim(refyw, mo)){
 				if(tdreject != 0)
 					errthrow(E_RANGE, "invalid month-day");
-				(cy0, cmo, cd) := tdclampdate(1972, mo, d);
+				(cy0, cmo, cd) := tdclampdate(refyw, mo, d);
 				mo = cmo; d = cd;
 			}
 			o := tdnew(TD_PMD);
@@ -36057,6 +36341,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			# ToTemporalDate applies overflow constrain to the reference
 			# date, so 02-29 lands on 02-28 in a common year
 			(_y9, cmo9, cd9) := tdclampdate(y, recv.o.tm, recv.o.td);
+			dyd := daysfrom(_y9, cmo9, cd9);
+			if(dyd < daysfrom(-271821, 4, 19) ||
+			   dyd > daysfrom(275760, 9, 13))
+				errthrow(E_RANGE, "date out of range");
 			return tdmkdate(_y9, cmo9, cd9);
 		}
 		if(id == N_TD_WITHCAL){
@@ -36704,32 +36992,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			pinc2 = tdcheckinc(pinc2, prsmall);
 			if(prsmall == "day" && pinc2 != 1)
 				errthrow(E_RANGE, "invalid roundingIncrement");
-			daylen2 := big 86400000000000;
-			ptot := big daysfrom(recv.o.ty, recv.o.tm, recv.o.td) * daylen2 +
-				big (recv.o.th * 3600 + recv.o.tmi * 60 + recv.o.ts) *
-				big 1000000000 +
-				big (recv.o.tms * 1000000 + recv.o.tus * 1000 + recv.o.tns);
-			ptot = tdroundtoap(ptot, tdunitns(prsmall) * big pinc2, pmode2);
-			pfd := ptot / daylen2;
-			prem := ptot - pfd * daylen2;
-			if(prem < big 0){
-				pfd--;
-				prem = prem + daylen2;
-			}
-			(fy2, fm2, fd2) := civilfrom(int pfd);
-			ph := int (prem / big 3600000000000);
-			prem = prem - big ph * big 3600000000000;
-			pmi := int (prem / big 60000000000);
-			prem = prem - big pmi * big 60000000000;
-			pse := int (prem / big 1000000000);
-			pfr := int (prem - big pse * big 1000000000);
-			o2 := tdnew(TD_DATETIME);
-			o2.boxed = tdcalv(recv.o);
-			o2.ty = fy2; o2.tm = fm2; o2.td = fd2;
-			o2.th = ph; o2.tmi = pmi; o2.ts = pse;
-			o2.tms = pfr / 1000000; o2.tus = pfr / 1000 % 1000;
-			o2.tns = pfr % 1000;
-			return mkobj(o2);
+			return tdpdtrnd(recv.o, prsmall, pinc2, pmode2);
 		}
 		if(id == N_TD_PDT_WITHPT){
 			if(recv.tag != JsRead->VOBJ || recv.o.cls != TD_DATETIME)
@@ -36744,6 +37007,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				po3.th = 0; po3.tmi = 0; po3.ts = 0;
 				po3.tms = 0; po3.tus = 0; po3.tns = 0;
 			}
+			if(!tdvalidpdt(po3.ty, po3.tm, po3.td, po3.th, po3.tmi,
+			   po3.ts, po3.tms, po3.tus, po3.tns))
+				errthrow(E_RANGE, "datetime out of range");
 			return mkobj(po3);
 		}
 		if(id == N_TD_ZDT_WITHPT){
@@ -36807,13 +37073,13 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			q1 := argat(argv, 0);
 			qtz := "UTC";
 			if(q1.tag == JsRead->VSTR)
-				qtz = q1.s;
+				qtz = tdtzid(q1);
 			else if(q1.tag == JsRead->VOBJ){
 				tzv := getprop(q1, "timeZone");
 				if(tdis(tzv, TD_ZDT))
 					qtz = tzv.o.tstr;
 				else if(tzv.tag == JsRead->VSTR)
-					qtz = tzv.s;
+					qtz = tdtzid(tzv);
 				else
 					typethrow("timeZone is required");
 			}else
@@ -36825,6 +37091,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			(qsec, qoff) := tzutcdis(qtz, lsecq, dis);
 			qnsec := lnsecq;
 			tdvalidsec(qsec);
+			if(qsec == big 8640000000000 && qnsec != 0)
+				errthrow(E_RANGE, "instant out of range");
 			return tdzdt_new(qsec, qnsec, qtz);
 		}
 		if(id == N_TD_PDATE_ADD || id == N_TD_PDATE_SUB){
@@ -36835,47 +37103,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			sg := 1;
 			if(id == N_TD_PDATE_SUB)
 				sg = -1;
-			o := recv.o;
-			cal := tdcalv(o);
-			mpy := 12;
-			if(tdcalreal(cal) == 1)
-				mpy = tdcalmonths(cal);
-			months := sg * int (r.y * big mpy + r.mo);
-			ny: int;
-			nm: int;
-			nd: int;
-			if(tdcalreal(cal) == 1){
-				(cy, cm, cd) := tdi2c(cal, o.ty, o.tm, o.td);
-				(cny, cnm, cnd) := tdcaladdup(cal, cy, cm, cd,
-					sg * int r.y, sg * int r.mo);
-				(ny, nm, nd) = tdc2i(cal, cny, cnm, cnd);
-			}else{
-				(ny, nm, nd) = tdaddmonths(o.ty, o.tm, o.td, months);
-			}
-			days := daysfrom(ny, nm, nd) + sg * int (r.w * big 7 + r.d);
-			# the time part is balanced into whole days (floor), which
-			# move the date even when no calendar unit is present
-			iw := wbmulbig(wbfrombig(r.h), big 3600000000000);
-			iw = wbadd(iw, wbmulbig(wbfrombig(r.mi),
-				big 60000000000), 0);
-			iw = wbadd(iw, wbmulbig(wbfrombig(r.s),
-				big 1000000000), 0);
-			iw = wbadd(iw, wbmulbig(wbfrombig(r.ms),
-				big 1000000), 0);
-			iw = wbadd(iw, wbmulbig(wbfrombig(r.us),
-				big 1000), 0);
-			iw = wbadd(iw, wbfrombig(r.ns), 0);
-			(its, itn) := wb2ep(iw);
-			tdays := tfloorb(its, big 86400);
-			if(tdays >= big 2147483647 || tdays <= -big 2147483647)
-				errthrow(E_RANGE, "date out of range");
-			days = days + sg * int tdays;
-			(fy, fm, fd) := civilfrom(days);
-			if(!tdvalidiso(fy, fm, fd))
-				errthrow(E_RANGE, "date out of range");
-			av := tdmkdate(fy, fm, fd);
-			av.o.boxed = cal;
-			return av;
+			return tdpadddate(recv.o, r, sg);
 		}
 		if(id == N_TD_PTIME_ADD || id == N_TD_PTIME_SUB){
 			if(recv.tag != JsRead->VOBJ || recv.o.cls != TD_PTIME)
@@ -37271,9 +37499,11 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				return mkbool(a.tsec == b.tsec && a.tnsec == b.tnsec &&
 					tzeq(a.tstr, b.tstr));
 			if(a.cls == TD_PYM)
-				return mkbool(a.ty == b.ty && a.tm == b.tm);
+				return mkbool(a.ty == b.ty && a.tm == b.tm &&
+					a.td == b.td);
 			if(a.cls == TD_PMD)
-				return mkbool(a.tm == b.tm && a.td == b.td);
+				return mkbool(a.ty == b.ty && a.tm == b.tm &&
+					a.td == b.td);
 			if(a.cls == TD_DATETIME)
 				return mkbool(a.ty == b.ty && a.tm == b.tm && a.td == b.td &&
 					a.th == b.th && a.tmi == b.tmi && a.ts == b.ts &&
@@ -37982,6 +38212,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				r.th = tobj.th; r.tmi = tobj.tmi; r.ts = tobj.ts;
 				r.tms = tobj.tms; r.tus = tobj.tus; r.tns = tobj.tns;
 			}
+			if(!tdvalidpdt(r.ty, r.tm, r.td, r.th, r.tmi, r.ts,
+			   r.tms, r.tus, r.tns))
+				errthrow(E_RANGE, "date out of range");
 			return mkobj(r);
 		}
 		if(id == N_TD_PDATE_TOPYM){
