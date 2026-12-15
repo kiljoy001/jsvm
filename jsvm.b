@@ -67102,6 +67102,14 @@ if(root.tag != JsRead->VFUNC){
 			re := rootenv(rootm);
 			run(g, rr, root.f, nil, mkbool(1), re);
 			v = run(g, rr, root.f, nil, mkundef(), re);
+			if(v.tag == JsRead->VOBJ &&
+			   v.o.nkind == OK_PROMISE && v.o.pstate == 2){
+				re0 := v.o.pval;
+				v.o.pstate = 1;
+				v.o.pval = mkundef();
+				throwval = re0;
+				raise "js: throw";
+			}
 			if(rsi >= 0){
 				fillmodule(rsi, re);
 				modloading[rsi] = 0;
