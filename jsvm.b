@@ -3747,12 +3747,13 @@ newthis(): JsRead->V
 	}else if(nt.tag == JsRead->VOBJ &&
 	   nt.o.nkind == OK_PROXY && nt.o.pval.tag == JsRead->VFUNC)
 		pv = getfprop(nt.o.pval.f, "prototype");
-	if(pv.tag == JsRead->VOBJ)
+	if(pv.tag == JsRead->VOBJ &&
+	   pv.o.nkind != OK_SYMBOL)
 		o.proto = pv.o;
-	else if(pv.tag == JsRead->VFUNC)
-		o.proto = vprotoof(pv);
-	else if(pv.tag == VNATIVE)
-		o.proto = funcproto;
+	else if(pv.tag == JsRead->VFUNC || pv.tag == VNATIVE){
+		setplain(o, "@@protofn", pv);
+		markhidden(o, "@@protofn");
+	}
 	return mkobj(o);
 }
 
@@ -5736,6 +5737,13 @@ getproprecv(p: ref JsRead->Obj, recv: JsRead->V, name: string): JsRead->V
 		if(bi >= 0 && bi < u16len(p.pval.s))
 			return mkstr(u16char(p.pval.s, bi));
 	}
+	if(hasplain(p, "@@protofn")){
+		ph := getplain(p, "@@protofn");
+		if(ph.tag == JsRead->VFUNC || ph.tag == VNATIVE)
+			return getprop(ph, name);
+		if(ph.tag == JsRead->VOBJ && ph.o != p)
+			return getproprecv(ph.o, recv, name);
+	}
 	if(p.nullproto != 0)
 		return mkundef();
 	q := p.proto;
@@ -7505,6 +7513,13 @@ getprop(v: JsRead->V, name: string): JsRead->V
 		if(pv.tag == JsRead->VUNDEF && !hasown){
 			if(o.nullproto != 0)
 				return mkundef();
+			if(hasplain(o, "@@protofn")){
+				ph := getplain(o, "@@protofn");
+				if(ph.tag == JsRead->VFUNC ||
+				   ph.tag == VNATIVE ||
+				   ph.tag == JsRead->VOBJ)
+					return getprop(ph, name);
+			}
 			q := o.proto;
 			if(q == nil)
 				q = objproto;
@@ -36556,8 +36571,6 @@ doeval(g: ref G, rr: ref JsRead->R, src: string, mode: int,
 		evalrootscope = oldr;
 		evalvisslots = oldv;
 		nevalvis = oldnv;
-		if(didv)
-			curfr.dynenv = nil;
 		return rv;
 	} exception e {
 	"*" =>
@@ -36569,8 +36582,6 @@ doeval(g: ref G, rr: ref JsRead->R, src: string, mode: int,
 		evalrootscope = oldr;
 		evalvisslots = oldv;
 		nevalvis = oldnv;
-		if(didv)
-			curfr.dynenv = nil;
 		raise e;
 	}
 }
@@ -43616,6 +43627,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				return getprotoofv(o.pval);
 			if(o == objproto || o.nullproto != 0)
 				return mknull();
+			if(hasplain(o, "@@protofn"))
+				return getplain(o, "@@protofn");
 			if(o.proto != nil)
 				return mkobj(o.proto);
 			if(o.nkind == OK_SYMBOL)
@@ -43641,7 +43654,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		nv := argat(argv, 0);
 		if(nv.tag == JsRead->VOBJ && nv.o.nkind == OK_SYMBOL)
 			return mkundef();
-		if(nv.tag != JsRead->VNULL && nv.tag != JsRead->VOBJ)
+		if(nv.tag != JsRead->VNULL && nv.tag != JsRead->VOBJ &&
+		   nv.tag != JsRead->VFUNC && nv.tag != VNATIVE)
 			return mkundef();
 		if(recv.tag != JsRead->VOBJ)
 			return mkundef();
@@ -45683,6 +45697,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			}
 			if(ov.o.nullproto != 0)
 				return mknull();
+			if(hasplain(ov.o, "@@protofn"))
+				return getplain(ov.o, "@@protofn");
 			if(ov.o.proto != nil)
 				return mkobj(ov.o.proto);
 			if(ov.o.nkind == OK_LIST)
@@ -45739,8 +45755,14 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		no2 := ref JsRead->Obj;
 		no2.nkind = OK_PLAIN;
 		pvt := getprop(newtargetv, "prototype");
-		if(pvt.tag == JsRead->VOBJ)
+		if(pvt.tag == JsRead->VOBJ &&
+		   pvt.o.nkind != OK_SYMBOL)
 			no2.proto = pvt.o;
+		else if(pvt.tag == JsRead->VFUNC ||
+			pvt.tag == VNATIVE){
+			setplain(no2, "@@protofn", pvt);
+			markhidden(no2, "@@protofn");
+		}
 		return mkobj(no2);
 	}
 	if(id == N_TA_FROM || id == N_TA_OF){
@@ -49191,7 +49213,11 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			pa := argat(argv, 0);
 			if(pa.tag == JsRead->VOBJ)
 				no.proto = pa.o;
-			else if(pa.tag == JsRead->VNULL)
+			else if(pa.tag == JsRead->VFUNC ||
+				pa.tag == VNATIVE){
+				setplain(no, "@@protofn", pa);
+				markhidden(no, "@@protofn");
+			}else if(pa.tag == JsRead->VNULL)
 				no.nullproto = 1;
 			else
 				typethrow("Object prototype may only be an Object or null");
@@ -50039,6 +50065,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			}
 			if(o.nullproto != 0 || o == objproto)
 				return mknull();
+			if(hasplain(o, "@@protofn"))
+				return getplain(o, "@@protofn");
 			if(o.proto != nil)
 				return mkobj(o.proto);
 			if(o.nkind == OK_SYMBOL && symproto != nil)
@@ -55501,6 +55529,7 @@ Frame: adt {
 	evalup:	ref Frame;
 	caller:	ref Frame;
 	argo:	JsRead->V;
+	pinned:	int;
 };
 
 curfr: ref Frame;
@@ -55519,6 +55548,8 @@ evalvisslotsnext: array of int;
 nevalvisnext: int;
 dynstrict: int;
 rootfunc: ref JsRead->Func;
+evalcaps: array of ref Frame;
+evalcapn: int;
 gbase: int;
 g_rou: int;
 g_roi: int;
@@ -58464,19 +58495,43 @@ proxy_setproto(ov: JsRead->V, pv: JsRead->V): JsRead->V
 setslot(o: ref JsRead->Obj, pv: JsRead->V): int
 {
 	if(pv.tag == JsRead->VNULL){
-		if(o.frozen != 0 && !(o.proto == nil && o.nullproto != 0))
+		if(o.frozen != 0 &&
+		   !(o.proto == nil && o.nullproto != 0 &&
+		     !hasplain(o, "@@protofn")))
 			return 0;
 		o.nullproto = 1;
 		o.proto = nil;
+		if(hasplain(o, "@@protofn"))
+			delprop(mkobj(o), mkstr("@@protofn"));
 		return 1;
 	}
 	if(pv.tag != JsRead->VOBJ && pv.tag != JsRead->VFUNC &&
 	   pv.tag != VNATIVE)
 		typethrow("prototype must be an object or null");
-	if(pv.tag != JsRead->VOBJ)
-		return 0;
 	if(o == objproto)
 		return 0;
+	if(pv.tag == JsRead->VFUNC || pv.tag == VNATIVE){
+		if(o.frozen != 0){
+			if(!hasplain(o, "@@protofn") ||
+			   !sameval(getplain(o, "@@protofn"), pv))
+				return 0;
+		}
+		cur := getprotoofv(pv);
+		for(dc := 0; dc < 1024; dc++){
+			if(cur.tag == JsRead->VOBJ && cur.o == o)
+				return 0;
+			if(cur.tag != JsRead->VOBJ &&
+			   cur.tag != JsRead->VFUNC &&
+			   cur.tag != VNATIVE)
+				break;
+			cur = getprotoofv(cur);
+		}
+		o.proto = nil;
+		o.nullproto = 0;
+		setplain(o, "@@protofn", pv);
+		markhidden(o, "@@protofn");
+		return 1;
+	}
 	if(o.frozen != 0){
 		cur: ref JsRead->Obj;
 		cur = nil;
@@ -58484,9 +58539,13 @@ setslot(o: ref JsRead->Obj, pv: JsRead->V): int
 			cur = nil;
 		else if(o.proto != nil)
 			cur = o.proto;
+		else if(hasplain(o, "@@protofn"))
+			cur = nil;
 		else
 			cur = objproto;
-		if(cur != pv.o)
+		if(hasplain(o, "@@protofn") ||
+		   (o.proto == nil && o.nullproto == 0) ||
+		   cur != pv.o)
 			return 0;
 	}
 	p := pv.o;
@@ -58495,6 +58554,14 @@ setslot(o: ref JsRead->Obj, pv: JsRead->V): int
 			return 0;
 		if(p.nkind == OK_PROXY)
 			break;
+		if(hasplain(p, "@@protofn")){
+			ph := getplain(p, "@@protofn");
+			if(ph.tag == JsRead->VOBJ)
+				p = ph.o;
+			else
+				break;
+			continue;
+		}
 		if(p.nullproto != 0 || p == objproto)
 			break;
 		if(p.proto != nil)
@@ -58502,6 +58569,8 @@ setslot(o: ref JsRead->Obj, pv: JsRead->V): int
 		else
 			p = objproto;
 	}
+	if(hasplain(o, "@@protofn"))
+		delprop(mkobj(o), mkstr("@@protofn"));
 	o.proto = pv.o;
 	o.nullproto = 0;
 	return 1;
@@ -60419,6 +60488,8 @@ getprotoofv(cur: JsRead->V): JsRead->V
 			return mknull();
 		if(o.nkind == OK_BOUND)
 			return getprotoofv(o.pval);
+		if(hasplain(o, "@@protofn"))
+			return getplain(o, "@@protofn");
 		if(o.proto != nil)
 			return mkobj(o.proto);
 		if(o.nkind == OK_LIST){
@@ -61159,8 +61230,13 @@ frameinit(fr: ref Frame, f: ref JsRead->Func,
 	fr.dynenv = nil;
 	fr.evalup = pendingevalup;
 	pendingevalup = nil;
+	if(fr.evalup == nil && f.evalcap > 0 &&
+	   f.evalcap <= evalcapn &&
+	   evalcaps[f.evalcap - 1] != nil)
+		fr.evalup = evalcaps[f.evalcap - 1];
 	fr.caller = nil;
 	fr.argo.tag = JsRead->VUNDEF;
+	fr.pinned = 0;
 	if((f.flags & (1 << 7)) != 0 && fr.evalup != nil)
 		evalparent = fr;
 	fr.argc = 0;
@@ -61206,6 +61282,10 @@ acquireframe(f: ref JsRead->Func, args: array of JsRead->V,
 
 releaseframe(fr: ref Frame)
 {
+	if(fr.pinned != 0){
+		fr.caller = nil;
+		return;
+	}
 	if(fr.argshared != 0){
 		fr.args = nil;
 		fr.argslots = 0;
@@ -61597,9 +61677,14 @@ constructv0(g: ref G, rr: ref JsRead->R, fv: JsRead->V, recv: JsRead->V,
 	   (nt0.tag == JsRead->VFUNC || nt0.tag == VNATIVE ||
 	    nt0.tag == JsRead->VOBJ)){
 		pv := getprop(nt0, "prototype");
-		if(pv.tag == JsRead->VOBJ)
+		if(pv.tag == JsRead->VOBJ &&
+		   pv.o.nkind != OK_SYMBOL)
 			th.proto = pv.o;
-		else
+		else if(pv.tag == JsRead->VFUNC ||
+			pv.tag == VNATIVE){
+			setplain(th, "@@protofn", pv);
+			markhidden(th, "@@protofn");
+		}else
 			checkfnrevoked(nt0);
 	}
 	rv2 := ctorcall(g, rr, fv, mkobj(th), argv, nt0);
@@ -62171,6 +62256,37 @@ reenter(fr: ref Frame, fv: JsRead->V, argv: array of JsRead->V, recv: JsRead->V)
 }
 
 # a fresh function object for each evaluation of a function expression
+evalcapid(fr: ref Frame): int
+{
+	if(fr == nil || fr.f == nil)
+		return 0;
+	if((fr.f.flags & (1 << 7)) != 0){
+		if(fr.evalup == nil)
+			return 0;
+		fr = fr.evalup;
+	}else if(fr.evalup == nil)
+		return 0;
+	if(fr == nil)
+		return 0;
+	if(evalcaps == nil){
+		evalcaps = array[64] of ref Frame;
+		evalcapn = 0;
+	}
+	fr.pinned = 1;
+	for(i := 0; i < evalcapn; i++)
+		if(evalcaps[i] == fr)
+			return i + 1;
+	if(evalcapn >= len evalcaps){
+		na := array[len evalcaps * 2] of ref Frame;
+		for(i = 0; i < evalcapn; i++)
+			na[i] = evalcaps[i];
+		evalcaps = na;
+	}
+	evalcaps[evalcapn] = fr;
+	evalcapn++;
+	return evalcapn;
+}
+
 clonefunc(f: ref JsRead->Func): ref JsRead->Func
 {
 	nf := ref JsRead->Func;
@@ -62191,6 +62307,7 @@ clonefunc(f: ref JsRead->Func): ref JsRead->Func
 	nf.filename = f.filename;
 	nf.source = f.source;
 	nf.rr = f.rr;
+	nf.evalcap = f.evalcap;
 	nf.nprop = f.nprop;
 	if(f.nprop > 0){
 		np := array[f.nprop] of JsRead->Prop;
@@ -62592,8 +62709,12 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			if(idx >= len fr.f.cp)
 				vmabort("js: cpool index");
 			fv := closurize(fr, fr.f.cp[idx]);
-			if(fv.tag == JsRead->VFUNC)
+			if(fv.tag == JsRead->VFUNC){
 				fv.f = clonefunc(fv.f);
+				cid := evalcapid(fr);
+				if(cid > 0)
+					fv.f.evalcap = cid;
+			}
 			pushv(fr, fv);
 		K_DEFINE_VAR =>
 			nm := resolveatom(rr, op32(fr.f.code, fr.pc));
@@ -62632,11 +62753,15 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			lxi := -1;
 			if(glx != nil && glx.n > 0)
 				lxi = find(glx, resolveatom(rr, a));
+			nmv := resolveatom(rr, a);
 			if(lxi >= 0){
 				if(isuninit(glx.vals[lxi]))
 					errthrow(E_REF,
 					  "cannot access lexical declaration before initialization");
 				pushv(fr, glx.vals[lxi]);
+			}else if(curfr != nil && curfr.dynenv != nil &&
+			   hasplain(curfr.dynenv, nmv)){
+				pushv(fr, getplain(curfr.dynenv, nmv));
 			}else{
 			gi := -1;
 			if(a >= 0 && a < GCMAX && gcagen[a] == gggen)
@@ -62647,15 +62772,10 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 					  "cannot access lexical declaration before initialization");
 				pushv(fr, g.vals[gi]);
 			}else{
-				nm := resolveatom(rr, a);
+				nm := nmv;
 				gi = find(g, nm);
 				if(gi < 0){
-					if(curfr != nil &&
-					   curfr.dynenv != nil &&
-					   hasplain(curfr.dynenv, nm))
-						pushv(fr,
-						  getplain(curfr.dynenv, nm));
-					else if(curgobj != nil &&
+					if(curgobj != nil &&
 					   hasprop(mkobj(curgobj), nm, 0))
 						pushv(fr, gobj_get(nm));
 					else{
@@ -62692,6 +62812,12 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				   glx.lexw[lxi] == 2)
 					typethrow("assignment to constant variable");
 				glx.vals[lxi] = nv;
+				continue;
+			}
+			nmD := resolveatom(rr, a);
+			if(curfr != nil && curfr.dynenv != nil &&
+			   hasplain(curfr.dynenv, nmD)){
+				setplain(curfr.dynenv, nmD, nv);
 				continue;
 			}
 			gi := -1;
@@ -62736,11 +62862,7 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				if(chk && greadonly(gi)){
 					if(curstrict != 0)
 						typethrow("attempt to set a readonly property");
-				}else if(find(g, nm) < 0 &&
-				   curfr != nil && curfr.dynenv != nil &&
-				   hasplain(curfr.dynenv, nm))
-					setplain(curfr.dynenv, nm, nv);
-				else if(find(g, nm) < 0 && curgobj != nil &&
+				}else if(find(g, nm) < 0 && curgobj != nil &&
 				   hasprop(mkobj(curgobj), nm, 0)){
 					setok = 1;
 					setprop(mkobj(curgobj), nm, nv);
@@ -63229,6 +63351,19 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				pushv(fr, mkbool(0));
 				continue;
 			}
+			{
+				(lkD, lfD, liD) := dynlocate(dynbase(), nm);
+				if(lkD == 1 || lkD == 3){
+					pushv(fr, mkbool(0));
+					continue;
+				}
+				if(lkD == 2){
+					pushv(fr, mkbool(delprop(
+						mkobj(lfD.dynenv),
+						mkstr(nm))));
+					continue;
+				}
+			}
 			okd := 1;
 			gid := find(g, nm);
 			if(gid >= 0){
@@ -63262,11 +63397,11 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			lxi := lxfind(nm);
 			if(lxi >= 0)
 				guv = glx.vals[lxi];
-			else if(find(g, nm) >= 0)
-				guv = getg(g, nm);
 			else if(curfr != nil && curfr.dynenv != nil &&
 			   hasplain(curfr.dynenv, nm))
 				guv = getplain(curfr.dynenv, nm);
+			else if(find(g, nm) >= 0)
+				guv = getg(g, nm);
 			else if(curgobj != nil &&
 			   hasprop(mkobj(curgobj), nm, 0))
 				guv = gobj_get(nm);
@@ -65113,12 +65248,15 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				if(ntp.tag == JsRead->VUNDEF)
 					ntp = fv;
 				pv := getprop(ntp, "prototype");
-				if(pv.tag == JsRead->VOBJ)
+				if(pv.tag == JsRead->VOBJ &&
+				   pv.o.nkind != OK_SYMBOL)
 					this.proto = pv.o;
-				else if(pv.tag == JsRead->VFUNC)
+				else if(pv.tag == JsRead->VFUNC ||
+					pv.tag == VNATIVE){
+					setplain(this, "@@protofn", pv);
+					markhidden(this, "@@protofn");
+				}else if(pv.tag == JsRead->VOBJ)
 					this.proto = vprotoof(pv);
-				else if(pv.tag == VNATIVE)
-					this.proto = funcproto;
 				else
 					checkfnrevoked(ntp);
 			}
@@ -65640,6 +65778,8 @@ init(nil: ref Draw->Context, argv: list of string)
 	natdel = array[4096] of int;
 	natname = array[4096] of string;
 	natlen = array[4096] of int;
+	evalcaps = array[64] of ref Frame;
+	evalcapn = 0;
 	modspec = array[64] of string;
 	modns = array[64] of JsRead->V;
 	moderr = array[64] of JsRead->V;

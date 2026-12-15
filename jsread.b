@@ -236,6 +236,7 @@ getfunc(r: ref R): ref Func
 {
 	f := ref Func;
 	f.rr = r;
+	f.evalcap = 0;
 	f.flags = u16(r) | (1 << 15);
 	f.jsmode = u8(r);
 	f.name = getatom(r);

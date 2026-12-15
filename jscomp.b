@@ -7035,6 +7035,7 @@ buildfunc(c: ref CC, name: string): ref JsRead->Func
 {
 	f := ref JsRead->Func;
 	f.name = name;
+	f.evalcap = 0;
 	f.flags = 0;
 	if(c.isarrow == 0)
 		f.flags = f.flags | (1 << 6);	# non-arrow marker
