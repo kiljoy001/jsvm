@@ -6,6 +6,13 @@ include "sys.m";
 include "jsread.m";
 include "jsmeta.m";
 	meta: JsMeta;
+include "math.m";
+	mt: Math;
+
+# writer state for jsread->write
+wb_bytes: array of byte;
+wb_len: int;
+wb_cap: int;
 
 TNULL:		con 1;
 TUNDEF:		con 2;
@@ -640,6 +647,277 @@ getval(r: ref R): V
 }
 
 
+
+wb_need(n: int)
+{
+	if(wb_len + n <= wb_cap)
+		return;
+	nc := wb_cap * 2;
+	if(nc < 256)
+		nc = 256;
+	while(nc < wb_len + n)
+		nc = nc * 2;
+	na := array[nc] of byte;
+	for(i := 0; i < wb_len; i++)
+		na[i] = wb_bytes[i];
+	wb_bytes = na;
+	wb_cap = nc;
+}
+
+wb_u8(v: int)
+{
+	wb_need(1);
+	wb_bytes[wb_len++] = byte (v & 255);
+}
+
+wb_u16(v: int)
+{
+	wb_u8(v & 255);
+	wb_u8((v >> 8) & 255);
+}
+
+wb_u32(v: int)
+{
+	wb_u8(v & 255);
+	wb_u8((v >> 8) & 255);
+	wb_u8((v >> 16) & 255);
+	wb_u8((v >> 24) & 255);
+}
+
+wb_big(v: big)
+{
+	for(i := 0; i < 8; i++){
+		wb_u8(int (v & big 255));
+		v = v >> 8;
+	}
+}
+
+wb_leb(v: big)
+{
+	if(v < big 0)
+		v = big 0;
+	while(v >= big 128){
+		wb_u8(int (v & big 127) | 128);
+		v = v >> 7;
+	}
+	wb_u8(int v);
+}
+
+wb_sleb(v: int)
+{
+	u: big;
+	if(v >= 0)
+		u = big v * big 2;
+	else
+		u = big (-v) * big 2 - big 1;
+	wb_leb(u);
+}
+
+wb_atom(id: int)
+{
+	wb_leb(big id * big 2);
+}
+
+wb_utf8(s: string)
+{
+	for(i := 0; i < len s; i++){
+		c := int s[i];
+		if(c < 16r80)
+			wb_u8(c);
+		else if(c < 16r800){
+			wb_u8(16rC0 | (c >> 6));
+			wb_u8(16r80 | (c & 63));
+		}else if(c < 16r10000){
+			wb_u8(16rE0 | (c >> 12));
+			wb_u8(16r80 | ((c >> 6) & 63));
+			wb_u8(16r80 | (c & 63));
+		}else{
+			wb_u8(16rF0 | (c >> 18));
+			wb_u8(16r80 | ((c >> 12) & 63));
+			wb_u8(16r80 | ((c >> 6) & 63));
+			wb_u8(16r80 | (c & 63));
+		}
+	}
+}
+
+wb_utf8len(s: string): int
+{
+	n := 0;
+	for(i := 0; i < len s; i++){
+		c := int s[i];
+		if(c < 16r80)
+			n++;
+		else if(c < 16r800)
+			n += 2;
+		else if(c < 16r10000)
+			n += 3;
+		else
+			n += 4;
+	}
+	return n;
+}
+
+wb_str(s: string)
+{
+	latin := 1;
+	for(i := 0; i < len s; i++)
+		if(int s[i] >= 256){
+			latin = 0;
+			break;
+		}
+	if(latin != 0){
+		wb_leb(big len s * big 2);
+		for(i2 := 0; i2 < len s; i2++)
+			wb_u8(int s[i2]);
+		return;
+	}
+	nu := 0;
+	for(i3 := 0; i3 < len s; i3++){
+		if(int s[i3] > 16rFFFF)
+			nu += 2;
+		else
+			nu++;
+	}
+	wb_leb(big nu * big 2 + big 1);
+	for(i4 := 0; i4 < len s; i4++){
+		c := int s[i4];
+		if(c > 16rFFFF){
+			v := c - 16r10000;
+			h := 16rD800 + (v >> 10);
+			l := 16rDC00 + (v & 1023);
+			wb_u16(h);
+			wb_u16(l);
+		}else
+			wb_u16(c);
+	}
+}
+
+wb_ensureatom(r: ref R, s: string): int
+{
+	for(i := 0; i < len r.atoms; i++)
+		if(r.atoms[i] == s)
+			return r.firstatom + i;
+	na := array[len r.atoms + 1] of string;
+	for(i = 0; i < len r.atoms; i++)
+		na[i] = r.atoms[i];
+	na[len r.atoms] = s;
+	r.atoms = na;
+	return r.firstatom + len r.atoms - 1;
+}
+
+wb_collectfunc(r: ref R, f: ref Func)
+{
+	if(f == nil)
+		return;
+	wb_ensureatom(r, f.name);
+	wb_ensureatom(r, f.filename);
+	if(f.source != "")
+		wb_ensureatom(r, "");
+	for(i := 0; i < len f.locals; i++)
+		wb_ensureatom(r, f.locals[i].name);
+	for(i = 0; i < len f.closures; i++)
+		wb_ensureatom(r, f.closures[i].name);
+	for(i = 0; i < len f.cp; i++)
+		wb_collectval(r, f.cp[i]);
+}
+
+wb_collectval(r: ref R, v: V)
+{
+	if(v.tag == VFUNC)
+		wb_collectfunc(r, v.f);
+	else if(v.tag == VOBJ && v.o != nil)
+		for(i := 0; i < len v.o.props; i++)
+			wb_collectval(r, v.o.props[i].val);
+}
+
+wb_val(r: ref R, v: V)
+{
+	case v.tag {
+	VUNDEF =>
+		wb_u8(TUNDEF);
+	VNULL =>
+		wb_u8(TNULL);
+	VBOOL =>
+		if(v.b)
+			wb_u8(TBOOLT);
+		else
+			wb_u8(TBOOLF);
+	VINT =>
+		wb_u8(TINT);
+		wb_sleb(v.b);
+	VREAL =>
+		wb_u8(TFLOAT);
+		if(mt == nil)
+			mt = load Math Math->PATH;
+		b: big = big 0;
+		if(mt != nil)
+			b = mt->realbits64(v.r);
+		wb_big(b);
+	VSTR =>
+		wb_u8(TSTRING);
+		wb_str(v.s);
+	VFUNC =>
+		wb_u8(TFUNC);
+		wb_func(r, v.f);
+	* =>
+		wb_u8(TUNDEF);
+	}
+}
+
+wb_func(r: ref R, f: ref Func)
+{
+	flags := f.flags;
+	if(f.source != "")
+		flags = flags | (1 << 10);
+	wb_u16(flags & 16rFFFF);
+	wb_u8(f.jsmode & 255);
+	wb_atom(wb_ensureatom(r, f.name));
+	wb_leb(big f.nargs);
+	wb_leb(big f.nvars);
+	wb_leb(big f.ndef);
+	wb_leb(big f.nstack);
+	wb_leb(big len f.closures);
+	wb_leb(big len f.cp);
+	wb_leb(big f.bclen);
+	wb_leb(big len f.locals);
+	for(i := 0; i < len f.locals; i++){
+		l := f.locals[i];
+		wb_atom(wb_ensureatom(r, l.name));
+		wb_leb(big l.level);
+		wb_leb(big l.next);
+		wb_u8(l.flags & 255);
+	}
+	for(i = 0; i < len f.closures; i++){
+		c := f.closures[i];
+		wb_atom(wb_ensureatom(r, c.name));
+		wb_leb(big c.idx);
+		wb_u8(c.flags & 255);
+	}
+	for(i = 0; i < f.bclen; i++)
+		wb_u8(int f.code[i]);
+	if((flags & (1 << 10)) != 0){
+		wb_atom(wb_ensureatom(r, f.filename));
+		wb_leb(big 0);
+		wb_leb(big wb_utf8len(f.source));
+		wb_utf8(f.source);
+	}
+	for(i = 0; i < len f.cp; i++)
+		wb_val(r, f.cp[i]);
+}
+
+write(r: ref R, root: V): array of byte
+{
+	wb_bytes = nil;
+	wb_len = 0;
+	wb_cap = 0;
+	wb_collectval(r, root);
+	wb_u8(5);
+	wb_leb(big len r.atoms);
+	for(i := 0; i < len r.atoms; i++)
+		wb_str(r.atoms[i]);
+	wb_val(r, root);
+	return wb_bytes[0:wb_len];
+}
 
 read(data: array of byte): (ref R, string)
 {

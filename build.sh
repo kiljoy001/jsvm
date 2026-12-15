@@ -33,6 +33,7 @@ $LIMBO -I "$MODULE" -I . -o "$DEST/jsmeta.dis" jsmeta.b
 $LIMBO -I "$MODULE" -I . -o "$DEST/jsread.dis" jsread.b
 $LIMBO -I "$MODULE" -I . -o "$DEST/jscomp.dis" jscomp.b
 $LIMBO -I "$MODULE" -I . -o "$DEST/jsdump.dis" jsdump.b
+$LIMBO -I "$MODULE" -I . -o "$DEST/jsbc.dis" jsbc.b
 $LIMBO -I "$MODULE" -I . -o "$DEST/jsvm.dis" jsvm.b
 
 # time zone transitions and Unicode property ranges read at run time

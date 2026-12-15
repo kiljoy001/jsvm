@@ -166,5 +166,6 @@ R: adt {
 
 
 	read:	fn(data: array of byte): (ref R, string);
+	write:	fn(r: ref R, root: V): array of byte;
 	resolve:	fn(r: ref R, v: int): string;
 };

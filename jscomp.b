@@ -194,6 +194,7 @@ has_evalsuper: int;
 evalprivs: array of string;
 nevalpriv: int;
 usingok: int;
+single_stmt: int;
 
 evalprivhas(name: string): int
 {
@@ -1327,6 +1328,7 @@ parseProgram(): ref Node
 	n := mknode(NK_PROGRAM);
 	n.kids = nil;
 	n.n = 0;
+	single_stmt = 0;
 	while(tp < ntok && tokkind(tp) != TK_EOF){
 		if(tp + 1 < ntok &&
 		   tokkind(tp) == TK_PUNC && tokstr(tp) == "{" &&
@@ -1381,8 +1383,10 @@ parseBlock(): ref Node
 {
 	sv := noin;
 	olduse := usingok;
+	oldss := single_stmt;
 	noin = 0;
 	usingok = 1;
+	single_stmt = 0;
 	n := mknode(NK_BLOCK);
 	expectp("{");
 	while(perr == "" && tp < ntok && !punc("}")){
@@ -1404,6 +1408,7 @@ parseBlock(): ref Node
 	expectp("}");
 	noin = sv;
 	usingok = olduse;
+	single_stmt = oldss;
 	return n;
 }
 
@@ -1418,13 +1423,22 @@ isFuncLabel(n: ref Node): int
 	return 0;
 }
 
+parseSingleStmt(): ref Node
+{
+	oldss := single_stmt;
+	single_stmt = 1;
+	s := parseStatement();
+	single_stmt = oldss;
+	return s;
+}
+
 parseLabelStmt(): ref Node
 {
 	lab := cur().s;
 	if(kwd(lab) != 0)
 		perr = "SyntaxError: reserved word as label";
 	tp += 2;
-	body := parseStatement();
+	body := parseSingleStmt();
 	if(perr != "")
 		return nil;
 	if(body != nil){
@@ -1470,6 +1484,19 @@ parseStatement(): ref Node
 		   tp + 1 < ntok && tokkind(tp+1) == TK_ID &&
 		   toknlget(tp+1) == 0)
 			return parseUsing();
+		if(single_stmt != 0 && t.s == "let"){
+			if(tp + 1 < ntok &&
+			   tokkind(tp+1) == TK_PUNC &&
+			   tokstr(tp+1) == "["){
+				perr = "SyntaxError: lexical declaration in statement position";
+				return nil;
+			}
+			e := parseExpr();
+			semi();
+			if(perr != "" || e == nil)
+				return nil;
+			return e;
+		}
 		if(t.s == "var" || t.s == "const" ||
 		   (t.s == "let" && tp + 1 < ntok &&
 		    (tokkind(tp+1) == TK_ID ||
@@ -1710,8 +1737,11 @@ parseParams(): (ref Node, array of ref Node)
 			syn.a = p;
 			params = listadd(params, np, syn);
 		}
-		if(restflag != 0)
+		if(restflag != 0){
+			if(p.k == NK_ASSIGN)
+				perr = "SyntaxError: rest parameter may not have initializer";
 			params[np].iv = 1;
+		}
 		np++;
 		if(!eatp(","))
 			break;
@@ -1745,6 +1775,8 @@ parseBindingPattern(): ref Node
 				tp++;
 				r := mknode(NK_REST);
 				r.a = parseBindingTarget();
+				if(r.a != nil && r.a.k == NK_ASSIGN)
+					perr = "SyntaxError: rest element may not have initializer";
 				n.kids = listadd(n.kids, n.n, r);
 				n.n++;
 				break;
@@ -1769,13 +1801,20 @@ parseBindingPattern(): ref Node
 				p := mknode(NK_PROP);
 				p.s = "...";
 				p.a = parseBindingTarget();
+				if(p.a != nil && p.a.k == NK_ASSIGN)
+					perr = "SyntaxError: rest element may not have initializer";
 				n.kids = listadd(n.kids, n.n, p);
 				n.n++;
 				break;
 			}
 			key := "";
 			keyk := 0;
-			if(cur().k == TK_ID || cur().k == TK_STR ||
+			computed: ref Node = nil;
+			if(punc("[")){
+				tp++;
+				computed = parseAssign();
+				expectp("]");
+			}else if(cur().k == TK_ID || cur().k == TK_STR ||
 			   cur().k == TK_NUM){
 				keyk = cur().k;
 				if(keyk == TK_NUM)
@@ -1789,7 +1828,15 @@ parseBindingPattern(): ref Node
 			}
 			p := mknode(NK_PROP);
 			p.s = key;
-			if(eatp(":"))
+			if(computed != nil){
+				p.iv = p.iv | OF_COMPUTED;
+				p.c = computed;
+				if(!eatp(":")){
+					perr = "SyntaxError: expected ':'";
+					break;
+				}
+				p.a = parseBindingTarget();
+			}else if(eatp(":"))
 				p.a = parseBindingTarget();
 			else{
 				if(keyk != TK_ID)
@@ -2152,19 +2199,27 @@ parseIf(): ref Node
 	n := mknode(NK_IF);
 	n.a = parseExpr();
 	expectp(")");
-	b0 := parseStatement();
+	b0 := parseSingleStmt();
 	if(b0 != nil && b0.k == NK_LABEL && b0.iv != 0)
 		perr = "SyntaxError: function declaration in statement position";
 	else if(b0 != nil && b0.k == NK_FUNCDECL)
 		n.iv = 1;
+	else if(b0 != nil && b0.k == NK_CLASSDECL)
+		perr = "SyntaxError: class declaration in statement position";
+	else if(b0 != nil && b0.k == NK_VAR && b0.s != "var")
+		perr = "SyntaxError: lexical declaration in statement position";
 	n.b = wrapDecl(b0);
 	if(ideq("else")){
 		tp++;
-		c0 := parseStatement();
+		c0 := parseSingleStmt();
 		if(c0 != nil && c0.k == NK_LABEL && c0.iv != 0)
 			perr = "SyntaxError: function declaration in statement position";
 		else if(c0 != nil && c0.k == NK_FUNCDECL)
 			n.iv = 1;
+		else if(c0 != nil && c0.k == NK_CLASSDECL)
+			perr = "SyntaxError: class declaration in statement position";
+		else if(c0 != nil && c0.k == NK_VAR && c0.s != "var")
+			perr = "SyntaxError: lexical declaration in statement position";
 		n.c = wrapDecl(c0);
 	}
 	return n;
@@ -2176,7 +2231,34 @@ rejectFuncStmt(s: ref Node): ref Node
 		perr = "SyntaxError: function declaration in statement position";
 	else if(s != nil && s.k == NK_LABEL && s.iv != 0)
 		perr = "SyntaxError: function declaration in statement position";
+	else if(s != nil && s.k == NK_CLASSDECL)
+		perr = "SyntaxError: class declaration in statement position";
+	else if(s != nil && s.k == NK_VAR && s.s != "var")
+		perr = "SyntaxError: lexical declaration in statement position";
 	return wrapDecl(s);
+}
+
+forLexConflict(head: ref Node, body: ref Node): string
+{
+	if(head == nil || head.k != NK_VAR || head.s == "var")
+		return "";
+	names: array of string = nil;
+	for(i := 0; i < head.n; i++){
+		d := head.kids[i];
+		if(d == nil)
+			continue;
+		if(d.a != nil && (d.a.k == NK_ARRAY || d.a.k == NK_OBJECT))
+			names = patAllNames(names, d.a);
+		else if(d.s != "")
+			names = addname(names, len names, d.s);
+	}
+	(bn, nbn) := collectVarNames(nil, 0, body);
+	for(i = 0; i < len names; i++)
+		for(j := 0; j < nbn; j++)
+			if(names[i] == bn[j])
+				return "SyntaxError: redeclaration of " +
+					names[i];
+	return "";
 }
 
 parseWhile(): ref Node
@@ -2186,7 +2268,7 @@ parseWhile(): ref Node
 	n := mknode(NK_WHILE);
 	n.a = parseExpr();
 	expectp(")");
-	n.b = rejectFuncStmt(parseStatement());
+	n.b = rejectFuncStmt(parseSingleStmt());
 	return n;
 }
 
@@ -2197,7 +2279,7 @@ parseWith(): ref Node
 	n := mknode(NK_WITH);
 	n.a = parseExpr();
 	expectp(")");
-	n.b = rejectFuncStmt(parseStatement());
+	n.b = rejectFuncStmt(parseSingleStmt());
 	return n;
 }
 
@@ -2205,7 +2287,7 @@ parseDoWhile(): ref Node
 {
 	tp++;
 	n := mknode(NK_DOWHILE);
-	n.b = rejectFuncStmt(parseStatement());
+	n.b = rejectFuncStmt(parseSingleStmt());
 	if(!ideq("while")){
 		perr = "expected while";
 		return n;
@@ -2226,7 +2308,12 @@ parseFor(): ref Node
 	n := mknode(NK_FOR);
 	if(punc(";")){
 		;
-	}else if(ideq("var") || ideq("let") || ideq("const")){
+	}else if(ideq("var") || ideq("const") ||
+	   (ideq("let") && tp + 1 < ntok &&
+	    ((tokkind(tp+1) == TK_ID &&
+	      tokstr(tp+1) != "in" && tokstr(tp+1) != "of") ||
+	     (tokkind(tp+1) == TK_PUNC &&
+	      (tokstr(tp+1) == "[" || tokstr(tp+1) == "{"))))){
 		# parse a single declarator but keep it as a declaration node
 		k := cur().s;
 		tp++;
@@ -2297,9 +2384,11 @@ parseFor(): ref Node
 			tp++;
 			n.b = parseExpr();
 			expectp(")");
-			n.d = rejectFuncStmt(parseStatement());
+			n.d = rejectFuncStmt(parseSingleStmt());
 			if(perr == "" && n.d == nil)
 				perr = "SyntaxError: expected statement";
+			if(perr == "")
+				perr = forLexConflict(n.a, n.d);
 			n.s = op;
 			n.k = NK_FORIN;
 			return n;
@@ -2319,7 +2408,7 @@ parseFor(): ref Node
 			tp++;
 			n.b = parseExpr();
 			expectp(")");
-			n.d = rejectFuncStmt(parseStatement());
+			n.d = rejectFuncStmt(parseSingleStmt());
 			if(perr == "" && n.d == nil)
 				perr = "SyntaxError: expected statement";
 			n.a = e;
@@ -2336,9 +2425,11 @@ parseFor(): ref Node
 	if(!punc(")"))
 		n.c = parseExpr();
 	expectp(")");
-	n.d = rejectFuncStmt(parseStatement());
+	n.d = rejectFuncStmt(parseSingleStmt());
 	if(perr == "" && n.d == nil)
 		perr = "SyntaxError: expected statement";
+	if(perr == "")
+		perr = forLexConflict(n.a, n.d);
 	return n;
 }
 
@@ -3648,7 +3739,7 @@ genhidden(name: string): int
 	if(len name >= 3 && name[0] == '$'){
 		if(name[1] == 'b' && (name[2] == 'f' || name[2] == 'l'))
 			return 1;
-		if(name[1] == 'c' && name[2] == 'p')
+		if(name[1] == 'c' && (name[2] == 'p' || name[2] == 'e'))
 			return 1;
 		if(name[1] == 'e' && name[2] == 'c')
 			return 1;
@@ -5319,6 +5410,7 @@ gen(c: ref CC, n: ref Node)
 				emitop(c, "drop");
 			}
 		}
+		closeLexHead(c, n.a);
 		top := c.ncode;
 		ctrlpush(c, 1);
 		jf := -1;
@@ -5328,6 +5420,7 @@ gen(c: ref CC, n: ref Node)
 		}
 		gen(c, n.d);
 		c.ctrls[c.nctrl-1].ctarget = c.ncode;
+		closeLexHead(c, n.a);
 		if(n.c != nil){
 			genExpr(c, n.c);
 			emitop(c, "drop");
@@ -6494,7 +6587,7 @@ immutableName(c: ref CC, name: string): int
 
 infername(c: ref CC, e: ref Node, name: string)
 {
-	if(e == nil || name == "" || e.paren != 0)
+	if(e == nil || name == "")
 		return;
 	anon := 0;
 	if(e.k == NK_FUNC && e.s == "")
@@ -6506,6 +6599,151 @@ infername(c: ref CC, e: ref Node, name: string)
 	if(anon != 0)
 		emitopatom(c, "set_name",
 			atomid(rc, dispname(c, name)));
+}
+
+closeLocalName(c: ref CC, name: string)
+{
+	(k, idx) := resolve(c, name);
+	if(k == 2){
+		emitop(c, "close_loc");
+		emit16(c, idx + c.nparam);
+	}
+}
+
+# close lexical loop-head cells so closures created in one iteration keep
+# their binding while the next iteration gets a fresh one
+closeLexHead(c: ref CC, head: ref Node)
+{
+	if(head == nil || head.k != NK_VAR || head.s == "var")
+		return;
+	for(i := 0; i < head.n; i++){
+		d := head.kids[i];
+		if(d == nil)
+			continue;
+		if(d.a != nil && (d.a.k == NK_ARRAY || d.a.k == NK_OBJECT)){
+			names := patAllNames(nil, d.a);
+			for(j := 0; j < len names; j++)
+				closeLocalName(c, names[j]);
+		}else if(d.s != "")
+			closeLocalName(c, d.s);
+	}
+}
+
+genBindArray(c: ref CC, pat: ref Node, t: int)
+{
+	getloc(c, t);
+	emitop(c, "for_of_start");
+	for(i := 0; i < pat.n; i++){
+		kid := pat.kids[i];
+		if(kid == nil){
+			emitop(c, "for_of_next");
+			emitb(c, 0);
+			emitop(c, "drop");
+			emitop(c, "drop");
+			continue;
+		}
+		if(kid.k == NK_REST){
+			arrl := newtemp(c);
+			emitop(c, "array_from");
+			emit16(c, 0);
+			putloc(c, arrl);
+			posl := newtemp(c);
+			emitop(c, "push_0");
+			putloc(c, posl);
+			vtr := newtemp(c);
+			ltop := c.ncode;
+			emitop(c, "for_of_next");
+			emitb(c, 0);
+			donej := emitjump(c, "if_true");
+			putloc(c, vtr);
+			getloc(c, arrl);
+			getloc(c, posl);
+			getloc(c, vtr);
+			emitop(c, "array_from");
+			emit16(c, 1);
+			emitop(c, "append");
+			putloc(c, posl);
+			emitop(c, "drop");
+			emitjumpback(c, "goto", ltop);
+			patch(c, donej);
+			emitop(c, "drop");
+			emitop(c, "iterator_close");
+			genBind(c, kid.a, arrl);
+			return;
+		}
+		emitop(c, "for_of_next");
+		emitb(c, 0);
+		emitop(c, "drop");
+		vtn := newtemp(c);
+		putloc(c, vtn);
+		genBind(c, kid, vtn);
+	}
+	emitop(c, "iterator_close");
+}
+
+genBindObject(c: ref CC, pat: ref Node, t: int)
+{
+	srcl := newtemp(c);
+	getloc(c, t);
+	emitop(c, "to_object");
+	putloc(c, srcl);
+	keylocs: array of int = nil;
+	keystr: array of string = nil;
+	if(pat.n > 0){
+		keylocs = array[pat.n] of int;
+		keystr = array[pat.n] of string;
+	}
+	nkeys := 0;
+	restkid: ref Node = nil;
+	for(i := 0; i < pat.n; i++){
+		p := pat.kids[i];
+		if(p == nil)
+			continue;
+		if(p.s == "..."){
+			restkid = p;
+			break;
+		}
+		if((p.iv & OF_COMPUTED) != 0){
+			genExpr(c, p.c);
+			emitop(c, "to_propkey");
+			kt := newtemp(c);
+			putloc(c, kt);
+			getloc(c, srcl);
+			getloc(c, kt);
+			emitop(c, "get_array_el");
+			keylocs[nkeys] = kt;
+			keystr[nkeys] = "";
+		}else{
+			getloc(c, srcl);
+			emitopatom(c, "get_field", atomid(rc, p.s));
+			keylocs[nkeys] = -1;
+			keystr[nkeys] = p.s;
+		}
+		vtmp := newtemp(c);
+		putloc(c, vtmp);
+		genBind(c, p.a, vtmp);
+		nkeys++;
+	}
+	if(restkid != nil){
+		rt := newtemp(c);
+		emitop(c, "object");
+		putloc(c, rt);
+		getloc(c, rt);
+		getloc(c, srcl);
+		for(k := 0; k < nkeys; k++)
+			if(keylocs[k] >= 0)
+				getloc(c, keylocs[k]);
+			else
+				pushstr(c, keystr[k]);
+		emitop(c, "array_from");
+		emit16(c, nkeys);
+		emitop(c, "copy_data_properties");
+		emitb(c, 6);
+		emitop(c, "drop");
+		emitop(c, "drop");
+		emitop(c, "drop");
+		genBind(c, restkid.a, rt);
+	}
 }
 
 genBind(c: ref CC, pat: ref Node, t: int)
@@ -6560,40 +6798,9 @@ genBind(c: ref CC, pat: ref Node, t: int)
 			emitop(c, "put_array_el");
 		}
 	NK_ARRAY =>
-		for(i := 0; i < pat.n; i++){
-			kid := pat.kids[i];
-			if(kid == nil)
-				continue;
-			if(kid.k == NK_REST){
-				emitopatom(c, "get_var", atomid(rc, "__rest"));
-				getloc(c, t);
-				emitop(c, "push_i32");
-				emit32(c, i);
-				emitop(c, "call2");
-				tt := newtemp(c);
-				putloc(c, tt);
-				genBind(c, kid.a, tt);
-				break;
-			}
-			getloc(c, t);
-			emitop(c, "push_i32");
-			emit32(c, i);
-			emitop(c, "get_array_el");
-			tt := newtemp(c);
-			putloc(c, tt);
-			genBind(c, kid, tt);
-		}
+		genBindArray(c, pat, t);
 	NK_OBJECT =>
-		for(i := 0; i < pat.n; i++){
-			p := pat.kids[i];
-			if(p == nil || p.s == "...")
-				continue;
-			getloc(c, t);
-			emitopatom(c, "get_field", atomid(rc, p.s));
-			tt := newtemp(c);
-			putloc(c, tt);
-			genBind(c, p.a, tt);
-		}
+		genBindObject(c, pat, t);
 	}
 }
 
@@ -7259,9 +7466,10 @@ genForIn(c: ref CC, n: ref Node)
 	}
 	ctrlpush(c, 1);
 	gen(c, n.d);
-	lnext := c.ncode;
 	if(c.nctrl > 0)
-		c.ctrls[c.nctrl - 1].ctarget = lnext;
+		c.ctrls[c.nctrl - 1].ctarget = c.ncode;
+	closeLexHead(c, tgt);
+	lnext := c.ncode;
 	ctrlpop(c);
 	if(isof){
 		emitop(c, "for_of_next");
