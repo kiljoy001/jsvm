@@ -11702,6 +11702,327 @@ strfoldcp(c: int): int
 	return c;
 }
 
+normloaded: int;
+ndcp: array of int;
+ndoff: array of int;
+ndlen: array of int;
+ndcompat: array of int;
+nddata: array of int;
+ndn: int;
+nddn: int;
+ncccp: array of int;
+nccv: array of int;
+nccn: int;
+normbuf: array of int;
+compbuf: array of int;
+normn: int;
+normexcl: array of int;
+
+normhexv(c: int): int
+{
+	if(c >= '0' && c <= '9')
+		return c - '0';
+	if(c >= 'a' && c <= 'f')
+		return c - 'a' + 10;
+	if(c >= 'A' && c <= 'F')
+		return c - 'A' + 10;
+	return -1;
+}
+
+normload(): int
+{
+	if(normloaded != 0)
+		return normloaded == 1;
+	normloaded = -1;
+	fd := sys->open("/lib/unidata/unidata2.txt", Sys->OREAD);
+	if(fd == nil)
+		return 0;
+	all := array[1200000] of byte;
+	sz := sys->pread(fd, all, len all, big 0);
+	if(sz <= 0)
+		return 0;
+	ndcp = array[7000] of int;
+	ndoff = array[7000] of int;
+	ndlen = array[7000] of int;
+	ndcompat = array[7000] of int;
+	nddata = array[11000] of int;
+	ndn = 0;
+	nddn = 0;
+	ncccp = array[1000] of int;
+	nccv = array[1000] of int;
+	nccn = 0;
+	normexcl = array[] of {
+	2392, 2393, 2394, 2395, 2396, 2397, 2398, 2399, 2524, 2525,
+	2527, 2611, 2614, 2649, 2650, 2651, 2654, 2908, 2909, 3907,
+	3917, 3922, 3927, 3932, 3945, 3958, 3960, 3987, 3997, 4002,
+	4007, 4012, 4025, 10972, 64285, 64287, 64298, 64299, 64300,
+	64301, 64302, 64303, 64304, 64305, 64306, 64307, 64308, 64309,
+	64310, 64312, 64313, 64314, 64315, 64316, 64318, 64320, 64321,
+	64323, 64324, 64326, 64327, 64328, 64329, 64330, 64331, 64332,
+	64333, 64334, 119134, 119135, 119136, 119137, 119138, 119139,
+	119140, 119227, 119228, 119229, 119230, 119231, 119232,
+	};
+	p := 0;
+	while(p < sz){
+		le := p;
+		while(le < sz && int all[le] != '\n')
+			le++;
+		q := p;
+		cp := 0;
+		while(q < le && int all[q] != ';'){
+			h := normhexv(int all[q]);
+			if(h < 0)
+				break;
+			cp = (cp << 4) | h;
+			q++;
+		}
+		if(q < le && int all[q] == ';'){
+			cccval := 0;
+			comp := 0;
+			dstart := -1;
+			dend := -1;
+			fi := 1;
+			while(fi <= 5 && q < le){
+				q++;
+				fs := q;
+				while(q < le && int all[q] != ';')
+					q++;
+				fe := q;
+				if(fi == 3){
+					cccval = 0;
+					for(k := fs; k < fe; k++)
+						cccval = cccval * 10 +
+							int all[k] - '0';
+				}else if(fi == 5){
+					dstart = fs;
+					dend = fe;
+				}
+				fi++;
+			}
+			if(cccval != 0 && nccn < len ncccp){
+				ncccp[nccn] = cp;
+				nccv[nccn] = cccval;
+				nccn++;
+			}
+			if(dstart >= 0 && dend > dstart &&
+			   ndn < len ndcp){
+				k := dstart;
+				comp = 0;
+				if(k < dend && int all[k] == '<'){
+					comp = 1;
+					while(k < dend && int all[k] != '>')
+						k++;
+					if(k < dend)
+						k++;
+				}
+				off := nddn;
+				cnt := 0;
+				while(k < dend){
+					while(k < dend && (int all[k] == ' ' ||
+					      int all[k] == '\t'))
+						k++;
+					if(k >= dend)
+						break;
+					v := 0;
+					seen := 0;
+					while(k < dend && int all[k] != ' ' &&
+					      int all[k] != '\t'){
+						h := normhexv(int all[k]);
+						if(h < 0)
+							break;
+						v = (v << 4) | h;
+						seen = 1;
+						k++;
+					}
+					if(seen != 0 && nddn + cnt < len nddata){
+						nddata[nddn + cnt] = v;
+						cnt++;
+					}
+				}
+				if(cnt > 0){
+					ndcp[ndn] = cp;
+					ndoff[ndn] = off;
+					ndlen[ndn] = cnt;
+					ndcompat[ndn] = comp;
+					nddn += cnt;
+					ndn++;
+				}
+			}
+		}
+		p = le + 1;
+	}
+	normloaded = 1;
+	return 1;
+}
+
+ndlookup(cp: int): int
+{
+	lo := 0;
+	hi := ndn - 1;
+	while(lo <= hi){
+		mid := (lo + hi) / 2;
+		if(ndcp[mid] == cp)
+			return mid;
+		if(ndcp[mid] < cp)
+			lo = mid + 1;
+		else
+			hi = mid - 1;
+	}
+	return -1;
+}
+
+normccc(cp: int): int
+{
+	lo := 0;
+	hi := nccn - 1;
+	while(lo <= hi){
+		mid := (lo + hi) / 2;
+		if(ncccp[mid] == cp)
+			return nccv[mid];
+		if(ncccp[mid] < cp)
+			lo = mid + 1;
+		else
+			hi = mid - 1;
+	}
+	return 0;
+}
+
+normput(cp: int)
+{
+	if(normn >= len normbuf){
+		na := array[len normbuf * 2 + 16] of int;
+		for(i := 0; i < normn; i++)
+			na[i] = normbuf[i];
+		normbuf = na;
+	}
+	normbuf[normn++] = cp;
+}
+
+normdecomp(cp: int, compat: int)
+{
+	if(cp >= 16rAC00 && cp <= 16rD7A3){
+		si := cp - 16rAC00;
+		li := 16r1100 + si / 588;
+		vi := 16r1161 + (si % 588) / 28;
+		ti := 16r11A7 + si % 28;
+		normput(li);
+		normput(vi);
+		if(ti != 16r11A7)
+			normput(ti);
+		return;
+	}
+	idx := ndlookup(cp);
+	if(idx >= 0 && (compat != 0 || ndcompat[idx] == 0)){
+		off := ndoff[idx];
+		n := ndlen[idx];
+		for(k := 0; k < n; k++)
+			normdecomp(nddata[off+k], compat);
+		return;
+	}
+	normput(cp);
+}
+
+normreorder()
+{
+	for(i := 1; i < normn; i++){
+		cp := normbuf[i];
+		cc := normccc(cp);
+		if(cc == 0)
+			continue;
+		j := i - 1;
+		while(j >= 0){
+			cj := normccc(normbuf[j]);
+			if(cj == 0 || cj <= cc)
+				break;
+			normbuf[j+1] = normbuf[j];
+			j--;
+		}
+		normbuf[j+1] = cp;
+	}
+}
+
+normisexcl(cp: int): int
+{
+	for(i := 0; i < len normexcl; i++)
+		if(normexcl[i] == cp)
+			return 1;
+	return 0;
+}
+
+normcomp(a: int, b: int): int
+{
+	for(i := 0; i < ndn; i++){
+		if(ndcompat[i] != 0 || ndlen[i] != 2)
+			continue;
+		off := ndoff[i];
+		if(nddata[off] == a && nddata[off+1] == b &&
+		   normisexcl(ndcp[i]) == 0)
+			return ndcp[i];
+	}
+	return -1;
+}
+
+normcompose(): int
+{
+	cn := 0;
+	lastStarter := -1;
+	lastCC := 0;
+	for(i := 0; i < normn; i++){
+		cp := normbuf[i];
+		cc := normccc(cp);
+		if(lastStarter >= 0 &&
+		   (lastCC == 0 || lastCC < cc)){
+			a := compbuf[lastStarter];
+			comp := -1;
+			if(a >= 16r1100 && a <= 16r1112 &&
+			   cp >= 16r1161 && cp <= 16r1175)
+				comp = 16rAC00 +
+					((a - 16r1100) * 21 +
+					 (cp - 16r1161)) * 28;
+			else if(a >= 16rAC00 && a <= 16rD7A3 &&
+				(a - 16rAC00) % 28 == 0 &&
+				cp >= 16r11A8 && cp <= 16r11C2)
+				comp = a + (cp - 16r11A7);
+			else
+				comp = normcomp(a, cp);
+			if(comp >= 0){
+				compbuf[lastStarter] = comp;
+				continue;
+			}
+		}
+		compbuf[cn] = cp;
+		if(cc == 0){
+			lastStarter = cn;
+			lastCC = 0;
+		}else
+			lastCC = cc;
+		cn++;
+	}
+	return cn;
+}
+
+normstr(s: string, compat: int, compose: int): string
+{
+	if(normload() == 0)
+		return s;
+	normbuf = array[len s * 32 + 64] of int;
+	normn = 0;
+	for(i := 0; i < len s; i++)
+		normdecomp(int s[i], compat);
+	normreorder();
+	out := "";
+	if(compose != 0){
+		compbuf = array[normn + 16] of int;
+		n := normcompose();
+		for(i = 0; i < n; i++)
+			out = utf8app(out, compbuf[i]);
+	}else{
+		for(i := 0; i < normn; i++)
+			out = utf8app(out, normbuf[i]);
+	}
+	return out;
+}
+
 caseign(c: int): int
 {
 	if(c == '.' || c == 39 || c == 16rAD || c == 16r345 ||
@@ -47843,13 +48164,20 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		}
 		if(id == N_STR_NORMALIZE){
 			nf := argat(argv, 0);
+			ns := "NFC";
 			if(nf.tag != JsRead->VUNDEF){
-				ns := symstr(nf);
+				ns = symstr(nf);
 				if(ns != "NFC" && ns != "NFD" &&
 				   ns != "NFKC" && ns != "NFKD")
 					errthrow(E_RANGE, "invalid normalization form");
 			}
-			return mkstr(sx);
+			compat := 0;
+			compose := 1;
+			if(ns == "NFD" || ns == "NFKD")
+				compose = 0;
+			if(ns == "NFKC" || ns == "NFKD")
+				compat = 1;
+			return mkstr(normstr(sx, compat, compose));
 		}
 		if(id == N_STR_SEARCH){
 			sx = u16flat(sx);
