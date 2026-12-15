@@ -1068,6 +1068,17 @@ parseBlock(): ref Node
 	return n;
 }
 
+isFuncLabel(n: ref Node): int
+{
+	if(n == nil)
+		return 0;
+	if(n.k == NK_FUNCDECL)
+		return 1;
+	if(n.k == NK_LABEL)
+		return isFuncLabel(n.a);
+	return 0;
+}
+
 parseLabelStmt(): ref Node
 {
 	lab := cur().s;
@@ -1088,8 +1099,11 @@ parseLabelStmt(): ref Node
 	}
 	n := mknode(NK_LABEL);
 	n.s = lab;
-	n.a = wrapDecl(body);
 	if(body != nil && body.k == NK_FUNCDECL)
+		n.a = body;
+	else
+		n.a = wrapDecl(body);
+	if(isFuncLabel(body) != 0)
 		n.iv = 1;
 	return n;
 }
@@ -1791,13 +1805,17 @@ parseIf(): ref Node
 	n.a = parseExpr();
 	expectp(")");
 	b0 := parseStatement();
-	if(b0 != nil && b0.k == NK_FUNCDECL)
+	if(b0 != nil && b0.k == NK_LABEL && b0.iv != 0)
+		perr = "SyntaxError: function declaration in statement position";
+	else if(b0 != nil && b0.k == NK_FUNCDECL)
 		n.iv = 1;
 	n.b = wrapDecl(b0);
 	if(ideq("else")){
 		tp++;
 		c0 := parseStatement();
-		if(c0 != nil && c0.k == NK_FUNCDECL)
+		if(c0 != nil && c0.k == NK_LABEL && c0.iv != 0)
+			perr = "SyntaxError: function declaration in statement position";
+		else if(c0 != nil && c0.k == NK_FUNCDECL)
 			n.iv = 1;
 		n.c = wrapDecl(c0);
 	}
@@ -1807,6 +1825,8 @@ parseIf(): ref Node
 rejectFuncStmt(s: ref Node): ref Node
 {
 	if(s != nil && s.k == NK_FUNCDECL)
+		perr = "SyntaxError: function declaration in statement position";
+	else if(s != nil && s.k == NK_LABEL && s.iv != 0)
 		perr = "SyntaxError: function declaration in statement position";
 	return wrapDecl(s);
 }
@@ -3682,7 +3702,9 @@ annexScan(n: ref Node, anc: array of string, cats: array of string)
 		# direct block-level function declarations are candidates
 		for(a1 := 0; a1 < n.n; a1++){
 			k := n.kids[a1];
-			if(k != nil && k.k == NK_FUNCDECL && k.d == nil){
+			if(k != nil && k.k == NK_FUNCDECL && k.d == nil &&
+			   k.a != nil &&
+			   (k.a.iv & (F_GEN | F_ASYNC)) == 0){
 				orig := k.s;
 				conf := 0;
 				for(a2 := 0; a2 < len anc; a2++)
@@ -3743,6 +3765,40 @@ annexScan(n: ref Node, anc: array of string, cats: array of string)
 		if(n.c != nil)
 			annexScan(n.c, anc, cats);
 	NK_SWITCH =>
+		for(a10 := 0; a10 < n.n; a10++){
+			cs0 := n.kids[a10];
+			if(cs0 == nil)
+				continue;
+			for(a11 := 0; a11 < cs0.n; a11++){
+				k := cs0.kids[a11];
+				if(k == nil || k.k != NK_FUNCDECL ||
+				   k.d != nil || k.a == nil ||
+				   (k.a.iv & (F_GEN | F_ASYNC)) != 0)
+					continue;
+				orig := k.s;
+				conf := 0;
+				for(a12 := 0; a12 < len anc; a12++)
+					if(anc[a12] == orig)
+						conf = 1;
+				for(a13 := 0; a13 < len cats; a13++)
+					if(cats[a13] == orig)
+						conf = 1;
+				if(conf == 0){
+					k.iv = 1;
+					annexnames = addname(annexnames,
+						len annexnames, orig);
+					shared := 0;
+					for(a14 := 0; a14 < len topnames; a14++)
+						if(topnames[a14] == orig)
+							shared = 1;
+					if(shared != 0)
+						continue;
+				}
+				k.d = mkid(orig);
+				k.s = "$bf" + sys->sprint("%d", nbfn);
+				nbfn++;
+			}
+		}
 		deep2 := anc;
 		lns2 := caseLexNames(n);
 		for(a6 := 0; a6 < len lns2; a6++)
@@ -4141,11 +4197,101 @@ hasTopReturn(n: ref Node): int
 	return 0;
 }
 
+checkBlockDecls(blk: ref Node, strict: int): string
+{
+	names: array of string = nil;
+	kinds: array of int = nil;
+	nn := 0;
+	for(i := 0; i < blk.n; i++){
+		k := blk.kids[i];
+		if(k == nil)
+			continue;
+		if(k.k == NK_VAR && k.s != "var"){
+			for(j := 0; j < k.n; j++){
+				d := k.kids[j];
+				if(d == nil)
+					continue;
+				dn := d.s;
+				if(dn == "")
+					continue;
+				for(q := 0; q < nn; q++)
+					if(names[q] == dn)
+						return "SyntaxError: redeclaration of " + dn;
+				na := array[nn + 1] of string;
+				nk := array[nn + 1] of int;
+				for(q = 0; q < nn; q++){
+					na[q] = names[q];
+					nk[q] = kinds[q];
+				}
+				na[nn] = dn;
+				nk[nn] = 0;
+				names = na;
+				kinds = nk;
+				nn++;
+			}
+		}else if(k.k == NK_CLASSDECL){
+			if(k.s == "")
+				continue;
+			for(q := 0; q < nn; q++)
+				if(names[q] == k.s)
+					return "SyntaxError: redeclaration of " + k.s;
+			na2 := array[nn + 1] of string;
+			nk2 := array[nn + 1] of int;
+			for(q = 0; q < nn; q++){
+				na2[q] = names[q];
+				nk2[q] = kinds[q];
+			}
+			na2[nn] = k.s;
+			nk2[nn] = 0;
+			names = na2;
+			kinds = nk2;
+			nn++;
+		}else if(k.k == NK_FUNCDECL){
+			dn2 := k.s;
+			if(k.d != nil)
+				dn2 = k.d.s;
+			if(dn2 == "")
+				continue;
+			found := -1;
+			for(q := 0; q < nn; q++)
+				if(names[q] == dn2)
+					found = q;
+			if(found >= 0){
+				if(kinds[found] == 0 || strict != 0)
+					return "SyntaxError: redeclaration of " + dn2;
+			}else{
+				na3 := array[nn + 1] of string;
+				nk3 := array[nn + 1] of int;
+				for(q = 0; q < nn; q++){
+					na3[q] = names[q];
+					nk3[q] = kinds[q];
+				}
+				na3[nn] = dn2;
+				nk3[nn] = 1;
+				names = na3;
+				kinds = nk3;
+				nn++;
+			}
+		}
+	}
+	return "";
+}
+
 checkNode(n: ref Node, strict: int): string
 {
 	if(n == nil)
 		return "";
 	case n.k {
+	NK_BLOCK =>
+		ebc := checkBlockDecls(n, strict);
+		if(ebc != "")
+			return ebc;
+		for(i := 0; i < n.n; i++){
+			ek := checkNode(n.kids[i], strict);
+			if(ek != "")
+				return ek;
+		}
+		return "";
 	NK_IDENT =>
 		if(strict != 0 && n.s != "eval" && n.s != "arguments" &&
 		   badstrictname(n.s) != 0)
@@ -4366,6 +4512,37 @@ checkPrivs(n: ref Node, env: array of string, en: int): string
 				return e5;
 		}
 	return "";
+}
+
+labelFuncEnd(n: ref Node): ref Node
+{
+	for(q := n; q != nil && q.k == NK_LABEL; q = q.a)
+		if(q.a != nil && q.a.k == NK_FUNCDECL)
+			return q.a;
+	if(n != nil && n.k == NK_FUNCDECL)
+		return n;
+	return nil;
+}
+
+unwrapLabels(n: ref Node): ref Node
+{
+	if(n == nil)
+		return nil;
+	if(n.k == NK_LABEL){
+		q := labelFuncEnd(n);
+		if(q != nil)
+			return unwrapLabels(q);
+		n.a = unwrapLabels(n.a);
+		return n;
+	}
+	n.a = unwrapLabels(n.a);
+	n.b = unwrapLabels(n.b);
+	n.c = unwrapLabels(n.c);
+	n.d = unwrapLabels(n.d);
+	if(n.kids != nil)
+		for(i := 0; i < len n.kids; i++)
+			n.kids[i] = unwrapLabels(n.kids[i]);
+	return n;
 }
 
 # ---------------- code generation ----------------
@@ -4622,7 +4799,14 @@ gen(c: ref CC, n: ref Node)
 		pushBlockAliases(c, n);
 		if(n.iv > 0)
 			pushLexAliases(c, n.iv - 1);
-		genStmts(c, n);
+		for(i := 0; i < n.n && c.err == ""; i++)
+			if(n.kids[i] != nil &&
+			   n.kids[i].k == NK_FUNCDECL)
+				gen(c, n.kids[i]);
+		for(i = 0; i < n.n && c.err == ""; i++)
+			if(n.kids[i] != nil &&
+			   n.kids[i].k != NK_FUNCDECL)
+				gen(c, n.kids[i]);
 		if(n.iv > 0)
 			popLexAliases(c, n.iv - 1);
 		popBlockAliases(c, n);
@@ -4699,7 +4883,7 @@ gen(c: ref CC, n: ref Node)
 				# copy the stored function object out (the name may be
 				# aliased to a block-local inside a catch or block)
 				emitopatom(c, "get_var",
-					atomid(rc, "__dynset"));
+					atomid(rc, "__dynsetvar"));
 				pushstr(c, nmx);
 				loadName(c, n.s);
 				emitop(c, "call2");
@@ -6840,6 +7024,15 @@ genSwitch(c: ref CC, n: ref Node)
 	putloc(c, c.t0);
 	if(n.iv > 0)
 		pushLexAliases(c, n.iv - 1);
+	for(si0 := 0; si0 < n.n; si0++){
+		cs0 := n.kids[si0];
+		if(cs0 == nil)
+			continue;
+		for(sj0 := 0; sj0 < cs0.n; sj0++)
+			if(cs0.kids[sj0] != nil &&
+			   cs0.kids[sj0].k == NK_FUNCDECL)
+				gen(c, cs0.kids[sj0]);
+	}
 	cases := n.n;
 	bodyjump := array[cases] of int;
 	defidx := -1;
@@ -6866,7 +7059,9 @@ genSwitch(c: ref CC, n: ref Node)
 			defstart = c.ncode;
 		cs := n.kids[i];
 		for(j := 0; j < cs.n; j++)
-			gen(c, cs.kids[j]);
+			if(cs.kids[j] == nil ||
+			   cs.kids[j].k != NK_FUNCDECL)
+				gen(c, cs.kids[j]);
 	}
 	c.blockdepth--;
 	if(defidx >= 0)
@@ -7615,6 +7810,7 @@ compile(r: ref JsRead->R, src: string, mode: int,
 	verr := checkNode(prog, st);
 	if(verr != "")
 		return (nil, verr);
+	prog = unwrapLabels(prog);
 	verr = checkPrivs(prog, nil, 0);
 	if(verr != "")
 		return (nil, verr);

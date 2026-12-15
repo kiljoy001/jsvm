@@ -522,6 +522,7 @@ getmodule(r: ref R): ref Mod
 {
 	m := ref Mod;
 	m.name = getatom(r);
+	m.env = nil;
 	n := leb(r);
 	if(n < 0 || n > 4096){
 		fail(r, "bad module count");

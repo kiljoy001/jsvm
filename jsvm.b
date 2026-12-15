@@ -229,7 +229,7 @@ N_DATE_LOCALEDATE, N_DATE_LOCALETIME,
 N_DATE_TOSTRING,
 N_SAB_BYTELEN, N_AGEN_NEXT, N_AGEN_RETURN, N_AGEN_THROW, N_REG_INPUT_SET, N_TMPLOBJ,
 N_PRIVGET, N_PRIVSET, N_PRIVIN, N_PRIVTARGET, N_BIGLIT,
-N_GLXDEF, N_GLXSET, N_SCRCHECK: con iota;
+N_GLXDEF, N_GLXSET, N_SCRCHECK, N_DYNSETVAR, N_IMPORTJOB: con iota;
 
 # Temporal instance classes (Obj.cls for OK_PLAIN instances)
 TD_NONE, TD_PDATE, TD_PTIME, TD_DATETIME, TD_DURATION, TD_INSTANT,
@@ -370,6 +370,9 @@ moderr: array of JsRead->V;
 modloading: array of int;
 moddefer: array of int;
 moddone: array of int;
+modreg: array of int;
+modlinked: array of int;
+modstar: array of int;
 modmods: array of ref JsRead->Mod;
 modn: int;
 syntspec: array of string;
@@ -3827,6 +3830,30 @@ fetchproc(j: ref FetchJob)
 	fetchch <-= t;
 }
 
+importjob(g: ref G, rr: ref JsRead->R, recv: JsRead->V): JsRead->V
+{
+	st := recv.o;
+	pm := getplain(st, "p");
+	spv := getplain(st, "spec");
+	ovv := getplain(st, "attrs");
+	phv := getplain(st, "phase");
+	ph := 0;
+	if(phv.tag == JsRead->VINT)
+		ph = phv.b;
+	{
+		importinto(g, rr, spv, ovv, pm, ph);
+	} exception e {
+	"js: throw" =>
+		evj := throwval;
+		throwval.tag = JsRead->VUNDEF;
+		rejectp(pm, evj);
+	"*" =>
+		rejectp(pm,
+		  mkerr(E_ERROR, "module evaluation failed"));
+	}
+	return mkundef();
+}
+
 # ---------- promises ----------
 
 newpromise(): JsRead->V
@@ -5662,8 +5689,13 @@ getplain(o: ref JsRead->Obj, name: string): JsRead->V
 		if(o.props[i].name == name){
 			v := o.props[i].val;
 			if(v.tag == JsRead->VOBJ && v.o != nil &&
-			   v.o.isbind != 0 && v.o.cell != nil)
-				return v.o.cell.pval;
+			   v.o.isbind != 0 && v.o.cell != nil){
+				cv := v.o.cell.pval;
+				if(isuninit(cv))
+					errthrow(E_REF,
+					  "cannot access lexical declaration before initialization");
+				return cv;
+			}
 			return v;
 		}
 	return mkundef();
@@ -9452,8 +9484,16 @@ u16len(s: string): int
 
 u16flat(s: string): string
 {
+	hasastral := 0;
+	for(i := 0; i < len s; i++)
+		if(int s[i] > 16rFFFF){
+			hasastral = 1;
+			break;
+		}
+	if(hasastral == 0)
+		return s;
 	out := "";
-	for(i := 0; i < len s; i++){
+	for(i = 0; i < len s; i++){
 		c := int s[i];
 		if(c > 16rFFFF){
 			v := c - 16r10000;
@@ -9467,8 +9507,18 @@ u16flat(s: string): string
 
 u16combine(s: string): string
 {
+	hassur := 0;
+	for(i := 0; i < len s; i++){
+		c := int s[i];
+		if(c >= 16rD800 && c <= 16rDFFF){
+			hassur = 1;
+			break;
+		}
+	}
+	if(hassur == 0)
+		return s;
 	out := "";
-	i := 0;
+	i = 0;
 	while(i < len s){
 		c := int s[i];
 		if(c >= 16rD800 && c <= 16rDBFF && i + 1 < len s){
@@ -28385,9 +28435,91 @@ rxexec1(g: ref G, rr: ref JsRead->R, ex: JsRead->V, rx: JsRead->V,
 }
 
 # GetSubstitution over an explicit capture list and groups object
+straddlim(a: string, b: string): string
+{
+	if(len a + len b > 67108864)
+		errthrow(E_RANGE, "invalid string length");
+	return a + b;
+}
+
+rxsubstlen(rep: string, s: string, pos: int, matched: string,
+	caps: array of JsRead->V, named: JsRead->V)
+{
+	need := 0;
+	i := 0;
+	while(i < len rep){
+		c := rep[i];
+		if(c != '$' || i + 1 >= len rep){
+			need++;
+			i++;
+		}else{
+			d := rep[i+1];
+			if(d == '$'){
+				need++;
+				i += 2;
+			}else if(d == '&'){
+				need += len matched;
+				i += 2;
+			}else if(d == '`'){
+				need += len s[0:pos];
+				i += 2;
+			}else if(d == '\''){
+				tp := pos + u16len(matched);
+				if(tp < len s)
+					need += len s[tp:];
+				i += 2;
+			}else if(d >= '0' && d <= '9'){
+				dg := int d - '0';
+				j := i + 2;
+				if(j < len rep && rep[j] >= '0' &&
+				   rep[j] <= '9'){
+					dg2 := dg * 10 + int rep[j] - '0';
+					if(dg2 >= 1 && dg2 <= len caps){
+						dg = dg2;
+						j++;
+					}
+				}
+				if(dg >= 1 && dg <= len caps){
+					cv := caps[dg-1];
+					if(cv.tag != JsRead->VUNDEF)
+						need += len strval(cv);
+					i = j;
+				}else{
+					need++;
+					i++;
+				}
+			}else if(d == '<'){
+				if(named.tag == JsRead->VUNDEF){
+					need += 2;
+					i += 2;
+				}else{
+					j := i + 2;
+					nm := "";
+					while(j < len rep && rep[j] != '>'){
+						nm += rep[j:j+1];
+						j++;
+					}
+					if(j < len rep){
+						i = j + 1;
+					}else{
+						need += 2;
+						i += 2;
+					}
+				}
+			}else{
+				need++;
+				i++;
+			}
+		}
+		if(need > 67108864)
+			errthrow(E_RANGE, "invalid string length");
+	}
+}
+
 rxsubstv(rep: string, s: string, pos: int, matched: string,
 	caps: array of JsRead->V, named: JsRead->V): string
 {
+	rxsubstlen(rep, s, pos, matched, caps, named);
 	out := "";
 	i := 0;
 	while(i < len rep){
@@ -28404,19 +28536,19 @@ rxsubstv(rep: string, s: string, pos: int, matched: string,
 			continue;
 		}
 		if(d == '&'){
-			out += matched;
+			out = straddlim(out, matched);
 			i += 2;
 			continue;
 		}
 		if(d == '`'){
-			out += s[0:pos];
+			out = straddlim(out, s[0:pos]);
 			i += 2;
 			continue;
 		}
 		if(d == '\''){
 			tp2 := pos + u16len(matched);
 			if(tp2 < len s)
-				out += s[tp2:];
+				out = straddlim(out, s[tp2:]);
 			i += 2;
 			continue;
 		}
@@ -28433,7 +28565,7 @@ rxsubstv(rep: string, s: string, pos: int, matched: string,
 			if(dg >= 1 && dg <= len caps){
 				cv5 := caps[dg-1];
 				if(cv5.tag != JsRead->VUNDEF)
-					out += strval(cv5);
+					out = straddlim(out, strval(cv5));
 				i = j;
 				continue;
 			}
@@ -28460,8 +28592,9 @@ rxsubstv(rep: string, s: string, pos: int, matched: string,
 					typethrow("Cannot convert to object");
 				cv6 := getprop(named, nm);
 				if(cv6.tag != JsRead->VUNDEF)
-					out += strval(toprim(curg, currr, cv6,
-						"string"));
+					out = straddlim(out,
+						strval(toprim(curg, currr,
+						cv6, "string")));
 				i = j + 1;
 			}else{
 				out += "$<";
@@ -28648,8 +28781,8 @@ rxreplaceg(g: ref G, rr: ref JsRead->R, rx: JsRead->V, sx: string,
 			replv = rxsubstv(reps, sx, pos, matched, caps, named);
 		if(pos >= nextp){
 			if(pos > nextp)
-				out += sx[nextp:pos];
-			out += replv;
+				out = straddlim(out, sx[nextp:pos]);
+			out = straddlim(out, replv);
 			nextp = pos;
 			if(matched != ""){
 				nx := pos + u16len(matched);
@@ -28664,7 +28797,7 @@ rxreplaceg(g: ref G, rr: ref JsRead->R, rx: JsRead->V, sx: string,
 		nextp = 0;
 	if(nextp > len sx)
 		nextp = len sx;
-	out += sx[nextp:];
+	out = straddlim(out, sx[nextp:]);
 	return out;
 }
 
@@ -37700,6 +37833,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		throwval = vv;
 		raise "js: throw";
 	}
+	if(id == N_IMPORTJOB)
+		return importjob(g, rr, recv);
 	if(id == N_THENJOB){
 		st := recv.o;
 		pj := getplain(st, "p");
@@ -43765,6 +43900,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					return mkbool(1);
 				return mkbool(0);
 			}
+			if(o.isns != 0 && hasplain(o, nm))
+				getplain(o, nm);
 			return mkbool(hasplain(o, nm));
 		}
 		return mkbool(0);
@@ -43830,6 +43967,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(recv.tag == JsRead->VOBJ && recv.o.nkind == OK_PLAIN){
 			if(!hasplain(recv.o, nm))
 				return mkbool(0);
+			if(recv.o.isns != 0)
+				getplain(recv.o, nm);
 			return mkbool((propflags(recv.o, nm) & 1) == 0);
 		}
 		if(recv.tag == JsRead->VOBJ && recv.o.nkind == OK_BOX &&
@@ -50516,6 +50655,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(ov.tag == JsRead->VOBJ){
 				fo := ov.o;
 				j: int;
+				if(fo.isns != 0 && id != N_OBJ_PREVENT)
+					typethrow("cannot set integrity level");
 				if(fo.nkind == OK_LIST && fo.takind != 0){
 					badta := 0;
 					resiz := 0;
@@ -50990,7 +51131,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		}
 		return g.vals[gi];
 	}
-	if(id == N_DYNSET || id == N_DYNDEF || id == N_DYNGFN){
+	if(id == N_DYNSET || id == N_DYNDEF || id == N_DYNGFN ||
+	   id == N_DYNSETVAR){
 		nm := "";
 		v := mkundef();
 		if(argv != nil && len argv >= 1)
@@ -51006,13 +51148,15 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return v;
 		}
 		base2 := dynbase();
-		wo2 := dynwithobj(base2, nm);
-		if(wo2.tag != JsRead->VUNDEF){
-			setok = 1;
-			setprop(wo2, nm, v);
-			if(setok == 0 && dstric != 0)
-				typethrow("attempt to set a readonly property");
-			return v;
+		if(id != N_DYNSETVAR){
+			wo2 := dynwithobj(base2, nm);
+			if(wo2.tag != JsRead->VUNDEF){
+				setok = 1;
+				setprop(wo2, nm, v);
+				if(setok == 0 && dstric != 0)
+					typethrow("attempt to set a readonly property");
+				return v;
+			}
 		}
 		lk := 0;
 		lf: ref Frame = nil;
@@ -53912,6 +54056,12 @@ registermodule(nm: string): int
 	modns[nsi] = mkobj(ns);
 	modmods[nsi] = m;
 	modloading[nsi] = 0;
+	moddone[nsi] = 0;
+	moddefer[nsi] = 0;
+	modreg[nsi] = 0;
+	modlinked[nsi] = 0;
+	modstar[nsi] = 0;
+	m.env = nil;
 	modn++;
 	return nsi;
 }
@@ -54025,6 +54175,450 @@ loadreq(spec: string, attrs: JsRead->V): JsRead->V
 	return loadmodule(spec);
 }
 
+getmodenv(nsi: int): array of ref JsRead->Obj
+{
+	if(nsi < 0 || nsi >= modn || modmods[nsi] == nil)
+		return array[0] of ref JsRead->Obj;
+	m := modmods[nsi];
+	if(m.env == nil){
+		f := m.func;
+		env := array[f.nclose] of ref JsRead->Obj;
+		for(i := 0; i < f.nclose; i++){
+			e := ref JsRead->Obj;
+			e.nkind = OK_PLAIN;
+			fl := 0;
+			if(i < len f.closures)
+				fl = f.closures[i].flags;
+			if((fl & 8) != 0)
+				e.pval = mkobj(uninitv);
+			else
+				e.pval = mkundef();
+			env[i] = e;
+		}
+		m.env = env;
+	}
+	return m.env;
+}
+
+moddepdi(nsi: int, req: int): int
+{
+	if(nsi < 0 || nsi >= modn)
+		return -1;
+	m := modmods[nsi];
+	if(req < 0 || req >= len m.reqs)
+		return -1;
+	nm := modbase(m.reqs[req].name);
+	if(nm == "")
+		return -1;
+	di := modindex(nm);
+	if(di < 0){
+		di = registermodule(nm);
+		if(di >= 0)
+			linkreg(di);
+	}
+	return di;
+}
+
+linkreg(nsi: int)
+{
+	if(nsi < 0 || nsi >= modn || modreg[nsi] != 0)
+		return;
+	modreg[nsi] = 1;
+	m := modmods[nsi];
+	env := getmodenv(nsi);
+	ns := modns[nsi].o;
+	for(i := 0; i < m.nexport; i++){
+		ex := m.exports[i];
+		if(ex.kind != 0)
+			continue;
+		if(ex.vidx >= 0 && ex.vidx < len env){
+			setplain(ns, ex.name, mkbind(env[ex.vidx]));
+			pfset(ns, ex.name, P_NONCONF, 1);
+		}
+	}
+	for(ri := 0; ri < len m.reqs; ri++){
+		typ := attrtype(m.reqs[ri].val);
+		if(typ == "text" || typ == "json" || typ == "bytes")
+			continue;
+		nm := modbase(m.reqs[ri].name);
+		if(nm == "")
+			continue;
+		di := modindex(nm);
+		if(di < 0)
+			di = registermodule(nm);
+		if(di < 0){
+			if(moderr[nsi].tag == JsRead->VUNDEF)
+				moderr[nsi] = mkerr(E_TYPE,
+					"Cannot find module '" +
+					m.reqs[ri].name + "'");
+			continue;
+		}
+		linkreg(di);
+	}
+	modreg[nsi] = 2;
+}
+
+# ResolveExport: returns (cell, status) with 0 = null, 1 = found, 2 = ambiguous
+resolveexport(nsi: int, name: string,
+	visited: list of string): (ref JsRead->Obj, int)
+{
+	if(nsi < 0 || nsi >= modn)
+		return (nil, 0);
+	key := sys->sprint("%d:%s", nsi, name);
+	for(l := visited; l != nil; l = tl l)
+		if(hd l == key)
+			return (nil, 0);
+	vis := key :: visited;
+	m := modmods[nsi];
+	for(i := 0; i < m.nexport; i++){
+		ex := m.exports[i];
+		if(ex.name != name)
+			continue;
+		if(ex.kind == 0){
+			env := getmodenv(nsi);
+			if(ex.vidx >= 0 && ex.vidx < len env)
+				return (env[ex.vidx], 1);
+			return (nil, 0);
+		}
+		depname := "";
+		if(ex.req >= 0 && ex.req < len m.reqs)
+			depname = m.reqs[ex.req].name;
+		typ := "";
+		if(ex.req >= 0 && ex.req < len m.reqs)
+			typ = attrtype(m.reqs[ex.req].val);
+		if(typ == "text" || typ == "json" || typ == "bytes"){
+			nsv := loadsynthetic(curg, currr,
+				modbase(depname), typ);
+			c0 := nsgetcell(modns[nsi], ex.name);
+			if(ex.local == "*"){
+				if(c0 == nil){
+					c0 = ref JsRead->Obj;
+					c0.pval = nsv;
+					setplain(modns[nsi].o, ex.name,
+						mkbind(c0));
+					pfset(modns[nsi].o, ex.name,
+						P_NONCONF, 1);
+				}
+				return (c0, 1);
+			}
+			if(!hasplain(nsv.o, ex.local))
+				return (nil, 0);
+			if(c0 == nil){
+				c0 = ref JsRead->Obj;
+				c0.pval = getprop(nsv, ex.local);
+				setplain(modns[nsi].o, ex.name,
+					mkbind(c0));
+				pfset(modns[nsi].o, ex.name,
+					P_NONCONF, 1);
+			}
+			return (c0, 1);
+		}
+		di := moddepdi(nsi, ex.req);
+		if(di < 0)
+			return (nil, 0);
+		if(ex.local == "*"){
+			c0 := nsgetcell(modns[nsi], ex.name);
+			if(c0 == nil){
+				c0 = ref JsRead->Obj;
+				c0.pval = modns[di];
+				setplain(modns[nsi].o, ex.name,
+					mkbind(c0));
+				pfset(modns[nsi].o, ex.name,
+					P_NONCONF, 1);
+			}
+			return (c0, 1);
+		}
+		return resolveexport(di, ex.local, vis);
+	}
+	if(name == "default")
+		return (nil, 0);
+	starref: ref JsRead->Obj = nil;
+	state := 0;
+	for(si := 0; si < m.nstar; si++){
+		req := m.stars[si];
+		if(req < 0 || req >= len m.reqs)
+			continue;
+		typ := attrtype(m.reqs[req].val);
+		if(typ == "text" || typ == "json" || typ == "bytes")
+			continue;
+		di := moddepdi(nsi, req);
+		if(di < 0)
+			continue;
+		(rc, rs) := resolveexport(di, name, vis);
+		if(rs == 2)
+			return (nil, 2);
+		if(rs == 1){
+			if(state == 0){
+				starref = rc;
+				state = 1;
+			}else if(starref != rc){
+				pv := starref.pval;
+				rv := rc.pval;
+				if(!(pv.tag == JsRead->VOBJ &&
+				   rv.tag == JsRead->VOBJ &&
+				   pv.o == rv.o &&
+				   pv.o.isns != 0))
+					return (nil, 2);
+			}
+		}
+	}
+	return (starref, state);
+}
+
+linkresolve(nsi: int)
+{
+	if(nsi < 0 || nsi >= modn || modlinked[nsi] != 0)
+		return;
+	modlinked[nsi] = 1;
+	if(moderr[nsi].tag != JsRead->VUNDEF){
+		e0 := moderr[nsi];
+		throwval = e0;
+		raise "js: throw";
+	}
+	m := modmods[nsi];
+	env := getmodenv(nsi);
+	ns := modns[nsi].o;
+	for(ri := 0; ri < len m.reqs; ri++){
+		typ := attrtype(m.reqs[ri].val);
+		if(typ == "text" || typ == "json" || typ == "bytes")
+			continue;
+		di := moddepdi(nsi, ri);
+		if(di < 0){
+			e1 := mkerr(E_TYPE, "Cannot find module '" +
+				m.reqs[ri].name + "'");
+			moderr[nsi] = e1;
+			throwval = e1;
+			raise "js: throw";
+		}
+		if(di != nsi)
+			linkresolve(di);
+		if(moderr[di].tag != JsRead->VUNDEF){
+			ed := moderr[di];
+			moderr[nsi] = ed;
+			throwval = ed;
+			raise "js: throw";
+		}
+	}
+	for(ii := 0; ii < m.nimport; ii++){
+		imp := m.imports[ii];
+		if(imp.vidx < 0 || imp.vidx >= len env)
+			continue;
+		depname := "";
+		if(imp.req >= 0 && imp.req < len m.reqs)
+			depname = m.reqs[imp.req].name;
+		ra := reqattrs(m, imp.req);
+		typ := attrtype(ra);
+		if(typ == "text" || typ == "json" || typ == "bytes"){
+			nsv := loadsynthetic(curg, currr,
+				modbase(depname), typ);
+			if(imp.isstar != 0 || imp.name == "*"){
+				env[imp.vidx].pval = nsv;
+				continue;
+			}
+			if(!hasplain(nsv.o, imp.name)){
+				e2 := mkerr(E_SYNTAX,
+					"export '" + imp.name +
+					"' not found");
+				moderr[nsi] = e2;
+				throwval = e2;
+				raise "js: throw";
+			}
+			env[imp.vidx].pval = getprop(nsv, imp.name);
+			continue;
+		}
+		di := moddepdi(nsi, imp.req);
+		if(di < 0){
+			e3 := mkerr(E_TYPE, "Cannot find module '" +
+				depname + "'");
+			moderr[nsi] = e3;
+			throwval = e3;
+			raise "js: throw";
+		}
+		if(imp.isstar != 0 || imp.name == "*"){
+			env[imp.vidx].pval = modns[di];
+			continue;
+		}
+		(rc, rs) := resolveexport(di, imp.name, nil);
+		if(rs == 2){
+			e4 := mkerr(E_SYNTAX,
+				"ambiguous import " + imp.name);
+			moderr[nsi] = e4;
+			throwval = e4;
+			raise "js: throw";
+		}
+		if(rs != 1 || rc == nil){
+			e5 := mkerr(E_SYNTAX,
+				"export '" + imp.name + "' not found");
+			moderr[nsi] = e5;
+			throwval = e5;
+			raise "js: throw";
+		}
+		env[imp.vidx] = rc;
+	}
+	for(ei := 0; ei < m.nexport; ei++){
+		ex := m.exports[ei];
+		if(ex.kind == 0)
+			continue;
+		(rc, rs) := resolveexport(nsi, ex.name, nil);
+		if(rs != 1 || rc == nil){
+			e6 := mkerr(E_SYNTAX,
+				"export '" + ex.local + "' not found");
+			moderr[nsi] = e6;
+			throwval = e6;
+			raise "js: throw";
+		}
+		setplain(ns, ex.name, mkbind(rc));
+		pfset(ns, ex.name, P_NONCONF, 1);
+	}
+	lmv: JsRead->V;
+	lmv.tag = JsRead->VFUNC;
+	lmv.f = m.func;
+	lmv.env = env;
+	callv(curg, currr, lmv, mkbool(1), nil);
+	modlinked[nsi] = 2;
+}
+
+starexportnames(nsi: int, visited: list of string): list of string
+{
+	if(nsi < 0 || nsi >= modn)
+		return nil;
+	key := sys->sprint("%d", nsi);
+	for(l := visited; l != nil; l = tl l)
+		if(hd l == key)
+			return nil;
+	vis := key :: visited;
+	m := modmods[nsi];
+	out: list of string = nil;
+	for(i := 0; i < m.nexport; i++)
+		out = m.exports[i].name :: out;
+	for(si := 0; si < m.nstar; si++){
+		req := m.stars[si];
+		if(req < 0 || req >= len m.reqs)
+			continue;
+		typ := attrtype(m.reqs[req].val);
+		if(typ == "text" || typ == "json" || typ == "bytes")
+			continue;
+		di := modindex(modbase(m.reqs[req].name));
+		if(di < 0)
+			continue;
+		sub := starexportnames(di, vis);
+		for(sl := sub; sl != nil; sl = tl sl)
+			out = hd sl :: out;
+	}
+	return out;
+}
+
+linkstars(nsi: int)
+{
+	if(nsi < 0 || nsi >= modn || modstar[nsi] != 0)
+		return;
+	modstar[nsi] = 1;
+	m := modmods[nsi];
+	ns := modns[nsi].o;
+	for(ri := 0; ri < len m.reqs; ri++){
+		typ := attrtype(m.reqs[ri].val);
+		if(typ == "text" || typ == "json" || typ == "bytes")
+			continue;
+		di := modindex(modbase(m.reqs[ri].name));
+		if(di >= 0 && di != nsi)
+			linkstars(di);
+	}
+	names: list of string = nil;
+	for(si := 0; si < m.nstar; si++){
+		req := m.stars[si];
+		if(req < 0 || req >= len m.reqs)
+			continue;
+		typ := attrtype(m.reqs[req].val);
+		if(typ == "text" || typ == "json" || typ == "bytes")
+			continue;
+		di := modindex(modbase(m.reqs[req].name));
+		if(di < 0)
+			continue;
+		sub := starexportnames(di, nil);
+		for(sl := sub; sl != nil; sl = tl sl)
+			names = hd sl :: names;
+	}
+	for(nl := names; nl != nil; nl = tl nl){
+		pn := hd nl;
+		if(pn == "default" || pn == "@@toStringTag")
+			continue;
+		if(len pn >= 2 && pn[0:2] == "@@")
+			continue;
+		if(hasplain(ns, pn))
+			continue;
+		(rc, rs) := resolveexport(nsi, pn, nil);
+		if(rs == 1 && rc != nil){
+			setplain(ns, pn, mkbind(rc));
+			pfset(ns, pn, P_NONCONF, 1);
+		}
+	}
+	if(!hasplain(ns, "@@toStringTag")){
+		setplain(ns, "@@toStringTag", mkstr("Module"));
+		pfset(ns, "@@toStringTag",
+			P_NONENUM | P_NONWRITE | P_NONCONF, 1);
+	}
+	ns.frozen = 1;
+	modstar[nsi] = 2;
+}
+
+linkmodule(nsi: int)
+{
+	if(nsi < 0 || nsi >= modn)
+		return;
+	linkreg(nsi);
+	if(moderr[nsi].tag != JsRead->VUNDEF){
+		e0 := moderr[nsi];
+		throwval = e0;
+		raise "js: throw";
+	}
+	linkresolve(nsi);
+	linkstars(nsi);
+}
+
+evalmodule2(nsi: int)
+{
+	if(nsi < 0 || nsi >= modn || moddone[nsi] != 0 ||
+	   modloading[nsi] != 0)
+		return;
+	linkmodule(nsi);
+	if(moderr[nsi].tag != JsRead->VUNDEF){
+		e0 := moderr[nsi];
+		throwval = e0;
+		raise "js: throw";
+	}
+	modloading[nsi] = 1;
+	m := modmods[nsi];
+	env := getmodenv(nsi);
+	for(ri := 0; ri < len m.reqs; ri++){
+		typ := attrtype(m.reqs[ri].val);
+		if(typ == "text" || typ == "json" || typ == "bytes")
+			continue;
+		nm := modbase(m.reqs[ri].name);
+		if(nm == "")
+			continue;
+		di := modindex(nm);
+		if(di >= 0 && di != nsi && moddone[di] == 0 &&
+		   modloading[di] == 0)
+			evalmodule2(di);
+	}
+	mv: JsRead->V;
+	mv.tag = JsRead->VFUNC;
+	mv.f = m.func;
+	mv.env = env;
+	bodyp := callv(curg, currr, mv, mkundef(), nil);
+	if(bodyp.tag == JsRead->VOBJ &&
+	   bodyp.o.nkind == OK_PROMISE && bodyp.o.pstate == 2){
+		e := bodyp.o.pval;
+		bodyp.o.pstate = 1;
+		bodyp.o.pval = mkundef();
+		moderr[nsi] = e;
+		throwval = e;
+		raise "js: throw";
+	}
+	modloading[nsi] = 0;
+	moddone[nsi] = 1;
+}
+
 # load and evaluate a module from the per-directory bytecode bundle
 loadmodule(spec: string): JsRead->V
 {
@@ -54050,8 +54644,13 @@ loadmodule(spec: string): JsRead->V
 	return modns[nsi];
 }
 
-# link imports and evaluate a registered module
 evalmodule(nsi: int)
+{
+	evalmodule2(nsi);
+}
+
+# link imports and evaluate a registered module
+evalmodule_old(nsi: int)
 {
 	if(moddone[nsi] != 0)
 		return;
@@ -54318,6 +54917,12 @@ registerroot(m: ref JsRead->Mod): int
 	modns[nsi] = mkobj(ns);
 	modmods[nsi] = m;
 	modloading[nsi] = 1;
+	moddone[nsi] = 0;
+	moddefer[nsi] = 0;
+	modreg[nsi] = 0;
+	modlinked[nsi] = 0;
+	modstar[nsi] = 0;
+	m.env = nil;
 	modn++;
 	return nsi;
 }
@@ -54473,6 +55078,36 @@ importinto(g: ref G, rr: ref JsRead->R, spv: JsRead->V,
 
 # closure cells and import bindings for the root module
 rootenv(m: ref JsRead->Mod): array of ref JsRead->Obj
+{
+	nm := modbase(m.name);
+	rsi := -1;
+	if(nm != "")
+		rsi = modindex(nm);
+	if(rsi < 0)
+		return rootenv_old(m);
+	linkmodule(rsi);
+	if(moderr[rsi].tag != JsRead->VUNDEF){
+		e0 := moderr[rsi];
+		throwval = e0;
+		raise "js: throw";
+	}
+	rm := modmods[rsi];
+	for(ri := 0; ri < len rm.reqs; ri++){
+		typ := attrtype(rm.reqs[ri].val);
+		if(typ == "text" || typ == "json" || typ == "bytes")
+			continue;
+		nmr := modbase(rm.reqs[ri].name);
+		if(nmr == "")
+			continue;
+		di := modindex(nmr);
+		if(di >= 0 && di != rsi && moddone[di] == 0 &&
+		   modloading[di] == 0)
+			evalmodule2(di);
+	}
+	return getmodenv(rsi);
+}
+
+rootenv_old(m: ref JsRead->Mod): array of ref JsRead->Obj
 {
 	f := m.func;
 	for(ri := 0; ri < len m.reqs; ri++)
@@ -57632,6 +58267,8 @@ collect_forin(v: JsRead->V, out: ref JsRead->Obj, depth: int)
 			nm := v.o.props[i].name;
 			if(len nm >= 2 && nm[0:2] == "@@")
 				continue;
+			if(v.o.isns != 0)
+				getplain(v.o, nm);
 			if(forinseenhas(nm) != 0)
 				continue;
 			forinseenadd(nm);
@@ -60094,6 +60731,8 @@ objenumv(ov: JsRead->V, id: int): JsRead->V
 		if(keys.elems[i].tag != JsRead->VSTR)
 			continue;
 		kn := keys.elems[i].s;
+		if(v.tag == JsRead->VOBJ && v.o.isns != 0)
+			getplain(v.o, kn);
 		enumok := 0;
 		if(v.tag == JsRead->VOBJ && v.o.nkind == OK_PROXY){
 			dsc := proxy_desc(v, kn);
@@ -61149,6 +61788,13 @@ qjslocput(fr: ref Frame, slot: int, v: JsRead->V)
 }
 
 vrefset(fr: ref Frame, i: int, v: JsRead->V)
+{
+	if(fr.env == nil || i < 0 || i >= len fr.env || fr.env[i] == nil)
+		return;
+	fr.env[i].pval = v;
+}
+
+vrefsetchk(fr: ref Frame, i: int, v: JsRead->V)
 {
 	if(fr.env == nil || i < 0 || i >= len fr.env || fr.env[i] == nil)
 		return;
@@ -63845,8 +64491,11 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 		K_GET_VAR_REF or K_GET_VAR_REF_CHECK =>
 			pushv(fr, vrefget(fr, op16(fr.f.code, fr.pc)));
 			fr.pc += 2;
-		K_PUT_VAR_REF or K_PUT_VAR_REF_CHECK =>
+		K_PUT_VAR_REF =>
 			vrefset(fr, op16(fr.f.code, fr.pc), popv(fr));
+			fr.pc += 2;
+		K_PUT_VAR_REF_CHECK =>
+			vrefsetchk(fr, op16(fr.f.code, fr.pc), popv(fr));
 			fr.pc += 2;
 		K_PUT_VAR_REF_CHECK_INIT =>
 			vi := op16(fr.f.code, fr.pc);
@@ -64853,16 +65502,18 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				ph = 1;
 			else if(kind[op] == K_IMPORT_SOURCE)
 				ph = 2;
-			{
-				importinto(g, rr, spv, ov2, pr, ph);
-			} exception e {
-			"js: throw" =>
-				rejectp(pr, throwval);
-				throwval.tag = JsRead->VUNDEF;
-			"*" =>
-				rejectp(pr,
-				  mkerr(E_ERROR, "module evaluation failed"));
-			}
+			ist := ref JsRead->Obj;
+			ist.nkind = OK_PLAIN;
+			setplain(ist, "p", pr);
+			setplain(ist, "spec", spv);
+			setplain(ist, "attrs", ov2);
+			setplain(ist, "phase", mkint(ph));
+			ibo := ref JsRead->Obj;
+			ibo.nkind = OK_BOUND;
+			ibo.pval = mknative(N_IMPORTJOB);
+			ibo.gfn = mkobj(ist);
+			ibo.off = -1;
+			enqueue(mkobj(ibo), mkundef(), mkundef(), 0);
 			pushv(fr, pr);
 		K_DEFINE_METHOD_COMPUTED =>
 			fl2 := int fr.f.code[fr.pc];
@@ -65786,6 +66437,9 @@ init(nil: ref Draw->Context, argv: list of string)
 	modloading = array[64] of int;
 	moddefer = array[64] of int;
 	moddone = array[64] of int;
+	modreg = array[64] of int;
+	modlinked = array[64] of int;
+	modstar = array[64] of int;
 	modmods = array[64] of ref JsRead->Mod;
 	modn = 0;
 	amblist = nil;
@@ -67599,6 +68253,7 @@ if(root.tag != JsRead->VFUNC){
 	tdzobj.nkind = OK_PLAIN;
 	setg(g, "__tdz", mkobj(tdzobj));
 	setg(g, "__dynset", mknative(N_DYNSET));
+	setg(g, "__dynsetvar", mknative(N_DYNSETVAR));
 	setg(g, "__dyndef", mknative(N_DYNDEF));
 	setg(g, "__dyngfn", mknative(N_DYNGFN));
 	setg(g, "__rest", mknative(N_PATREST));
@@ -67865,7 +68520,6 @@ if(root.tag != JsRead->VFUNC){
 		if(rootm != nil){
 			rsi := registerroot(rootm);
 			re := rootenv(rootm);
-			run(g, rr, root.f, nil, mkbool(1), re);
 			v = run(g, rr, root.f, nil, mkundef(), re);
 			if(v.tag == JsRead->VOBJ &&
 			   v.o.nkind == OK_PROMISE && v.o.pstate == 2){
@@ -67876,7 +68530,6 @@ if(root.tag != JsRead->VFUNC){
 				raise "js: throw";
 			}
 			if(rsi >= 0){
-				fillmodule(rsi, re);
 				modloading[rsi] = 0;
 				moddone[rsi] = 1;
 			}

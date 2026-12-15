@@ -65,6 +65,7 @@ Mod: adt {
 	nimport:	int;
 	tla:	int;
 	func:	ref Func;
+	env:	array of ref Obj;
 };
 
 
