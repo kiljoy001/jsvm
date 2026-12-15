@@ -171,6 +171,13 @@ def module_bundle(path, opts):
                         except Exception:
                             pass
                     continue
+                rawdst = os.path.join(out, f)
+                try:
+                    with open(src, "rb") as sf, \
+                         open(rawdst, "wb") as df:
+                        df.write(sf.read())
+                except Exception:
+                    pass
                 dst = os.path.join(out, f + ".bc")
                 if os.path.exists(dst) and \
                    os.path.getmtime(dst) >= os.path.getmtime(src):

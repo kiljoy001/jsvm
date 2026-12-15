@@ -372,6 +372,9 @@ moddefer: array of int;
 moddone: array of int;
 modmods: array of ref JsRead->Mod;
 modn: int;
+syntspec: array of string;
+syntns: array of JsRead->V;
+syntn: int;
 rootm: ref JsRead->Mod;
 amblist: list of string;
 gens: array of ref Frame;
@@ -53885,6 +53888,115 @@ registermodule(nm: string): int
 	return nsi;
 }
 
+reqattrs(m: ref JsRead->Mod, req: int): JsRead->V
+{
+	v: JsRead->V;
+	v.tag = JsRead->VUNDEF;
+	if(m != nil && req >= 0 && req < len m.reqs)
+		v = m.reqs[req].val;
+	return v;
+}
+
+attrtype(v: JsRead->V): string
+{
+	if(v.tag != JsRead->VOBJ || v.o == nil)
+		return "";
+	for(i := 0; i < v.o.nprop; i++)
+		if(v.o.props[i].name == "type" &&
+		   v.o.props[i].val.tag == JsRead->VSTR)
+			return v.o.props[i].val.s;
+	return "";
+}
+
+loadsynthetic(g: ref G, rr: ref JsRead->R, nm: string,
+	typ: string): JsRead->V
+{
+	if(syntspec == nil){
+		syntspec = array[64] of string;
+		syntns = array[64] of JsRead->V;
+		syntn = 0;
+	}
+	key := typ + ":" + nm;
+	for(i := 0; i < syntn; i++)
+		if(syntspec[i] == key)
+			return syntns[i];
+	(buf, err) := readfile(moddir + "/" + nm);
+	if(err != ""){
+		(bcdata, berr) := readfile(moddir + "/" + nm + ".bc");
+		if(berr != ""){
+			ne := mkerr(E_TYPE,
+				"Cannot find module '" + nm + "'");
+			throwval = ne;
+			raise "js: throw";
+		}
+		(r2, rerr) := jsread->read(bcdata);
+		if(rerr != "" || r2.root.tag != JsRead->VMOD ||
+		   r2.root.m == nil || r2.root.m.func == nil){
+			ne := mkerr(E_TYPE,
+				"Cannot find module '" + nm + "'");
+			throwval = ne;
+			raise "js: throw";
+		}
+		src := r2.root.m.func.source;
+		buf = array[len src] of byte;
+		for(i := 0; i < len src; i++)
+			buf[i] = byte int src[i];
+	}
+	dv: JsRead->V;
+	if(typ == "text")
+		dv = mkstr(string buf);
+	else if(typ == "json"){
+		jv := getg(g, "JSON");
+		pf := getprop(jv, "parse");
+		dv = callv(g, rr, pf, jv,
+			array[1] of {* => mkstr(string buf)});
+	}else{
+		ab := ref JsRead->Obj;
+		ab.nkind = OK_ABUF;
+		if(abufproto != nil)
+			ab.proto = abufproto;
+		ab.tstr = "immutable";
+		bl := len buf;
+		ab.off = bl;
+		ab.nelem = bl;
+		ab.etype = bl;
+		ab.elems = array[bl] of JsRead->V;
+		for(i := 0; i < bl; i++)
+			ab.elems[i] = mkint(int buf[i]);
+		ta := newtyped(TA_UINT8, bl);
+		ta.pval = mkobj(ab);
+		ta.off = 0;
+		for(i = 0; i < bl; i++)
+			ta.elems[i] = mkint(int buf[i]);
+		dv = mkobj(ta);
+	}
+	ns := ref JsRead->Obj;
+	ns.nkind = OK_PLAIN;
+	ns.isns = 1;
+	ns.nullproto = 1;
+	setplain(ns, "default", dv);
+	pfset(ns, "default", P_NONCONF, 1);
+	setplain(ns, "@@toStringTag", mkstr("Module"));
+	pfset(ns, "@@toStringTag",
+		P_NONENUM | P_NONWRITE | P_NONCONF, 1);
+	ns.frozen = 1;
+	nsv := mkobj(ns);
+	if(syntn < len syntspec){
+		syntspec[syntn] = key;
+		syntns[syntn] = nsv;
+		syntn++;
+	}
+	return nsv;
+}
+
+loadreq(spec: string, attrs: JsRead->V): JsRead->V
+{
+	typ := attrtype(attrs);
+	if(typ == "text" || typ == "json" || typ == "bytes")
+		return loadsynthetic(curg, currr, modbase(spec), typ);
+	return loadmodule(spec);
+}
+
 # load and evaluate a module from the per-directory bytecode bundle
 loadmodule(spec: string): JsRead->V
 {
@@ -53921,7 +54033,7 @@ evalmodule(nsi: int)
 	ns := modns[nsi].o;
 	# evaluate side-effect dependencies (bare imports have no import entry)
 	for(ri := 0; ri < len m.reqs; ri++)
-		loadmodule(m.reqs[ri].name);
+		loadreq(m.reqs[ri].name, m.reqs[ri].val);
 	env := array[f.nclose] of ref JsRead->Obj;
 	for(i2 := 0; i2 < f.nclose; i2++){
 		e := ref JsRead->Obj;
@@ -53933,7 +54045,12 @@ evalmodule(nsi: int)
 		depname := "";
 		if(imp.req >= 0 && imp.req < len m.reqs)
 			depname = m.reqs[imp.req].name;
-		dep := loadmodule(depname);
+		ra1 := reqattrs(m, imp.req);
+		dep := loadreq(depname, ra1);
+		at1 := attrtype(ra1);
+		syn1 := 0;
+		if(at1 == "text" || at1 == "json" || at1 == "bytes")
+			syn1 = 1;
 		if(imp.vidx < 0 || imp.vidx >= len env)
 			continue;
 		if(dep.tag == JsRead->VUNDEF){
@@ -53945,7 +54062,7 @@ evalmodule(nsi: int)
 			continue;
 		}
 		di1 := modindex(modbase(depname));
-		if(di1 >= 0 && isamb(di1, imp.name)){
+		if(syn1 == 0 && di1 >= 0 && isamb(di1, imp.name)){
 			ie := mkerr(E_SYNTAX,
 				"ambiguous import " + imp.name);
 			moderr[nsi] = ie;
@@ -53953,7 +54070,7 @@ evalmodule(nsi: int)
 			raise "js: throw";
 		}
 		di2 := modindex(modbase(depname));
-		if(imp.name != "*" && di2 == nsi &&
+		if(syn1 == 0 && imp.name != "*" && di2 == nsi &&
 		   exportidx(m, imp.name) < 0){
 			ne := mkerr(E_SYNTAX,
 				"export '" + imp.name + "' not found");
@@ -53961,7 +54078,7 @@ evalmodule(nsi: int)
 			throwval = ne;
 			raise "js: throw";
 		}
-		if(di2 >= 0 && moddone[di2] != 0 &&
+		if((syn1 != 0 || di2 < 0 || moddone[di2] != 0) &&
 		   !hasplain(dep.o, imp.name)){
 			ne := mkerr(E_SYNTAX,
 				"export '" + imp.name + "' not found");
@@ -54020,7 +54137,7 @@ fillmodule(nsi: int, env: array of ref JsRead->Obj)
 		depname := "";
 		if(ex.req >= 0 && ex.req < len m.reqs)
 			depname = m.reqs[ex.req].name;
-		dep := loadmodule(depname);
+		dep := loadreq(depname, reqattrs(m, ex.req));
 		di3 := modindex(modbase(depname));
 		if(dep.tag != JsRead->VUNDEF && ex.local != "*" &&
 		   di3 >= 0 && moddone[di3] != 0 &&
@@ -54081,7 +54198,7 @@ fillmodule(nsi: int, env: array of ref JsRead->Obj)
 		req := m.stars[si];
 		if(req < 0 || req >= len m.reqs)
 			continue;
-		dep := loadmodule(m.reqs[req].name);
+		dep := loadreq(m.reqs[req].name, m.reqs[req].val);
 		if(dep.tag == JsRead->VUNDEF || dep.tag != JsRead->VOBJ)
 			continue;
 		for(pi := 0; pi < dep.o.nprop; pi++){
@@ -54263,31 +54380,9 @@ importinto(g: ref G, rr: ref JsRead->R, spv: JsRead->V,
 			}
 		}
 	}
-	if(typ == "text" || typ == "json"){
-		(txt, err) := readtext(moddir + "/" + modbase(spec));
-		if(err != ""){
-			rejectp(pr, mkerr(E_TYPE,
-				"Cannot find module '" + spec + "'"));
-			return;
-		}
-		dv := mkstr(txt);
-		if(typ == "json"){
-			jv := getg(g, "JSON");
-			pf := getprop(jv, "parse");
-			dv = callv(g, rr, pf, jv,
-				array[1] of {* => mkstr(txt)});
-		}
-		ns := ref JsRead->Obj;
-		ns.nkind = OK_PLAIN;
-		ns.isns = 1;
-		ns.nullproto = 1;
-		setplain(ns, "default", dv);
-		pfset(ns, "default", P_NONCONF, 1);
-		setplain(ns, "@@toStringTag", mkstr("Module"));
-		pfset(ns, "@@toStringTag",
-			P_NONENUM | P_NONWRITE | P_NONCONF, 1);
-		ns.frozen = 1;
-		resolvep(pr, mkobj(ns));
+	if(typ == "text" || typ == "json" || typ == "bytes"){
+		nsv := loadsynthetic(g, rr, modbase(spec), typ);
+		resolvep(pr, nsv);
 		return;
 	}
 	if(phase == 2){
@@ -54340,7 +54435,7 @@ rootenv(m: ref JsRead->Mod): array of ref JsRead->Obj
 {
 	f := m.func;
 	for(ri := 0; ri < len m.reqs; ri++)
-		loadmodule(m.reqs[ri].name);
+		loadreq(m.reqs[ri].name, m.reqs[ri].val);
 	env := array[f.nclose] of ref JsRead->Obj;
 	for(i2 := 0; i2 < f.nclose; i2++){
 		e := ref JsRead->Obj;
@@ -54354,7 +54449,12 @@ rootenv(m: ref JsRead->Mod): array of ref JsRead->Obj
 		depname := "";
 		if(imp.req >= 0 && imp.req < len m.reqs)
 			depname = m.reqs[imp.req].name;
-		dep := loadmodule(depname);
+		ra2 := reqattrs(m, imp.req);
+		dep := loadreq(depname, ra2);
+		at2 := attrtype(ra2);
+		syn2 := 0;
+		if(at2 == "text" || at2 == "json" || at2 == "bytes")
+			syn2 = 1;
 		if(dep.tag == JsRead->VUNDEF){
 			env[imp.vidx].pval = mkundef();
 			continue;
@@ -54364,14 +54464,14 @@ rootenv(m: ref JsRead->Mod): array of ref JsRead->Obj
 			continue;
 		}
 		di1 := modindex(modbase(depname));
-		if(di1 >= 0 && isamb(di1, imp.name)){
+		if(syn2 == 0 && di1 >= 0 && isamb(di1, imp.name)){
 			ie := mkerr(E_SYNTAX,
 				"ambiguous import " + imp.name);
 			throwval = ie;
 			raise "js: throw";
 		}
 		di2 := modindex(modbase(depname));
-		if(imp.name != "*" && di2 >= 0 &&
+		if(syn2 == 0 && imp.name != "*" && di2 >= 0 &&
 		   di2 == modindex(modbase(m.name)) &&
 		   exportidx(m, imp.name) < 0){
 			ne := mkerr(E_SYNTAX,
@@ -54380,7 +54480,7 @@ rootenv(m: ref JsRead->Mod): array of ref JsRead->Obj
 			throwval = ne;
 			raise "js: throw";
 		}
-		if(di2 >= 0 && moddone[di2] != 0 &&
+		if((syn2 != 0 || di2 < 0 || moddone[di2] != 0) &&
 		   !hasplain(dep.o, imp.name)){
 			ne := mkerr(E_SYNTAX,
 				"export '" + imp.name + "' not found");
