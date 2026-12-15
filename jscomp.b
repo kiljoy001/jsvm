@@ -1399,6 +1399,7 @@ parseParams(): (ref Node, array of ref Node)
 			params = listadd(params, np, p);
 		}else if(p.k == NK_ASSIGN && p.a != nil && p.a.k == NK_IDENT){
 			id := p.a;
+			p.a = mkid(id.s);
 			id.a = p;
 			params = listadd(params, np, id);
 		}else{
