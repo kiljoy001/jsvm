@@ -14527,7 +14527,7 @@ tdparse_duration(s: string): (big, big, big, big, big, big, big, big, big, big, 
 			neg = -1;
 		i = 1;
 	}
-	if(i >= len s || s[i] != 'P')
+	if(i >= len s || (s[i] != 'P' && s[i] != 'p'))
 		return (big 0,big 0,big 0,big 0,big 0,big 0,big 0,big 0,big 0,big 0, 0);
 	i++;
 	intime := 0;
@@ -14535,7 +14535,7 @@ tdparse_duration(s: string): (big, big, big, big, big, big, big, big, big, big, 
 	prevrank := 99;
 	hadfrac := 0;
 	while(i < len s){
-		if(s[i] == 'T'){
+		if(s[i] == 'T' || s[i] == 't'){
 			if(intime != 0)
 				return (big 0,big 0,big 0,big 0,big 0,big 0,big 0,big 0,big 0,big 0, 0);
 			intime = 1;
@@ -14578,25 +14578,25 @@ tdparse_duration(s: string): (big, big, big, big, big, big, big, big, big, big, 
 			if(hasfrac != 0)
 				return (big 0,big 0,big 0,big 0,big 0,big 0,big 0,big 0,big 0,big 0, 0);
 			rk := 0;
-			if(c == 'Y'){ y = n; rk = 4; }
-			else if(c == 'M'){ mo = n; rk = 3; }
-			else if(c == 'W'){ w = n; rk = 2; }
-			else if(c == 'D'){ d = n; rk = 1; }
+			if(c == 'Y' || c == 'y'){ y = n; rk = 4; }
+			else if(c == 'M' || c == 'm'){ mo = n; rk = 3; }
+			else if(c == 'W' || c == 'w'){ w = n; rk = 2; }
+			else if(c == 'D' || c == 'd'){ d = n; rk = 1; }
 			else return (big 0,big 0,big 0,big 0,big 0,big 0,big 0,big 0,big 0,big 0, 0);
 			if(rk >= prevrank)
 				return (big 0,big 0,big 0,big 0,big 0,big 0,big 0,big 0,big 0,big 0, 0);
 			prevrank = rk;
 		}else{
 			rk := 0;
-			if(c == 'H'){
+			if(c == 'H' || c == 'h'){
 				h = n;
 				subns += big frac * big 3600;
 				rk = 3;
-			}else if(c == 'M'){
+			}else if(c == 'M' || c == 'm'){
 				mi = n;
 				subns += big frac * big 60;
 				rk = 2;
-			}else if(c == 'S'){
+			}else if(c == 'S' || c == 's'){
 				se = n;
 				subns += big frac;
 				rk = 1;
@@ -14847,6 +14847,44 @@ tddurstr3(o: ref JsRead->Obj, fdigits: int, hasf: int,
 	}else if(hasf != 0){
 		explicit = 1;
 		dig = fdigits;
+	}
+	if(explicit == 0){
+		subw := wbmulbig(wbfrombig(fms), big 1000000);
+		subw = wbadd(subw, wbmulbig(wbfrombig(fus),
+			big 1000), 0);
+		subw = wbadd(subw, wbfrombig(fns), 0);
+		(carryraw, fracraw) := wb2ep(subw);
+		fracrem := big fracraw;
+		secraw := fs + carryraw;
+		out := "";
+		if(neg != 0)
+			out = "-";
+		out += "P";
+		if(fy != big 0) out += tdbigstr(fy) + "Y";
+		if(fmo != big 0) out += tdbigstr(fmo) + "M";
+		if(fw != big 0) out += tdbigstr(fw) + "W";
+		if(fd != big 0) out += tdbigstr(fd) + "D";
+		hasT := fh != big 0 || fmi != big 0 || secraw != big 0 ||
+			fracrem != big 0;
+		if(hasT != 0){
+			out += "T";
+			if(fh != big 0) out += tdbigstr(fh) + "H";
+			if(fmi != big 0) out += tdbigstr(fmi) + "M";
+			if(secraw != big 0 || fracrem != big 0){
+				out += tdbigstr(secraw);
+				if(fracrem != big 0){
+					fr := tdpadbig9(fracrem);
+					while(len fr > 0 &&
+					   fr[len fr - 1] == '0')
+						fr = fr[0:len fr - 1];
+					out += "." + fr;
+				}
+				out += "S";
+			}
+		}
+		if(out == "P")
+			out = "PT0S";
+		return out;
 	}
 	tsec := fh * big 3600 + fmi * big 60 + fs;
 	tsec = tsec + fms / big 1000;
@@ -15836,6 +15874,7 @@ tdmonthcode_isL(v: JsRead->V): int
 
 tdreject: int;
 tddis: string;		# disambiguation option currently in effect
+tdrelcur: ref JsRead->Obj;
 tdtimereject: int;
 tddeferfield: int;
 tdleapdefer: int;	# PlainTime.from applies leap-second overflow itself
@@ -16479,6 +16518,8 @@ tdgetfield(v: JsRead->V, id: int): JsRead->V
 		typethrow("not a Temporal type");
 	o := v.o;
 	c := o.cls;
+	if(id == N_TD_G_TIMEZONEID && c != TD_ZDT)
+		typethrow("not a ZonedDateTime");
 	if(id == N_TD_G_DAYSINWEEK || id == N_TD_G_YEAROFWEEK){
 		if(c != TD_PDATE && c != TD_DATETIME && c != TD_ZDT)
 			typethrow("not a PlainDate");
@@ -16689,14 +16730,18 @@ tdgetfield(v: JsRead->V, id: int): JsRead->V
 		return mkint(sg);
 	}
 	if(id == N_TD_G_OFFSETNS)
-		return mkbig(big tzoffsetat(o.tstr, o.tsec) *
-			big 1000000000);
+		return mkreal(real tzoffsetat(o.tstr, o.tsec) *
+			1000000000.0);
 	if(id == N_TD_G_OFFSET)
 		return mkstr(tzoffstr(tzoffsetat(o.tstr, o.tsec)));
 	if(id == N_TD_G_TIMEZONEID)
 		return mkstr(o.tstr);
-	if(id == N_TD_G_HOURSINDAY)
-		return mkint(24);
+	if(id == N_TD_G_HOURSINDAY){
+		da := daysfrom(o.ty, o.tm, o.td);
+		s0 := tzstartofday(o.tstr, da);
+		s1 := tzstartofday(o.tstr, da + 1);
+		return mkreal(real (s1 - s0) / 3600.0);
+	}
 	if(id == N_TD_G_EPOCHMS){
 		if(o.cls == TD_INSTANT || o.cls == TD_ZDT){
 			m := o.tsec * big 1000 + big (o.tnsec / 1000000);
@@ -17240,48 +17285,179 @@ tdoptinc(opts: JsRead->V): int
 	return 1;
 }
 
+tdtotwb(g: ref JsRead->Big, unitns: big): real
+{
+	if(g.limbs[0] == big 0 && g.limbs[1] == big 0)
+		return 0.0;
+	neg := g.neg != 0;
+	mag := wbmk(0, g.limbs[0], g.limbs[1]);
+	den := wbfrombig(unitns);
+	(q, rem) := wbdivmod(mag, den);
+	qs := wbstr(q);
+	remb := rem.limbs[0];
+	ds := "";
+	if(remb != big 0){
+		limd := 34 - len qs;
+		if(limd > 30)
+			limd = 30;
+		if(limd < 0)
+			limd = 0;
+		for(k := 0; k < limd; k++){
+			remb = remb * big 10;
+			dg := remb / unitns;
+			remb = remb % unitns;
+			ds += sys->sprint("%d", int dg);
+			if(remb == big 0)
+				break;
+		}
+	}
+	out := qs;
+	if(ds != "")
+		out += "." + ds;
+	if(neg && (q.limbs[0] != big 0 || q.limbs[1] != big 0 ||
+	   ds != ""))
+		out = "-" + out;
+	return strnum(out);
+}
+
 # total of a duration in units of unitns, without overflowing 64-bit ns
 tdtotunits(r: ref Dur, unitns: big): real
 {
-	whole: big = big 0;
-	frac: big = big 0;
-	ovf := 0;
-	fns := array[7] of big;
-	fns[0] = big 86400000000000;
-	fns[1] = big 3600000000000;
-	fns[2] = big 60000000000;
-	fns[3] = big 1000000000;
-	fns[4] = big 1000000;
-	fns[5] = big 1000;
-	fns[6] = big 1;
-	vals := array[7] of big;
-	vals[0]=r.d; vals[1]=r.h; vals[2]=r.mi; vals[3]=r.s;
-	vals[4]=r.ms; vals[5]=r.us; vals[6]=r.ns;
-	for(i := 0; i < 7; i++){
-		if(vals[i] == big 0)
-			continue;
-		f := fns[i];
-		av := vals[i];
-		if(av < big 0)
-			av = -av;
-		if(av > big 9223372036854775807 / f)
-			ovf = 1;
-		if(f >= unitns && f % unitns == big 0)
-			whole += vals[i] * (f / unitns);
+	return tdtotwb(tddurwide(r), unitns);
+}
+
+tdtotalrelcal(st: ref JsRead->Obj, en: ref JsRead->Obj,
+              dunit: string): real
+{
+	daylen := big 86400000000000;
+	ur := tdunitrank(dunit);
+	if(ur <= 6){
+		(s1, n1) := tdmkep(daysfrom(st.ty, st.tm, st.td),
+			st.th, st.tmi, st.ts, st.tms, st.tus, st.tns, 0);
+		(s2, n2) := tdmkep(daysfrom(en.ty, en.tm, en.td),
+			en.th, en.tmi, en.ts, en.tms, en.tus, en.tns, 0);
+		dsec := s2 - s1;
+		dn := n2 - n1;
+		q := tfloorb(big dn, big 1000000000);
+		dsec = dsec + q;
+		dn = dn - int q * 1000000000;
+		return tdtotwb(wbfromep(dsec, dn), tdunitns(dunit));
+	}
+	daysdiff := daysfrom(en.ty, en.tm, en.td) -
+		daysfrom(st.ty, st.tm, st.td);
+	timediff := big ((en.th - st.th) * 3600 +
+		(en.tmi - st.tmi) * 60 + (en.ts - st.ts)) *
+		big 1000000000 +
+		big ((en.tms - st.tms) * 1000000 +
+		(en.tus - st.tus) * 1000 + (en.tns - st.tns));
+	if(dunit == "day")
+		return real daysdiff + real timediff / real daylen;
+	if(dunit == "week"){
+		wq := daysdiff / 7;
+		remd := daysdiff % 7;
+		return real wq +
+			(real remd + real timediff / real daylen) / 7.0;
+	}
+	dv := tddiffdt(st, en, dunit, "nanosecond", 1, "trunc");
+	dd := tdreaddur(dv);
+	whole: int;
+	if(dunit == "year")
+		whole = int dd.y;
+	else
+		whole = int (dd.y * big 12 + dd.mo);
+	sgn := 1;
+	dSt := daysfrom(st.ty, st.tm, st.td);
+	dEn := daysfrom(en.ty, en.tm, en.td);
+	stT := big (st.th * 3600 + st.tmi * 60 + st.ts) *
+		big 1000000000 +
+		big (st.tms * 1000000 + st.tus * 1000 + st.tns);
+	enT := big (en.th * 3600 + en.tmi * 60 + en.ts) *
+		big 1000000000 +
+		big (en.tms * 1000000 + en.tus * 1000 + en.tns);
+	if(dEn < dSt || (dEn == dSt && enT < stT))
+		sgn = -1;
+	ucal := tdcalv(st);
+	sy := st.ty; sm := st.tm; sd := st.td;
+	if(tdcalreal(ucal) == 1)
+		(sy, sm, sd) = tdi2c(ucal, sy, sm, sd);
+	for(guard := 0; guard < 1000000; guard++){
+		n2 := whole + sgn;
+		cy2: int;
+		cm2: int;
+		cd2: int;
+		# split declarations
+		if(dunit == "year")
+			(cy2, cm2, cd2) = tdcaladdiso0(ucal, sy, sm, sd,
+				n2, 0);
 		else
-			frac += vals[i] * f;
+			(cy2, cm2, cd2) = tdcaladdiso0(ucal, sy, sm, sd,
+				0, n2);
+		bDay := daysfrom(cy2, cm2, cd2);
+		le := 0;
+		ge := 0;
+		if(bDay < dEn || (bDay == dEn && stT <= enT))
+			le = 1;
+		if(bDay > dEn || (bDay == dEn && stT >= enT))
+			ge = 1;
+		if(sgn > 0 && le != 0)
+			whole = n2;
+		else if(sgn < 0 && ge != 0)
+			whole = n2;
+		else
+			break;
 	}
-	if(ovf != 0){
-		tot: real = 0.0;
-		for(i = 0; i < 7; i++)
-			if(vals[i] != big 0)
-				tot += real vals[i] *
-					(real fns[i] / real unitns);
-		return tot;
+	rm := ref Dur;
+	if(dunit == "year")
+		rm.y = big whole;
+	else
+		rm.mo = big whole;
+	mid := tdaddpdt(st, rm, 1);
+	rem4 := big (daysfrom(en.ty, en.tm, en.td) -
+		daysfrom(mid.ty, mid.tm, mid.td)) * daylen +
+		big ((en.th - mid.th) * 3600 +
+		(en.tmi - mid.tmi) * 60 + (en.ts - mid.ts)) *
+		big 1000000000 +
+		big ((en.tms - mid.tms) * 1000000 +
+		(en.tus - mid.tus) * 1000 + (en.tns - mid.tns));
+	by: int;
+	bm: int;
+	bd: int;
+	if(dunit == "year")
+		(by, bm, bd) = tdcaladdiso0(ucal, sy, sm, sd,
+			whole + sgn, 0);
+	else
+		(by, bm, bd) = tdcaladdiso0(ucal, sy, sm, sd, 0,
+			whole + sgn);
+	unitlen := big (daysfrom(by, bm, bd) -
+		daysfrom(mid.ty, mid.tm, mid.td)) * daylen;
+	if(unitlen < big 0)
+		unitlen = -unitlen;
+	if(unitlen == big 0)
+		unitlen = daylen;
+	numw := wbadd(wbmulbig(wbfrombig(big whole),
+		unitlen), wbfrombig(rem4), 0);
+	return tdtotwb(numw, unitlen);
+}
+
+tdtotalrel(st: ref JsRead->Obj, dr: ref Dur,
+           dunit: string): real
+{
+	if(st.cls == TD_ZDT){
+		ev := tdzdtadd(st, dr, 1);
+		en := ev.o;
+		if(tdunitrank(dunit) <= 6){
+			dsec := en.tsec - st.tsec;
+			dn := en.tnsec - st.tnsec;
+			q := tfloorb(big dn, big 1000000000);
+			dsec = dsec + q;
+			dn = dn - int q * 1000000000;
+			return tdtotwb(wbfromep(dsec, dn),
+				tdunitns(dunit));
+		}
+		return tdtotalrelcal(st, en, dunit);
 	}
-	whole += frac / unitns;
-	frac = frac % unitns;
-	return real whole + real frac / real unitns;
+	en := tdaddpdt(st, dr, 1);
+	return tdtotalrelcal(st, en, dunit);
 }
 
 tddurns(r: ref Dur): big
@@ -17310,6 +17486,9 @@ tdnegv(v: JsRead->V): JsRead->V
 	if(v.tag != JsRead->VOBJ || v.o.cls != TD_DURATION)
 		return v;
 	r := tdreaddur(v);
+	if(r.ovf != 0 && r.wn != nil)
+		r.wn = wbmk(1 - r.wn.neg, r.wn.limbs[0],
+			r.wn.limbs[1]);
 	r.y = -r.y; r.mo = -r.mo; r.w = -r.w; r.d = -r.d;
 	r.h = -r.h; r.mi = -r.mi; r.s = -r.s;
 	r.ms = -r.ms; r.us = -r.us; r.ns = -r.ns;
@@ -17492,6 +17671,14 @@ tdzdt_adddur(cal: string, sy: int, sm: int, sd: int,
 	return civilfrom(dd);
 }
 
+tdzdt_ep2(zone: string, day: int, h: int, mi: int, se: int,
+          ms: int, us: int, ns: int): (big, int)
+{
+	(lsec, lnsec) := tdmkep(day, h, mi, se, ms, us, ns, 0);
+	(esec, eoff) := tzutc(zone, lsec);
+	return (esec, lnsec);
+}
+
 # DifferenceZonedDateTime: the date part is decomposed between the local
 # start date and a day-corrected end date, and the remainder is exact
 # elapsed nanoseconds.
@@ -17620,22 +17807,36 @@ tddiffzdtz(a0: ref JsRead->Obj, b0: ref JsRead->Obj,
 			sy2 = y; sm2 = mo; sw2 = w;
 			sd2 = r1 + s * inc;
 		}
-		e1: big = ns1;
-		e2: big = ns1;
+		e1s := a0.tsec; e1n := a0.tnsec;
+		e2s := a0.tsec; e2n := a0.tnsec;
 		if(r1 != 0){
 			(b1y, b1m, b1d) := tdzdt_adddur(cal, a0.ty,
 				a0.tm, a0.td, sy1, sm1, sw1, sd1);
-			e1 = tdzdt_ep(zone, daysfrom(b1y, b1m, b1d),
-				a0.th, a0.tmi, a0.ts, a0.tms, a0.tus,
-				a0.tns);
+			if(!tdvalidiso(b1y, b1m, b1d))
+				errthrow(E_RANGE, "date out of range");
+			(e1s, e1n) = tdzdt_ep2(zone,
+				daysfrom(b1y, b1m, b1d), a0.th,
+				a0.tmi, a0.ts, a0.tms, a0.tus, a0.tns);
+			tdvalidsec(e1s);
+			if(e1s == big 8640000000000 && e1n != 0)
+				errthrow(E_RANGE, "instant out of range");
 		}
 		(b2y, b2m, b2d) := tdzdt_adddur(cal, a0.ty, a0.tm,
 			a0.td, sy2, sm2, sw2, sd2);
-		e2 = tdzdt_ep(zone, daysfrom(b2y, b2m, b2d),
+		if(!tdvalidiso(b2y, b2m, b2d))
+			errthrow(E_RANGE, "date out of range");
+		(e2s, e2n) = tdzdt_ep2(zone, daysfrom(b2y, b2m, b2d),
 			a0.th, a0.tmi, a0.ts, a0.tms, a0.tus, a0.tns);
+		tdvalidsec(e2s);
+		if(e2s == big 8640000000000 && e2n != 0)
+			errthrow(E_RANGE, "instant out of range");
 		prog := 0.0;
-		if(e2 != e1)
-			prog = real (ns2 - e1) / real (e2 - e1);
+		diffr := real (b0.tsec - e1s) +
+			real (b0.tnsec - e1n) / 1000000000.0;
+		denr := real (e2s - e1s) +
+			real (e2n - e1n) / 1000000000.0;
+		if(denr != 0.0)
+			prog = diffr / denr;
 		val := real r1 + real s * prog * real inc;
 		rv := tdroundrealf(val, real inc, mode);
 		n := trealint(rv);
@@ -17652,6 +17853,11 @@ tddiffzdtz(a0: ref JsRead->Obj, b0: ref JsRead->Obj,
 			r.y = big sy1; r.mo = big sm1;
 			r.w = big sw1; r.d = big sd1;
 		}
+		if(largest == "year" && (r.mo >= big 12 ||
+		   r.mo <= -big 12)){
+			r.y = r.y + r.mo / big 12;
+			r.mo = r.mo % big 12;
+		}
 	}else{
 		y := int dr.y; mo := int dr.mo;
 		w := int dr.w; dd := int dr.d;
@@ -17665,11 +17871,28 @@ tddiffzdtz(a0: ref JsRead->Obj, b0: ref JsRead->Obj,
 		span := ens - ins;
 		rt := tdroundto(rem, tdunitns(smallest) * big inc, mode);
 		beyond := rt - span;
+		carried := 0;
 		if((s > 0 && beyond >= big 0) ||
 		   (s < 0 && beyond <= big 0)){
 			dd = dd + s;
 			rt = tdroundto(beyond, tdunitns(smallest) * big inc,
 				mode);
+			carried = 1;
+		}
+		if(carried != 0){
+			(fy9, fm9, fd9) := civilfrom(baseday + s);
+			pa := tdnew(TD_PDATE);
+			pa.ty = a0.ty; pa.tm = a0.tm; pa.td = a0.td;
+			pa.boxed = cal;
+			pb2 := tdnew(TD_PDATE);
+			pb2.ty = fy9; pb2.tm = fm9; pb2.td = fd9;
+			pb2.boxed = cal;
+			dv9 := tddate_until(pa, pb2, largest);
+			dd9 := tdreaddur(dv9);
+			y = int dd9.y;
+			mo = int dd9.mo;
+			w = int dd9.w;
+			dd = int dd9.d;
 		}
 		r.y = big y; r.mo = big mo; r.w = big w; r.d = big dd;
 		sg := 1;
@@ -17860,6 +18083,32 @@ tddiffzdtns(a: ref JsRead->Obj, b: ref JsRead->Obj,
 {
 	en1 := a.tsec * big 1000000000 + big a.tnsec;
 	en2 := b.tsec * big 1000000000 + big b.tnsec;
+	ov := a.tsec > big 9000000000 || a.tsec < big -9000000000 ||
+		b.tsec > big 9000000000 || b.tsec < big -9000000000;
+	if(ov || (smallest == "nanosecond" && inc == 1)){
+		dsec := b.tsec - a.tsec;
+		dn := b.tnsec - a.tnsec;
+		q := tfloorb(big dn, big 1000000000);
+		dsec = dsec + q;
+		dn = dn - int q * 1000000000;
+		if(smallest == "nanosecond" && inc == 1){
+			r := tdmkdursec(dsec, dn, tdunitrank(largest),
+				tdunitrank(smallest));
+			return tdmkdur(r);
+		}
+		unit := tdunitns(smallest) * big inc;
+		if(unit >= big 1000000000){
+			rs := tdroundsecs(dsec, dn, unit / big 1000000000,
+				mode);
+			r := tdmkdursec(rs, 0, tdunitrank(largest),
+				tdunitrank(smallest));
+			return tdmkdur(r);
+		}
+		(rs, rn) := tdroundsdiff(dsec, dn, unit, mode);
+		r := tdmkdursec(rs, rn, tdunitrank(largest),
+			tdunitrank(smallest));
+		return tdmkdur(r);
+	}
 	tot := en2 - en1;
 	tot = tdroundto(tot, tdunitns(smallest) * big inc, mode);
 	return tdmkdur(tdmkdurns(tot, tdunitrank(largest),
@@ -18775,12 +19024,259 @@ wb2real(g: ref JsRead->Big): real
 	return strnum(wbstr(g));
 }
 
+tdwbdec2real(nw0: ref JsRead->Big, scaleExp: int): real
+{
+	nw := nw0;
+	dw := wbmk(0, big 1, big 0);
+	ke: int;
+	if(scaleExp >= 0){
+		for(ke = 0; ke < scaleExp; ke++)
+			nw = wbmulbig(nw, big 10);
+	}else{
+		for(ke = 0; ke < -scaleExp; ke++)
+			dw = wbmulbig(dw, big 10);
+	}
+	one := wbmk(0, big 1, big 0);
+	(qint, rem) := wbdivmod(nw, dw);
+	q: ref JsRead->Big;
+	E: int;
+	rounded := 0;
+	if(qint.limbs[0] == big 0 && qint.limbs[1] == big 0){
+		q = wbmk(0, big 0, big 0);
+		E = 0;
+		for(;;){
+			rem = wbmul2(rem);
+			E--;
+			if(wbcmpmag(rem, dw) >= 0){
+				rem = wbadd(rem, dw, 1);
+				q = one;
+				break;
+			}
+			if(E < -400)
+				return 0.0;
+		}
+		have := 1;
+		while(have < 53){
+			rem = wbmul2(rem);
+			q = wbmul2(q);
+			if(wbcmpmag(rem, dw) >= 0){
+				rem = wbadd(rem, dw, 1);
+				q = wbadd(q, one, 0);
+			}
+			have++;
+		}
+	}else{
+		L := wbbitlen(qint);
+		E = L - 1;
+		if(L <= 53){
+			q = qint;
+			have := L;
+			while(have < 53){
+				rem = wbmul2(rem);
+				q = wbmul2(q);
+				if(wbcmpmag(rem, dw) >= 0){
+					rem = wbadd(rem, dw, 1);
+					q = wbadd(q, one, 0);
+				}
+				have++;
+			}
+		}else{
+			sh := L - 53;
+			pow2 := wbshift(one, sh, 1);
+			dropped: ref JsRead->Big;
+			(q, dropped) = wbdivmod(qint, pow2);
+			lhs := wbmul2(wbadd(wbmul(dropped, dw),
+				rem, 0));
+			rhs := wbmul(pow2, dw);
+			cmp := wbcmpmag(lhs, rhs);
+			up := 0;
+			if(cmp > 0)
+				up = 1;
+			else if(cmp == 0)
+				up = (q.limbs[0] % big 2) != big 0;
+			if(up != 0)
+				q = wbadd(q, one, 0);
+			rounded = 1;
+		}
+	}
+	if(rounded == 0){
+		if(rem.limbs[0] != big 0 || rem.limbs[1] != big 0){
+			cmp := wbcmpmag(wbmul2(rem), dw);
+			up := 0;
+			if(cmp > 0)
+				up = 1;
+			else if(cmp == 0)
+				up = (q.limbs[0] % big 2) != big 0;
+			if(up != 0)
+				q = wbadd(q, one, 0);
+		}
+	}
+	scale := E - 52;
+	if(wbbitlen(q) > 53){
+		q = wbdiv2(q);
+		scale++;
+	}
+	xv := real wbtrunc(q);
+	if(mt != nil)
+		return mt->scalbn(xv, scale);
+	if(scale >= 0)
+		for(ke = 0; ke < scale; ke++)
+			xv = xv * 2.0;
+	else
+		for(ke = 0; ke < -scale; ke++)
+			xv = xv / 2.0;
+	return xv;
+}
+
+wbbitlen(g: ref JsRead->Big): int
+{
+	if(g.limbs[0] == big 0 && g.limbs[1] == big 0)
+		return 0;
+	w := wbwords(wbmk(0, g.limbs[0], g.limbs[1]));
+	for(i := WBW - 1; i >= 0; i--){
+		if(w[i] == big 0)
+			continue;
+		v := w[i];
+		nb := 0;
+		while(v > big 0){
+			v = v / big 2;
+			nb++;
+		}
+		return i * 32 + nb;
+	}
+	return 0;
+}
+
 wbtrunc(g: ref JsRead->Big): big
 {
 	lo := g.limbs[0];
 	if(g.neg == 0)
 		return lo;
 	return -lo;
+}
+
+wbroundto(g: ref JsRead->Big, unit: ref JsRead->Big,
+          mode: string): ref JsRead->Big
+{
+	mag := wbmk(0, g.limbs[0], g.limbs[1]);
+	(q, r) := wbdivmod(mag, unit);
+	if(r.limbs[0] == big 0 && r.limbs[1] == big 0)
+		return g;
+	r2 := wbmul2(r);
+	cmp := wbcmpmag(r2, unit);
+	neg := g.neg != 0;
+	up := 0;
+	if(mode == "ceil")
+		up = !neg;
+	else if(mode == "floor")
+		up = neg;
+	else if(mode == "trunc")
+		up = 0;
+	else if(mode == "expand")
+		up = 1;
+	else if(mode == "halfCeil"){
+		if(cmp > 0)
+			up = 1;
+		else if(cmp == 0)
+			up = !neg;
+	}else if(mode == "halfFloor"){
+		if(cmp > 0)
+			up = 1;
+		else if(cmp == 0)
+			up = neg;
+	}else if(mode == "halfTrunc")
+		up = cmp > 0;
+	else if(mode == "halfEven"){
+		if(cmp > 0)
+			up = 1;
+		else if(cmp == 0)
+			up = (q.limbs[0] % big 2) != big 0;
+	}else
+		up = cmp >= 0;
+	if(up != 0)
+		q = wbadd(q, wbmk(0, big 1, big 0), 0);
+	res := wbmul(q, unit);
+	if(neg && (res.limbs[0] != big 0 ||
+	   res.limbs[1] != big 0))
+		res.neg = 1;
+	return res;
+}
+
+tdwbdur(g: ref JsRead->Big, lr: int, sr: int): ref Dur
+{
+	r := ref Dur;
+	if(g.limbs[0] == big 0 && g.limbs[1] == big 0)
+		return r;
+	if(lr >= 4){
+		(sec, nsec) := wb2ep(g);
+		return tdmkdursec(sec, nsec, lr, sr);
+	}
+	neg := g.neg != 0;
+	ag := wbmk(0, g.limbs[0], g.limbs[1]);
+	if(lr == 3){
+		mq := wbdivsmall(ag, big 1000000);
+		limw := wbmulbig(wbfrombig(big 9007199254740992),
+			big 1000);
+		midw := wbadd(limw, wbfrombig(big 512), 1);
+		if(wbcmpmag(mq, midw) >= 0)
+			errthrow(E_RANGE, "duration field out of range");
+		rem := wbadd(ag, wbmulbig(mq, big 1000000), 1);
+		remb := wbtrunc(rem);
+		rm := wb2real(mq);
+		lim := 9007199254740992.0 * 1000.0;
+		if(rm >= lim)
+			errthrow(E_RANGE, "duration field out of range");
+		mb := real2big(rm);
+		if(neg) mb = -mb;
+		r.ms = mb;
+		if(sr <= 2){
+			usv := remb / big 1000;
+			ub := real2big(real usv);
+			if(neg) ub = -ub;
+			r.us = ub;
+		}
+		if(sr <= 1){
+			nb := remb % big 1000;
+			if(neg) nb = -nb;
+			r.ns = nb;
+		}
+		return r;
+	}
+	if(lr == 2){
+		uq := wbdivsmall(ag, big 1000);
+		limw := wbmulbig(wbfrombig(big 9007199254740992),
+			big 1000000);
+		midw := wbadd(limw, wbfrombig(big 524288), 1);
+		if(wbcmpmag(uq, midw) >= 0)
+			errthrow(E_RANGE, "duration field out of range");
+		rem := wbadd(ag, wbmulbig(uq, big 1000), 1);
+		remb := wbtrunc(rem);
+		ru := wb2real(uq);
+		lim := 9007199254740992.0 * 1000000.0;
+		if(ru >= lim)
+			errthrow(E_RANGE, "duration field out of range");
+		ub := real2big(ru);
+		if(neg) ub = -ub;
+		r.us = ub;
+		if(sr <= 1){
+			if(neg) remb = -remb;
+			r.ns = remb;
+		}
+		return r;
+	}
+	limw := wbfromep(big 9007199254740992, 0);
+	midw := wbadd(limw, wbfrombig(big 536870912), 1);
+	if(wbcmpmag(ag, midw) >= 0)
+		errthrow(E_RANGE, "duration field out of range");
+	rn := wb2real(g);
+	lim := 9007199254740992.0 * 1000000000.0;
+	arn := rn;
+	if(arn < 0.0)
+		arn = -arn;
+	if(arn >= lim)
+		errthrow(E_RANGE, "duration field out of range");
+	r.ns = real2big(rn);
+	return r;
 }
 
 tdmkep(days: int, h: int, mi: int, se: int, ms: int, us: int,
@@ -19165,6 +19661,180 @@ tdpdtaddobj(o: ref JsRead->Obj, r: ref Dur, sg: int): ref JsRead->Obj
 tdaddpdt(o: ref JsRead->Obj, r: ref Dur, sg: int): ref JsRead->Obj
 {
 	return tdpdtaddobj(o, r, sg);
+}
+
+tddurroundplain(r: ref Dur, rl: string, rsmall: string,
+                rinc: int, rmode: string): JsRead->V
+{
+	g := tddurwide(r);
+	un := tdunitns(rsmall);
+	unit := wbmulbig(wbfrombig(un), big rinc);
+	gr := wbroundto(g, unit, rmode);
+	lim := wbfromep(big 9007199254740992, 0);
+	if(wbcmpmag(gr, lim) >= 0)
+		errthrow(E_RANGE, "duration out of range");
+	lr := tdunitrank(rl);
+	sr := tdunitrank(rsmall);
+	ag := wbmk(0, gr.limbs[0], gr.limbs[1]);
+	if(lr == 1){
+		midw := wbadd(lim, wbfrombig(big 536870912), 1);
+		if(wbcmpmag(ag, midw) >= 0)
+			errthrow(E_RANGE, "duration field out of range");
+	}else if(lr == 2){
+		uq := wbdivsmall(ag, big 1000);
+		limw := wbmulbig(wbfrombig(big 9007199254740992),
+			big 1000000);
+		midw := wbadd(limw, wbfrombig(big 524288), 1);
+		if(wbcmpmag(uq, midw) >= 0)
+			errthrow(E_RANGE, "duration field out of range");
+	}else if(lr == 3){
+		mq := wbdivsmall(ag, big 1000000);
+		limw := wbmulbig(wbfrombig(big 9007199254740992),
+			big 1000);
+		midw := wbadd(limw, wbfrombig(big 512), 1);
+		if(wbcmpmag(mq, midw) >= 0)
+			errthrow(E_RANGE, "duration field out of range");
+	}
+	if(lr == 2){
+		th := wbmulbig(wbfrombig(big 9000000000000000000),
+			big 1000);
+		if(wbcmpmag(gr, th) > 0){
+			ro := ref Dur;
+			ro.ovf = 1;
+			ro.wn = gr;
+			ro.rank = 5;
+			return tdmkdur(ro);
+		}
+	}
+	if(lr == 1){
+		th := wbfrombig(big 9000000000000000000);
+		if(wbcmpmag(gr, th) > 0){
+			ro := ref Dur;
+			ro.ovf = 1;
+			ro.wn = gr;
+			ro.rank = 6;
+			return tdmkdur(ro);
+		}
+	}
+	return tdmkdur(tdwbdur(gr, lr, sr));
+}
+
+tddurtimewide(r: ref Dur): ref JsRead->Big
+{
+	if(r.ovf != 0 && r.wn != nil)
+		return r.wn;
+	g := wbmulbig(wbfrombig(r.h), big 3600000000000);
+	g = wbadd(g, wbmulbig(wbfrombig(r.mi),
+		big 60000000000), 0);
+	g = wbadd(g, wbmulbig(wbfrombig(r.s),
+		big 1000000000), 0);
+	g = wbadd(g, wbmulbig(wbfrombig(r.ms),
+		big 1000000), 0);
+	g = wbadd(g, wbmulbig(wbfrombig(r.us),
+		big 1000), 0);
+	g = wbadd(g, wbfrombig(r.ns), 0);
+	return g;
+}
+
+tdzdtadd(o: ref JsRead->Obj, r: ref Dur, sg: int): JsRead->V
+{
+	cal := tdcalv(o);
+	mpy := 12;
+	if(tdcalreal(cal) == 1)
+		mpy = tdcalmonths(cal);
+	monthsb := big sg * (r.y * big mpy + r.mo);
+	if(monthsb > big 10000000 || monthsb < big -10000000)
+		errthrow(E_RANGE, "date out of range");
+	months := int monthsb;
+	ny: int;
+	nm: int;
+	nd: int;
+	if(tdcalreal(cal) == 1){
+		(cy, cm, cd) := tdi2c(cal, o.ty, o.tm, o.td);
+		(cny, cnm, cnd) := tdcaladdup(cal, cy, cm, cd,
+			sg * int r.y, sg * int r.mo);
+		(ny, nm, nd) = tdc2i(cal, cny, cnm, cnd);
+	}else{
+		(ny, nm, nd) = tdaddmonths(o.ty, o.tm, o.td, months);
+	}
+	if(!tdvalidiso(ny, nm, nd))
+		errthrow(E_RANGE, "date out of range");
+	day0b := big daysfrom(ny, nm, nd) +
+		big sg * (r.w * big 7 + r.d);
+	if(day0b > big 2147483000 || day0b < big -2147483000)
+		errthrow(E_RANGE, "date out of range");
+	day0 := int day0b;
+	(lseca, lnseca) := tdmkep(day0, o.th, o.tmi, o.ts,
+		o.tms, o.tus, o.tns, 0);
+	(asec, aoff) := tzutc(o.tstr, lseca);
+	ansec := lnseca;
+	dn := tddurtimewide(r);
+	lt := wbfromep(asec, ansec);
+	if(sg < 0)
+		lt = wbadd(lt, dn, 1);
+	else
+		lt = wbadd(lt, dn, 0);
+	(nsec2, nnsec2) := wb2ep(lt);
+	tdvalidsec(nsec2);
+	if(nsec2 == big 8640000000000 && nnsec2 != 0)
+		errthrow(E_RANGE, "instant out of range");
+	azv := tdzdt_new(nsec2, nnsec2, o.tstr);
+	azv.o.boxed = cal;
+	return azv;
+}
+
+tdzdtrnd(o: ref JsRead->Obj, unit: string, inc: int,
+         mode: string): JsRead->V
+{
+	daylen := big 86400000000000;
+	da := daysfrom(o.ty, o.tm, o.td);
+	if(unit == "day"){
+		s0 := tzstartofday(o.tstr, da);
+		s1 := tzstartofday(o.tstr, da + 1);
+		dlen := (s1 - s0) * big 1000000000;
+		rel := (o.tsec - s0) * big 1000000000 + big o.tnsec;
+		rr := tdroundtoap(rel, dlen, mode);
+		esec := s0 + rr / big 1000000000;
+		ens := int (rr % big 1000000000);
+		tdvalidsec(esec);
+		if(esec == big 8640000000000 && ens != 0)
+			errthrow(E_RANGE, "instant out of range");
+		zv := tdzdt_new(esec, ens, o.tstr);
+		zv.o.boxed = tdcalv(o);
+		return zv;
+	}
+	step := tdunitns(unit) * big inc;
+	tod := big (o.th * 3600 + o.tmi * 60 + o.ts) * big 1000000000 +
+		big (o.tms * 1000000 + o.tus * 1000 + o.tns);
+	nt := tdroundto(tod, step, mode);
+	if(nt >= daylen){
+		da += int (nt / daylen);
+		nt = nt - big (int (nt / daylen)) * daylen;
+	}else if(nt < big 0){
+		q := tfloorb(nt, daylen);
+		da += int q;
+		nt = nt - q * daylen;
+	}
+	(fy, fm, fd) := civilfrom(da);
+	h := int (nt / big 3600000000000);
+	nt = nt - big h * big 3600000000000;
+	mi := int (nt / big 60000000000);
+	nt = nt - big mi * big 60000000000;
+	se := int (nt / big 1000000000);
+	frac := int (nt - big se * big 1000000000);
+	ms := frac / 1000000;
+	us := frac / 1000 % 1000;
+	ns := frac % 1000;
+	if(!tdvalidpdt(fy, fm, fd, h, mi, se, ms, us, ns))
+		errthrow(E_RANGE, "rounded datetime out of range");
+	(lsec, lnsec) := tdmkep(da, h, mi, se, ms, us, ns, 0);
+	(esec, eoff) := tzutcdis(o.tstr, lsec, "compatible");
+	tdvalidsec(esec);
+	if(esec == big 8640000000000 && lnsec != 0)
+		errthrow(E_RANGE, "instant out of range");
+	zv := tdzdt_new(esec, lnsec, o.tstr);
+	zv.o.boxed = tdcalv(o);
+	return zv;
 }
 
 tdpdtrnd(o: ref JsRead->Obj, unit: string, inc: int,
@@ -19569,6 +20239,14 @@ tzutc(z: string, l: big): (big, int)
 	if(o1 <= o2)
 		return (c1, o1);
 	return (c2, o2);
+}
+
+tzstartofday(zone: string, day: int): big
+{
+	lsec := big day * big 86400;
+	(esec, eoff) := tzutc(zone, lsec);
+	tdvalidsec(esec);
+	return esec;
 }
 
 # epoch for a local time in zone z under a disambiguation option (21.4.3)
@@ -20029,6 +20707,189 @@ tdzdtbag(x: JsRead->V, opts: JsRead->V):
 		o.ty = zy9; o.tm = zm9; o.td = zd9;
 	}
 	return (o, zone, offstr, hasoff);
+}
+
+tdoffstr(v: JsRead->V): string
+{
+	if(v.tag == JsRead->VSTR)
+		return v.s;
+	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_SYMBOL)
+		typethrow("offset cannot convert to a string");
+	if(v.tag == JsRead->VOBJ || v.tag == JsRead->VFUNC ||
+	   v.tag == VNATIVE){
+		p := toprim(curg, currr, v, "string");
+		if(p.tag != JsRead->VSTR)
+			typethrow("offset must be a string");
+		return p.s;
+	}
+	typethrow("offset must be a string");
+	return "";
+}
+
+tdzdtwithiso(o: ref JsRead->Obj, xv: JsRead->V, opts: JsRead->V): JsRead->V
+{
+	if(xv.tag != JsRead->VOBJ || xv.o.nkind == OK_SYMBOL ||
+	   xv.o.nkind == OK_LIST)
+		typethrow("with requires an object");
+	if(xv.o.nkind == OK_PLAIN && xv.o.cls >= TD_PDATE &&
+	   xv.o.cls <= TD_ZDT)
+		typethrow("with does not accept a Temporal object");
+	if(getprop(xv, "calendar").tag != JsRead->VUNDEF ||
+	   getprop(xv, "timeZone").tag != JsRead->VUNDEF)
+		typethrow("calendar and timeZone are not allowed");
+	anyz := 0;
+	day := o.td;
+	hour := o.th;
+	us := o.tus;
+	ms := o.tms;
+	mi := o.tmi;
+	month := o.tm;
+	hasmonth := 0;
+	mcstr := "";
+	hasmc := 0;
+	ns := o.tns;
+	offstr := "";
+	hasoff := 0;
+	sec := o.ts;
+	y := o.ty;
+	hasyear := 0;
+	v := getprop(xv, "day");
+	if(v.tag != JsRead->VUNDEF){
+		anyz = 1;
+		day = tdint(v);
+		if(day < 1)
+			errthrow(E_RANGE, "invalid day");
+	}
+	v = getprop(xv, "hour");
+	if(v.tag != JsRead->VUNDEF){
+		anyz = 1;
+		hour = tdint(v);
+	}
+	v = getprop(xv, "microsecond");
+	if(v.tag != JsRead->VUNDEF){
+		anyz = 1;
+		us = tdint(v);
+	}
+	v = getprop(xv, "millisecond");
+	if(v.tag != JsRead->VUNDEF){
+		anyz = 1;
+		ms = tdint(v);
+	}
+	v = getprop(xv, "minute");
+	if(v.tag != JsRead->VUNDEF){
+		anyz = 1;
+		mi = tdint(v);
+	}
+	v = getprop(xv, "month");
+	if(v.tag != JsRead->VUNDEF){
+		anyz = 1;
+		month = tdint(v);
+		hasmonth = 1;
+		if(month < 1)
+			errthrow(E_RANGE, "invalid month");
+	}
+	v = getprop(xv, "monthCode");
+	if(v.tag != JsRead->VUNDEF){
+		anyz = 1;
+		mcstr = tdmcodestr(v);
+		hasmc = 1;
+	}
+	v = getprop(xv, "nanosecond");
+	if(v.tag != JsRead->VUNDEF){
+		anyz = 1;
+		ns = tdint(v);
+	}
+	v = getprop(xv, "offset");
+	if(v.tag != JsRead->VUNDEF){
+		anyz = 1;
+		offstr = tdoffstr(v);
+		hasoff = 1;
+	}
+	v = getprop(xv, "second");
+	if(v.tag != JsRead->VUNDEF){
+		anyz = 1;
+		sec = tdint(v);
+	}
+	v = getprop(xv, "year");
+	if(v.tag != JsRead->VUNDEF){
+		anyz = 1;
+		y = tdint(v);
+		hasyear = 1;
+	}
+	if(anyz == 0)
+		typethrow("object must contain at least one supported property");
+	tdobjopts(opts);
+	disamb := tdoptstr(opts, "disambiguation", "compatible");
+	ofsopt := tdoptstr(opts, "offset", "prefer");
+	ovf := tdoptstr(opts, "overflow", "constrain");
+	tdreject = 0;
+	if(ovf == "reject")
+		tdreject = 1;
+	if(hasmc != 0){
+		(mc, mcl) := tdmcodeparse(mcstr);
+		if(mc < 1 || mc > 12 || mcl != 0)
+			errthrow(E_RANGE, "invalid monthCode");
+		if(hasmonth != 0 && mc != month)
+			errthrow(E_RANGE, "month and monthCode conflict");
+		if(hasmonth == 0)
+			month = mc;
+	}
+	if(tdreject != 0){
+		if(y < -271821 || y > 275760 || month > 12 ||
+		   day > tddim(y, month) || hour > 23 || mi > 59 ||
+		   sec > 59 || ms > 999 || us > 999 || ns > 999 ||
+		   hour < 0 || mi < 0 || sec < 0 || ms < 0 ||
+		   us < 0 || ns < 0)
+			errthrow(E_RANGE, "invalid datetime");
+	}
+	if(hour < 0) hour = 0;
+	if(hour > 23) hour = 23;
+	if(mi < 0) mi = 0;
+	if(mi > 59) mi = 59;
+	if(sec < 0) sec = 0;
+	if(sec > 59) sec = 59;
+	if(ms < 0) ms = 0;
+	if(ms > 999) ms = 999;
+	if(us < 0) us = 0;
+	if(us > 999) us = 999;
+	if(ns < 0) ns = 0;
+	if(ns > 999) ns = 999;
+	(cy, cm, cd) := tdclampdate(y, month, day);
+	if(!tdvalid(cy, cm, cd))
+		errthrow(E_RANGE, "invalid date");
+	(lsecw, lnsecw) := tdmkep(daysfrom(cy, cm, cd),
+		hour, mi, sec, ms, us, ns, 0);
+	offsec := 0;
+	if(hasoff != 0){
+		(os, ook) := tdparse_offset(offstr);
+		if(ook == 0)
+			errthrow(E_RANGE, "invalid offset string");
+		offsec = os;
+	}
+	wsec: big;
+	wo: int;
+	wnsec := lnsecw;
+	if(hasoff != 0 && ofsopt == "use")
+		wsec = lsecw - big offsec;
+	else if(hasoff != 0 && (ofsopt == "prefer" ||
+	   ofsopt == "reject")){
+		(cand, coff) := tzutcdis(o.tstr, lsecw, disamb);
+		if(tzoffsetat(o.tstr, cand) == offsec)
+			wsec = cand;
+		else if(ofsopt == "reject")
+			errthrow(E_RANGE,
+				"offset does not match time zone");
+		else
+			wsec = cand;
+	}else{
+		(wsec, wo) = tzutcdis(o.tstr, lsecw, disamb);
+	}
+	tdvalidsec(wsec);
+	if(wsec == big 8640000000000 && wnsec != 0)
+		errthrow(E_RANGE, "instant out of range");
+	zv := tdzdt_new(wsec, wnsec, o.tstr);
+	zv.o.boxed = tdcalv(o);
+	return zv;
 }
 
 tdintv(v: JsRead->V): int
@@ -20586,13 +21447,19 @@ tdzstrresolve(sx: string, zone: string, ofsopt: string, had: int,
 			wall = fsec0 + big offsec;
 		}
 	}
-	if(wall < -big 86400000000000 || wall > big 86400000000000)
+	if(wall <= -big 8640000086400 || wall >= big 8640000086400)
 		errthrow(E_RANGE,
 			"wall-clock time is outside the representable range");
 	if(had != 0 && zflag != 0)
 		return fsec0;
 	if(ofsopt == "use")
 		return fsec0;
+	if(ofsopt == "prefer" || ofsopt == "reject"){
+		ld := tfloorb(wall, big 86400);
+		if(ld < big -100000000 || ld > big 100000000)
+			errthrow(E_RANGE,
+			    "wall-clock date is outside the representable range");
+	}
 	(fz, foff) := tzfixed(zone);
 	if(fz != 0){
 		if(had == 0){
@@ -20651,15 +21518,77 @@ tdrelparse(rel: JsRead->V): ref JsRead->Obj
 			d.boxed = tdcalv(rel.o);
 			return d;
 		}
+		tmp := ref JsRead->Obj;
+		tmp.nkind = OK_PLAIN;
+		calv := getprop(rel, "calendar");
+		tdcheckcal(calv);
+		cal0 := "";
+		if(calv.tag == JsRead->VSTR){
+			cal0 = tdcalcanon(calv.s);
+			if(cal0 == "")
+				errthrow(E_RANGE, "invalid calendar");
+			setplain(tmp, "calendar", mkstr(cal0));
+		}else if(calv.tag == JsRead->VOBJ){
+			cal0 = tdcalv(calv.o);
+			if(cal0 == "")
+				errthrow(E_RANGE, "invalid calendar");
+			setplain(tmp, "calendar", mkstr(cal0));
+		}
+		flds := array[] of {"day", "hour", "microsecond",
+			"millisecond", "minute", "month", "monthCode",
+			"nanosecond", "offset", "second", "timeZone",
+			"year"};
+		for(fi := 0; fi < len flds; fi++){
+			fv := getprop(rel, flds[fi]);
+			if(fv.tag == JsRead->VUNDEF)
+				continue;
+			if(flds[fi] == "monthCode")
+				setplain(tmp, "monthCode",
+					mkstr(tdmcodestr(fv)));
+			else if(flds[fi] == "offset")
+				setplain(tmp, "offset",
+					mkstr(tdoffstr(fv)));
+			else if(flds[fi] == "timeZone"){
+				if(fv.tag == JsRead->VOBJ &&
+				   fv.o.cls == TD_ZDT)
+					setplain(tmp, "timeZone", fv);
+				else if(fv.tag == JsRead->VSTR)
+					setplain(tmp, "timeZone", fv);
+				else
+					typethrow(
+					   "timeZone must be a string");
+			}
+			else
+				setplain(tmp, flds[fi], mkint(tdint(fv)));
+		}
+		if(tdhascaleras(cal0) != 0){
+			ev2 := getprop(rel, "era");
+			if(ev2.tag != JsRead->VUNDEF)
+				setplain(tmp, "era", ev2);
+			eyv2 := getprop(rel, "eraYear");
+			if(eyv2.tag != JsRead->VUNDEF)
+				setplain(tmp, "eraYear", mkint(tdint(eyv2)));
+		}
+		tv := mkobj(tmp);
+		if(getprop(tv, "timeZone").tag != JsRead->VUNDEF)
+			return tdaszdt(tv, "UTC");
+		return tdaspdt(tv);
 	}
 	if(rel.tag == JsRead->VSTR){
 		sx := rel.s;
 		lb := -1;
-		for(i := 0; i < len sx; i++)
+		hast := 0;
+		for(i := 0; i < len sx; i++){
 			if(sx[i] == '['){
 				lb = i;
 				break;
 			}
+			if(sx[i] == 'T' || sx[i] == 't' ||
+			   sx[i] == ' ')
+				hast = 1;
+		}
+		if(lb < 0 && hast == 0)
+			return tdasdate(rel);
 		if(lb >= 0){
 			an := sx[lb+1:];
 			eq := 0;
@@ -20671,12 +21600,6 @@ tdrelparse(rel: JsRead->V): ref JsRead->Obj
 			if(eq == 0)
 				return tdaszdt(rel, "UTC");
 		}
-		return tdaspdt(rel);
-	}
-	if(rel.tag == JsRead->VOBJ){
-		zv := getprop(rel, "timeZone");
-		if(zv.tag != JsRead->VUNDEF)
-			return tdaszdt(rel, "UTC");
 		return tdaspdt(rel);
 	}
 	typethrow("invalid relativeTo");
@@ -20800,6 +21723,9 @@ tdaszdt(v: JsRead->V, zone0: string): ref JsRead->Obj
 			errthrow(E_RANGE, "timeZone is required");
 		tdchecktz(mkstr(zone));
 		sec = tdzstrresolve(sx, zone, "reject", had, sec);
+		tdvalidsec(sec);
+		if(sec == big 8640000000000 && nsec != 0)
+			errthrow(E_RANGE, "instant out of range");
 		o := tdnew(TD_ZDT);
 		o.tsec = sec; o.tnsec = nsec;
 		o.tstr = zone;
@@ -32732,6 +33658,12 @@ dynrootish(f: ref Frame): int
 {
 	if(f == nil || f.f == rootfunc)
 		return 1;
+	for(q := f; q != nil; q = q.evalup){
+		if(q.f == rootfunc)
+			return 1;
+		if(q.f == nil || (q.f.flags & (1 << 7)) == 0)
+			break;
+	}
 	return 0;
 }
 
@@ -34237,11 +35169,13 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			throwval = mkerr(E_SYNTAX, perr);
 			raise "js: throw";
 		}
-		src := "(function* anonymous(" + ptxt + "\n) {\n" + btxt + "\n})";
+		src := "(function*(" + ptxt + "\n){\n" + btxt + "\n})";
 		rv := doeval(g, rr, src, 0, mkundef());
 		if(rv.tag != JsRead->VFUNC)
 			typethrow("GeneratorFunction did not return a function");
 		rv.f.name = "anonymous";
+		rv.f.source = "function* anonymous(" + ptxt +
+			"\n) {\n" + btxt + "\n}";
 		rv.f.flags = rv.f.flags | (1 << 4);
 		fnsubproto(rv);
 		return rv;
@@ -34264,11 +35198,13 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			throwval = mkerr(E_SYNTAX, perr);
 			raise "js: throw";
 		}
-		src := "(async function anonymous(" + ptxt + "\n) {\n" + btxt + "\n})";
+		src := "(async function(" + ptxt + "\n){\n" + btxt + "\n})";
 		rv := doeval(g, rr, src, 0, mkundef());
 		if(rv.tag != JsRead->VFUNC)
 			typethrow("AsyncFunction did not return a function");
 		rv.f.name = "anonymous";
+		rv.f.source = "async function anonymous(" + ptxt +
+			"\n) {\n" + btxt + "\n}";
 		rv.f.flags = rv.f.flags | (1 << 5);
 		fnsubproto(rv);
 		return rv;
@@ -34291,11 +35227,13 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			throwval = mkerr(E_SYNTAX, perr);
 			raise "js: throw";
 		}
-		src := "(async function* anonymous(" + ptxt + "\n) {\n" + btxt + "\n})";
+		src := "(async function*(" + ptxt + "\n){\n" + btxt + "\n})";
 		rv := doeval(g, rr, src, 0, mkundef());
 		if(rv.tag != JsRead->VFUNC)
 			typethrow("AsyncGeneratorFunction did not return a function");
 		rv.f.name = "anonymous";
+		rv.f.source = "async function* anonymous(" + ptxt +
+			"\n) {\n" + btxt + "\n}";
 		rv.f.flags = rv.f.flags | (1 << 4) | (1 << 5);
 		fnsubproto(rv);
 		return rv;
@@ -34318,11 +35256,13 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			throwval = mkerr(E_SYNTAX, perr);
 			raise "js: throw";
 		}
-		src := "(function anonymous(" + ptxt + "\n) {\n" + btxt + "\n})";
+		src := "(function(" + ptxt + "\n){\n" + btxt + "\n})";
 		rvf := doeval(g, rr, src, 0, mkundef());
 		if(rvf.tag != JsRead->VFUNC)
 			typethrow("Function did not return a function");
 		rvf.f.name = "anonymous";
+		rvf.f.source = "function anonymous(" + ptxt +
+			"\n) {\n" + btxt + "\n}";
 		fnsubproto(rvf);
 		return rvf;
 	}
@@ -35166,12 +36106,21 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(!constructing)
 				typethrow("Temporal.ZonedDateTime is not a function");
 			sptd := subproto();
-			x := argat(argv, 0);
-			if(x.tag != JsRead->VBIG)
-				typethrow("epochNanoseconds must be a BigInt");
-			z := tdtzid(argat(argv, 1));
+			x := tdtobig(argat(argv, 0));
+			tzv := argat(argv, 1);
+			if(tzv.tag != JsRead->VSTR)
+				typethrow("time zone must be a string");
+			if(tzv.s != "" && tzv.s[0] != '+' && tzv.s[0] != '-'){
+				for(tzi := 0; tzi < len tzv.s; tzi++)
+					if(tzv.s[tzi] == '[' || tzv.s[tzi] == ':')
+						errthrow(E_RANGE,
+						    "invalid time zone");
+			}
+			z := tdtzid(tzv);
 			(csec, cnsec) := v2ep(x);
 			tdvalidsec(csec);
+			if(csec == big 8640000000000 && cnsec != 0)
+				errthrow(E_RANGE, "instant out of range");
 			zv2 := tdzdt_new(csec, cnsec, z);
 			cv2 := argat(argv, 2);
 			if(cv2.tag != JsRead->VUNDEF){
@@ -35280,6 +36229,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					fsec = lsecf;
 				}
 				tdvalidsec(fsec);
+				if(fsec == big 8640000000000 && fnsec != 0)
+					errthrow(E_RANGE, "instant out of range");
 				zv0 := tdzdt_new(fsec, fnsec, zone);
 				ccz := tdcalinput(x);
 				if(ccz != "")
@@ -35330,46 +36281,14 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			sg := 1;
 			if(id == N_TD_ZDT_SUB)
 				sg = -1;
-			o := recv.o;
-			calza := tdcalv(o);
-			mpyz := 12;
-			if(tdcalreal(calza) == 1)
-				mpyz = tdcalmonths(calza);
-			months := sg * int (r.y * big mpyz + r.mo);
-			ny: int;
-			nm: int;
-			nd: int;
-			if(tdcalreal(calza) == 1){
-				(cyz, cmz, cdz) := tdi2c(calza, o.ty, o.tm, o.td);
-				(cnyz, cnmz, cndz) := tdcaladdup(calza, cyz, cmz, cdz,
-					sg * int r.y, sg * int r.mo);
-				(ny, nm, nd) = tdc2i(calza, cnyz, cnmz, cndz);
-			}else{
-				(ny, nm, nd) = tdaddmonths(o.ty, o.tm, o.td, months);
-			}
-			if(!tdvalidiso(ny, nm, nd))
-				errthrow(E_RANGE, "date out of range");
-			day0 := daysfrom(ny, nm, nd) + sg * int (r.w * big 7 + r.d);
-			(lseca, lnseca) := tdmkep(day0, o.th, o.tmi, o.ts,
-				o.tms, o.tus, o.tns, 0);
-			(asec, aoff) := tzutc(o.tstr, lseca);
-			ansec := lnseca;
-			timns := (r.h * big 3600 + r.mi * big 60 + r.s) * big 1000000000 +
-				r.ms * big 1000000 + r.us * big 1000 + r.ns;
-			(dsec, dnsec) := tdbig2ep(timns * big sg);
-			nsec2 := ansec + dnsec;
-			q2 := tfloorb(big nsec2, big 1000000000);
-			asec = asec + dsec + q2;
-			nsec2 = nsec2 - int q2 * 1000000000;
-			tdvalidsec(asec);
-			tzchecklocal(o.tstr, asec);
-			azv := tdzdt_new(asec, nsec2, o.tstr);
-			azv.o.boxed = tdcalv(o);
-			return azv;
+			return tdzdtadd(recv.o, r, sg);
 		}
 		if(id == N_TD_ZDT_WITH){
 			if(recv.tag != JsRead->VOBJ || recv.o.cls != TD_ZDT)
 				typethrow("not a ZonedDateTime");
+			if(tdcalv(recv.o) == "iso8601")
+				return tdzdtwithiso(recv.o, argat(argv, 0),
+					argat(argv, 1));
 			tdsetoverflow(argat(argv, 1));
 			tdoptstr(argat(argv, 1), "disambiguation", "compatible");
 			tdoptstr(argat(argv, 1), "offset", "reject");
@@ -35537,6 +36456,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				errthrow(E_RANGE, "invalid unit");
 			if(tdunitrank(zsmallest) > tdunitrank(zlargest))
 				errthrow(E_RANGE, "invalid unit");
+			zinc = tdcheckinc(zinc, zsmallest);
 			if(tdunitrank(zlargest) >= 7){
 				# calendar-unit differences use zone-aware boundaries
 				if(id == N_TD_ZDT_SINCE)
@@ -36715,39 +37635,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(zrsmall == "day" &&
 			   (zrinc >= 24 || 24 % zrinc != 0))
 				errthrow(E_RANGE, "invalid roundingIncrement");
-			zunit := tdunitns(zrsmall) * big zrinc;
-			zsec := recv.o.tsec;
-			zns := recv.o.tnsec;
-			if(zrsmall == "day" && zrinc == 1 &&
-			   zsec < big 9000000000 && zsec > -big 9000000000){
-				# a day in a zone is 23, 24 or 25 hours long
-				zd0 := daysfrom(recv.o.ty, recv.o.tm, recv.o.td);
-				(zs0, zo0) := tzutc(recv.o.tstr,
-					big zd0 * big 86400);
-				(zs1, zo1) := tzutc(recv.o.tstr,
-					big (zd0 + 1) * big 86400);
-				zdlen := (zs1 - zs0) * big 1000000000;
-				if(zdlen > big 0){
-					zrel := (zsec - zs0) * big 1000000000 +
-						big zns;
-					zrr := tdroundtoap(zrel, zdlen, zrmode);
-					zsec = zs0 + zrr / big 1000000000;
-					zns = int (zrr % big 1000000000);
-				}
-			}else if(zunit >= big 1000000000){
-				zsec = tdroundsecsap(zsec, zns, zunit / big 1000000000, zrmode);
-				zns = 0;
-			}else{
-				zns = int tdroundtoap(big zns, zunit, zrmode);
-				if(zns >= 1000000000){
-					zsec = zsec + big 1;
-					zns = zns - 1000000000;
-				}
-			}
-			tdvalidsec(zsec);
-			rzv := tdzdt_new(zsec, zns, recv.o.tstr);
-			rzv.o.boxed = tdcalv(recv.o);
-			return rzv;
+			return tdzdtrnd(recv.o, zrsmall, zrinc, zrmode);
 		}
 		if(id == N_TD_DUR_TOTAL){
 			tdbrand(recv, "Duration");
@@ -36761,8 +37649,12 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			   dopts.o.nkind == OK_SYMBOL)
 				typethrow("options must be an object");
 			rel4x := mkundef();
-			if(dopts.tag == JsRead->VOBJ)
+			tdrelcur = nil;
+			if(dopts.tag == JsRead->VOBJ){
 				rel4x = getprop(dopts, "relativeTo");
+				if(rel4x.tag != JsRead->VUNDEF)
+					tdrelcur = tdrelparse(rel4x);
+			}
 			if(dopts.tag == JsRead->VSTR)
 				dunit = dopts.s;
 			else if(dopts.tag == JsRead->VOBJ){
@@ -36803,72 +37695,51 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				if(dunit == "day")
 					return mkreal(secr / 86400.0);
 			}
+			if(dr.y == big 0 && dr.mo == big 0 &&
+			   dr.w == big 0 && dr.d == big 0 &&
+			   dr.h == big 0 && dr.mi == big 0 &&
+			   dr.s == big 0 && dr.ms == big 0 &&
+			   dr.us == big 0 && dr.ns == big 0 &&
+			   (dr.ovf == 0 || dr.wn == nil ||
+			    (dr.wn.limbs[0] == big 0 &&
+			     dr.wn.limbs[1] == big 0))){
+				if(rel4x.tag != JsRead->VUNDEF &&
+				   tdrelcur != nil &&
+				   tdrelcur.cls == TD_ZDT &&
+				   tdunitrank(dunit) >= 7){
+					rdz := ref Dur;
+					if(dunit == "day")
+						rdz.d = big 1;
+					else if(dunit == "week")
+						rdz.w = big 1;
+					else if(dunit == "month")
+						rdz.mo = big 1;
+					else if(dunit == "year")
+						rdz.y = big 1;
+					tdzdtadd(tdrelcur, rdz, 1);
+				}
+				return mkreal(0.0);
+			}
+			if(rel4x.tag != JsRead->VUNDEF){
+				st4: ref JsRead->Obj;
+				st4 = tdrelcur;
+				if(st4 == nil)
+					st4 = tdrelparse(rel4x);
+				if(st4.cls != TD_ZDT){
+					d0 := daysfrom(st4.ty, st4.tm, st4.td);
+					if(d0 < -100000000 || d0 > 100000000)
+						errthrow(E_RANGE,
+						   "relativeTo is out of range");
+				}
+				tdreldurcheck(dr);
+				return mkreal(tdtotalrel(st4, dr, dunit));
+			}
 			if(dur >= 7 || dr.y != big 0 || dr.mo != big 0 || dr.w != big 0){
 				if(dur == 7 && dr.y == big 0 &&
 				   dr.mo == big 0 && dr.w == big 0)
 					return mkreal(tdtotunits(dr,
 						tdunitns(dunit)));
-				rel4 := rel4x;
-				if(rel4.tag == JsRead->VUNDEF)
-					errthrow(E_RANGE, "relativeTo is required");
-				if(rel4.tag == JsRead->VOBJ)
-					tdchecktz(getprop(rel4, "timeZone"));
-				st4 := tdrelparse(rel4);
-				tdreldurcheck(dr);
-				en4 := tdaddpdt(st4, dr, 1);
-				daylen4 := big 86400000000000;
-				if(dunit == "week" || dunit == "day"){
-					# include the time part of the duration
-					en5 := en4;
-					base := big (daysfrom(en5.ty, en5.tm, en5.td) -
-						daysfrom(st4.ty, st4.tm, st4.td)) * daylen4 +
-						big ((en5.th * 3600 + en5.tmi * 60 + en5.ts) -
-						   (st4.th * 3600 + st4.tmi * 60 + st4.ts)) * big 1000000000 +
-						big ((en5.tms * 1000000 + en5.tus * 1000 + en5.tns) -
-						   (st4.tms * 1000000 + st4.tus * 1000 + st4.tns));
-					if(dunit == "day")
-						return mkreal(real base / real daylen4);
-					return mkreal(real base / real (big 7 * daylen4));
-				}
-				dd5 := tddiffdt(st4, en4, dunit, "nanosecond", 1, "trunc");
-				drr := tdreaddur(dd5);
-				whole := 0;
-				if(dunit == "year")
-					whole = int drr.y;
-				else
-					whole = int (drr.y * big 12 + drr.mo);
-				mid4 := st4;
-				r5 := ref Dur;
-				if(dunit == "year")
-					r5.y = big whole;
-				else
-					r5.mo = big whole;
-				mid5 := tdaddpdt(st4, r5, 1);
-				# remainder in ns from mid5 to en4
-				rem4 := big (daysfrom(en4.ty, en4.tm, en4.td) -
-					daysfrom(mid5.ty, mid5.tm, mid5.td)) * daylen4 +
-					big ((en4.th * 3600 + en4.tmi * 60 + en4.ts) -
-					   (mid5.th * 3600 + mid5.tmi * 60 + mid5.ts)) * big 1000000000 +
-					big ((en4.tms * 1000000 + en4.tus * 1000 + en4.tns) -
-					   (mid5.tms * 1000000 + mid5.tus * 1000 + mid5.tns));
-				unitlen: big;
-				ucal := tdcalv(mid5);
-				uy0 := mid5.ty; um0 := mid5.tm; ud0 := mid5.td;
-				if(tdcalreal(ucal) == 1)
-					(uy0, um0, ud0) = tdi2c(ucal,
-						uy0, um0, ud0);
-				ycnt := 0;
-				mcnt := 0;
-				if(dunit == "year")
-					ycnt = 1;
-				else
-					mcnt = 1;
-				(ny5, nm5, nd5) := tdcaladdiso0(ucal,
-					uy0, um0, ud0, ycnt, mcnt);
-				unitlen = big (daysfrom(ny5, nm5, nd5) -
-					daysfrom(mid5.ty, mid5.tm,
-					mid5.td)) * daylen4;
-				return mkreal(real whole + real rem4 / real unitlen);
+				errthrow(E_RANGE, "relativeTo is required");
 			}
 			return mkreal(tdtotunits(dr, tdunitns(dunit)));
 		}
@@ -36892,17 +37763,11 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			# options are read in alphabetical order
 			rlarg0 := tdnormunit(tdoptstr(ropts2, "largestUnit", ""));
 			relv := mkundef();
-			if(ropts2.tag == JsRead->VOBJ)
+			tdrelcur = nil;
+			if(ropts2.tag == JsRead->VOBJ){
 				relv = getprop(ropts2, "relativeTo");
-			# relativeTo is converted before the rounding options
-			if(relv.tag != JsRead->VUNDEF){
-				if(relv.tag == JsRead->VOBJ)
-					tdchecktz(getprop(relv, "timeZone"));
-				if(!(relv.tag == JsRead->VOBJ &&
-				   (relv.o.cls == TD_DATETIME ||
-				    relv.o.cls == TD_ZDT ||
-				    relv.o.cls == TD_PDATE)))
-					tdrelparse(relv);
+				if(relv.tag != JsRead->VUNDEF)
+					tdrelcur = tdrelparse(relv);
 			}
 			rinc := tdoptinc(ropts2);
 			rmode := tdoptstr(ropts2, "roundingMode", "halfExpand");
@@ -36935,45 +37800,63 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				errthrow(E_RANGE, "invalid largestUnit");
 			# a calendar smallest unit with an increment cannot balance
 			# through a larger calendar unit: largestUnit must be it
-			if(tdunitrank(rsmall) >= 8 && rinc != 1 && rl != rsmall)
+			if(tdunitrank(rsmall) >= 7 && rinc != 1 && rl != rsmall)
 				errthrow(E_RANGE,
 				  "largestUnit must equal smallestUnit for a calendar rounding increment");
 			rinc = tdcheckinc(rinc, rsmall);
-			if(r2.y != big 0 || r2.mo != big 0 || r2.w != big 0 ||
-			   rsr >= 8 || rlr >= 8){
-				rel := relv;
-				if(rel.tag == JsRead->VUNDEF)
-					errthrow(E_RANGE, "relativeTo is required");
-				if(rel.tag == JsRead->VOBJ)
-					tdchecktz(getprop(rel, "timeZone"));
-				start := tdrelparse(rel);
+			if(r2.y == big 0 && r2.mo == big 0 &&
+			   r2.w == big 0 && r2.d == big 0 &&
+			   r2.h == big 0 && r2.mi == big 0 &&
+			   r2.s == big 0 && r2.ms == big 0 &&
+			   r2.us == big 0 && r2.ns == big 0 &&
+			   (r2.ovf == 0 || r2.wn == nil ||
+			    (r2.wn.limbs[0] == big 0 &&
+			     r2.wn.limbs[1] == big 0))){
+				if(relv.tag != JsRead->VUNDEF &&
+				   tdrelcur != nil &&
+				   tdrelcur.cls == TD_ZDT &&
+				   (tdunitrank(rl) >= 7 ||
+				    tdunitrank(rsmall) >= 7)){
+					da0 := daysfrom(tdrelcur.ty,
+						tdrelcur.tm, tdrelcur.td);
+					tzstartofday(tdrelcur.tstr, da0);
+					tzstartofday(tdrelcur.tstr, da0 + 1);
+				}
+				rz := ref Dur;
+				return tdmkdur(rz);
+			}
+			if(relv.tag != JsRead->VUNDEF){
+				start: ref JsRead->Obj;
+				start = tdrelcur;
+				if(start == nil)
+					start = tdrelparse(relv);
+				if(start.cls == TD_ZDT){
+					evz := tdzdtadd(start, r2, 1);
+					endz := evz.o;
+					if(tdunitrank(rl) >= 7)
+						return tddiffzdtz(start, endz,
+							rl, rsmall, rinc, rmode);
+					return tddiffzdtns(start, endz,
+						rl, rsmall, rinc, rmode);
+				}
+				ds0 := daysfrom(start.ty, start.tm, start.td);
+				if(ds0 < -100000000 || ds0 > 100000000)
+					errthrow(E_RANGE,
+					   "relativeTo is out of range");
 				tdreldurcheck(r2);
 				end := tdaddpdt(start, r2, 1);
-				end.tstr = start.tstr;
-				return tddiffdt(start, end, rl, rsmall, rinc, rmode);
+				if(!tdvalidpdt(end.ty, end.tm, end.td,
+				   end.th, end.tmi, end.ts, end.tms,
+				   end.tus, end.tns))
+					errthrow(E_RANGE,
+					   "relativeTo result is out of range");
+				return tddiffdt(start, end, rl, rsmall,
+					rinc, rmode);
 			}
-			wtbig := 0;
-			if(r2.y == big 0 && r2.mo == big 0 &&
-			   r2.w == big 0 && rsr < 7 && rlr < 7 &&
-			   rinc == 1 && rsmall == "nanosecond"){
-				wt0 := tddurwide(r2);
-				if(wt0.limbs[1] != big 0 ||
-				   wt0.limbs[0] > big 9000000000000000000)
-					wtbig = 1;
-			}
-			if(wtbig != 0){
-				wt := tddurwide(r2);
-				rw := ref Dur;
-				rw.ovf = 1;
-				rw.wn = wt;
-				rw.rank = 7 - rlr;
-				rw.y = big 0; rw.mo = big 0;
-				rw.w = big 0; rw.d = big 0;
-				return tdmkdur(rw);
-			}
-			rn := tddurns(r2);
-			rn = tdroundto(rn, tdunitns(rsmall) * big rinc, rmode);
-			return tdmkdur(tdmkdurns(rn, rlr, rsr));
+			if(r2.y != big 0 || r2.mo != big 0 ||
+			   r2.w != big 0 || rsr >= 8 || rlr >= 8)
+				errthrow(E_RANGE, "relativeTo is required");
+			return tddurroundplain(r2, rl, rsmall, rinc, rmode);
 		}
 		if(id == N_TD_PDT_ROUND){
 			if(recv.tag != JsRead->VOBJ || recv.o.cls != TD_DATETIME)
@@ -37406,6 +38289,14 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(recv.tag != JsRead->VOBJ || recv.o.cls != TD_DURATION)
 				typethrow("not a Duration");
 			r := tdreaddur(recv);
+			if(r.ovf != 0 && r.wn != nil){
+				if(id == N_TD_DUR_NEGATED)
+					r.wn = wbmk(1 - r.wn.neg,
+						r.wn.limbs[0], r.wn.limbs[1]);
+				else
+					r.wn = wbmk(0, r.wn.limbs[0],
+						r.wn.limbs[1]);
+			}
 			if(id == N_TD_DUR_NEGATED){
 				r.y = -r.y; r.mo = -r.mo; r.w = -r.w; r.d = -r.d;
 				r.h = -r.h; r.mi = -r.mi; r.s = -r.s;
@@ -37930,30 +38821,23 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				na: big;
 				nb: big;
 				rel := mkundef();
+				tdrelcur = nil;
 				if(len argv >= 3){
 					o3 := argv[2];
 					if(o3.tag == JsRead->VOBJ ||
 					   o3.tag == JsRead->VFUNC ||
-					   o3.tag == VNATIVE)
+					   o3.tag == VNATIVE){
 						rel = getprop(o3, "relativeTo");
-					else if(o3.tag != JsRead->VUNDEF)
+						if(rel.tag != JsRead->VUNDEF)
+							tdrelcur = tdrelparse(rel);
+					}else if(o3.tag != JsRead->VUNDEF)
 						rel = o3;
 				}
 				cal := da.y != big 0 || da.mo != big 0 || da.w != big 0 ||
-					db.y != big 0 || db.mo != big 0 || db.w != big 0;
-				if(rel.tag != JsRead->VUNDEF){
-					if(rel.tag == JsRead->VOBJ)
-						tdchecktz(getprop(rel, "timeZone"));
-					# force validation even when not needed
-					if((rel.tag == JsRead->VSTR ||
-					    rel.tag == JsRead->VOBJ) &&
-					   !(rel.tag == JsRead->VOBJ &&
-					    (rel.o.cls == TD_DATETIME ||
-					     rel.o.cls == TD_ZDT ||
-					     rel.o.cls == TD_PDATE)))
-						tdrelparse(rel);
-				}
-				if(!cal && rel.tag == JsRead->VUNDEF){
+					db.y != big 0 || db.mo != big 0 || db.w != big 0 ||
+					(rel.tag != JsRead->VUNDEF &&
+					 (da.d != big 0 || db.d != big 0));
+				if(!cal){
 					if(da.ovf != 0 && da.wn != nil){
 						if(db.ovf == 0 || db.wn == nil)
 							return mkint(1);
@@ -37973,7 +38857,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 							return mkint(0);
 						errthrow(E_RANGE, "relativeTo is required");
 					}
-					st := tdrelparse(rel);
+					st := tdrelcur;
+					if(st == nil)
+						st = tdrelparse(rel);
 					tdreldurcheck(da);
 					tdreldurcheck(db);
 					ea := tdaddpdt(st, da, 1);
@@ -38243,8 +39129,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(recv.tag != JsRead->VOBJ || recv.o.cls != TD_ZDT)
 				typethrow("not a ZonedDateTime");
 			o := recv.o;
-			lsec := big daysfrom(o.ty, o.tm, o.td) * big 86400;
-			(esec, eoff) := tzutc(o.tstr, lsec);
+			da := daysfrom(o.ty, o.tm, o.td);
+			esec := tzstartofday(o.tstr, da);
 			r := tdzdt_new(esec, 0, o.tstr);
 			r.o.boxed = tdcalv(o);
 			return r;
@@ -38301,6 +39187,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(recv.tag != JsRead->VOBJ || recv.o.cls != TD_ZDT)
 				typethrow("not a ZonedDateTime");
 			dv := argat(argv, 0);
+			if(dv.tag == JsRead->VUNDEF)
+				typethrow("options is required");
 			if(dv.tag != JsRead->VSTR)
 				tdobjopts(dv);
 			ds := "";
@@ -46797,7 +47685,6 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			vrefset(lf, li, v);
 		else{
 			if(id != N_DYNGFN && curgobj != nil &&
-			   find(g, nm) < 0 &&
 			   hasprop(mkobj(curgobj), nm, 0)){
 				setok = 1;
 				setprop(mkobj(curgobj), nm, v);
@@ -47463,6 +48350,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					"() { [native code] }");
 			return mkstr("function () { [native code] }");
 		}
+		if(recv.tag == JsRead->VFUNC &&
+		   recv.f.name == "arguments" &&
+		   recv.f.source == "function arguments() {}")
+			return mkstr("[object Arguments]");
 		if(recv.tag == JsRead->VFUNC && recv.f.source != "")
 			return mkstr(recv.f.source);
 		return mkstr(strval(recv));
@@ -48694,6 +49585,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			   recv.o.pval.o.tstr == "detached")
 				return mkint(-1);
 			if(recv.tag == JsRead->VOBJ && recv.o.takind == 0 &&
+			   (recv.o.proto == arrproto ||
+			    recv.o.proto == nil) &&
+			   o.nelem == n &&
 			   !arr_has_elemkey(recv.o)){
 				for(i = st; i < n; i++){
 					if(i < len recv.o.hbits &&
@@ -51235,6 +52129,23 @@ decparse(t: string, start: int): (real, int, int)
 		return (0.0, i, 1);
 	totalSig := len dg - lead;
 	tail := dg[lead:];
+	if(totalSig <= 34){
+		se2 := exp + intCount - lead - totalSig;
+		if(se2 >= -30 && se2 <= 30 &&
+		   totalSig + se2 <= 34){
+			nw2 := wbmk(0, big 0, big 0);
+			for(kd := 0; kd < totalSig; kd++)
+				nw2 = wbadd(wbmulbig(nw2, big 10),
+					wbfrombig(big (int tail[kd] - '0')),
+					0);
+			if(se2 == 0 && wbcmpmag(nw2,
+			   wbmk(0, big 9007199254740992, big 0)) <= 0){
+				xv0 := real wbtrunc(nw2);
+				return (xv0, i, 1);
+			}
+			return (tdwbdec2real(nw2, se2), i, 1);
+		}
+	}
 	sigStr := tail;
 	dropped := 0;
 	roundUp := 0;
@@ -51269,38 +52180,58 @@ decparse(t: string, start: int): (real, int, int)
 	if(roundUp != 0)
 		sig = sig + big 1;
 	scaleExp := exp + intCount - lead - totalSig + dropped;
-	x := real sig;
 	if(scaleExp > 400)
 		return (infval(), i, 1);
 	if(scaleExp < -400)
 		return (0.0, i, 1);
-	if(scaleExp >= 0){
-		if(mt != nil){
-			rem := scaleExp;
-			while(rem > 0){
-				ch := rem;
-				if(ch > 300)
-					ch = 300;
-				x = x * mt->pow10(ch);
-				rem -= ch;
-			}
-		}else
-			for(k = 0; k < scaleExp; k++)
-				x = x * 10.0;
-	}else{
-		if(mt != nil){
-			rem := -scaleExp;
-			while(rem > 0){
-				ch := rem;
-				if(ch > 300)
-					ch = 300;
-				x = x / mt->pow10(ch);
-				rem -= ch;
-			}
-		}else
-			for(k = 0; k < -scaleExp; k++)
-				x = x / 10.0;
+	if(scaleExp == 0 && sig <= big 9007199254740992)
+		return (real sig, i, 1);
+	if(scaleExp >= -30 && scaleExp <= 15)
+		return (tdwbdec2real(wbfrombig(sig), scaleExp), i, 1);
+	sgstr := tdbigstr(sig);
+	hlen := len sgstr - 9;
+	if(hlen < 0)
+		hlen = 0;
+	hi := 0.0;
+	for(kh := 0; kh < hlen; kh++)
+		hi = hi * 10.0 + real (int sgstr[kh] - '0');
+	lo := 0.0;
+	for(kl := hlen; kl < len sgstr; kl++)
+		lo = lo * 10.0 + real (int sgstr[kl] - '0');
+	scalev := scaleExp + 9;
+	t1: real = 0.0;
+	t2: real = 0.0;
+	if(hlen > 0){
+		t1 = hi;
+		if(scalev >= 0){
+			if(mt != nil && scalev <= 300)
+				t1 = t1 * mt->pow10(scalev);
+			else
+				for(k1 := 0; k1 < scalev; k1++)
+					t1 = t1 * 10.0;
+		}else{
+			if(mt != nil && -scalev <= 300)
+				t1 = t1 / mt->pow10(-scalev);
+			else
+				for(k2 := 0; k2 < -scalev; k2++)
+					t1 = t1 / 10.0;
+		}
 	}
+	t2 = lo;
+	if(scaleExp >= 0){
+		if(mt != nil && scaleExp <= 300)
+			t2 = t2 * mt->pow10(scaleExp);
+		else
+			for(k3 := 0; k3 < scaleExp; k3++)
+				t2 = t2 * 10.0;
+	}else{
+		if(mt != nil && -scaleExp <= 300)
+			t2 = t2 / mt->pow10(-scaleExp);
+		else
+			for(k4 := 0; k4 < -scaleExp; k4++)
+				t2 = t2 / 10.0;
+	}
+	x := t1 + t2;
 	return (x, i, 1);
 }
 
@@ -55975,8 +56906,7 @@ qjslocput(fr: ref Frame, slot: int, v: JsRead->V)
 	ld := fr.f.locals[idx];
 	if((ld.flags & 16r3f) != 16r21 || ld.level == 0)
 		return;
-	if(ld.name == "arguments")
-		return;
+
 	for(j := fr.f.nargs; j < len fr.f.locals; j++){
 		od := fr.f.locals[j];
 		if(od.name == ld.name && od.level > 0 &&
@@ -57548,8 +58478,10 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 							setok = 0;
 							if(curstrict != 0)
 								typethrow("attempt to set a readonly property");
-						}else
+						}else{
 							g.vals[gi] = nv;
+							setplain(curgobj, nmw, nv);
+						}
 					}else
 						g.vals[gi] = nv;
 				}else
@@ -61879,9 +62811,9 @@ if(root.tag != JsRead->VFUNC){
 		mkn(N_NUM_TOLOCALE, "toLocaleString"));
 	strproto = ref JsRead->Obj;
 	strproto.nkind = OK_STRPROTO;
+	if(objproto != nil)
+		strproto.proto = objproto;
 	setplain(strproto, "constructor", mkn(N_STRING, "constructor"));
-	setplain(strproto, "hasOwnProperty", mkn(N_HASOWN, "hasOwnProperty"));
-	setplain(strproto, "isPrototypeOf", mkn(N_OBJ_ISPROTO, "isPrototypeOf"));
 	setplain(strproto, "@@iterator", mkn(N_STR_ITER, "[Symbol.iterator]"));
 	snames := array[] of {"trim", "trimStart", "trimEnd", "charAt",
 		"charCodeAt", "indexOf", "lastIndexOf", "slice",
