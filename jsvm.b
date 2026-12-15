@@ -51870,15 +51870,20 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			}
 			if(lex0 == 0)
 				return mkundef();
-		}else if(lk == 2 || lk == 3)
+		}else if(lk == 2)
 			return mkundef();
 		vf := dynvarframe(evalparent);
 		if(vf != nil && vf.f != rootfunc){
-			# function code: the binding lives in a per-call dynamic env
+			# function code: the binding lives in the per-call var env
 			if(vf.dynenv == nil){
-				de := ref JsRead->Obj;
-				de.nkind = OK_PLAIN;
-				vf.dynenv = de;
+				ve := frame_varenv(vf);
+				if(ve != nil){
+					vf.dynenv = ve;
+				}else{
+					de := ref JsRead->Obj;
+					de.nkind = OK_PLAIN;
+					vf.dynenv = de;
+				}
 			}
 			if(!hasplain(vf.dynenv, nm))
 				setplain(vf.dynenv, nm, mkundef());
@@ -60628,20 +60633,21 @@ setslot(o: ref JsRead->Obj, pv: JsRead->V): int
 		return 1;
 	}
 	if(o.frozen != 0){
-		cur: ref JsRead->Obj;
-		cur = nil;
-		if(o.nullproto != 0)
-			cur = nil;
-		else if(o.proto != nil)
-			cur = o.proto;
-		else if(hasplain(o, "@@protofn"))
-			cur = nil;
-		else
-			cur = objproto;
-		if(hasplain(o, "@@protofn") ||
-		   (o.proto == nil && o.nullproto == 0) ||
-		   cur != pv.o)
+		if(hasplain(o, "@@protofn")){
+			if(sameval(getplain(o, "@@protofn"), pv))
+				return 1;
 			return 0;
+		}
+		if(o.nullproto != 0)
+			return 0;
+		if(o.proto != nil){
+			if(o.proto == pv.o)
+				return 1;
+			return 0;
+		}
+		if(objproto != nil && pv.o == objproto)
+			return 1;
+		return 0;
 	}
 	p := pv.o;
 	for(dc := 0; dc < 1024 && p != nil; dc++){
