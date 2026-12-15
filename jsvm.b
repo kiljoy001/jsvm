@@ -24553,6 +24553,10 @@ rxflags: int;
 rxnamedpat: int;
 rxnoemptypos: int;
 rxendcap: int;
+rxexact: int;
+rxlbcapbase: int;
+rxlbcapend: int;
+rxlbmode: int;
 rxcacheok: int;
 rxcachepf: int;
 rxcachepat: string;
@@ -26899,6 +26903,10 @@ rxparse(pat: string, flags: int): int
 	rxnamedpat = rxhasnamed(pat);
 	rxnoemptypos = -1;
 	rxendcap = -1;
+	rxexact = -1;
+	rxlbcapbase = -1;
+	rxlbcapend = -1;
+	rxlbmode = 0;
 	rxn = 0;
 	rxng = 1;
 	rxgsn = 0;
@@ -28106,6 +28114,11 @@ rxneeddfs(body: string): int
 			i++;
 			continue;
 		}
+		if(c == '(' && i + 1 < len body &&
+		   int body[i+1] == '?'){
+			i++;
+			continue;
+		}
 		if(c == '*' || c == '+' || c == '?' || c == '{' ||
 		   c == '|')
 			return 1;
@@ -28266,10 +28279,14 @@ rxrepdfs(text: string, pos: int, count: int, cont: int,
 
 rxmatchat(text: string, pos: int, ai: int): int
 {
+	if(rxendcap >= 0 && pos > rxendcap)
+		return -1;
 	if(ai >= rxlimit){
 		if(rxnoemptypos >= 0 && pos == rxnoemptypos)
 			return -1;
 		if(rxendcap >= 0 && pos > rxendcap)
+			return -1;
+		if(rxexact >= 0 && pos != rxexact)
 			return -1;
 		return pos;
 	}
@@ -28353,15 +28370,25 @@ rxmatchat(text: string, pos: int, ai: int): int
 	if(k == 9){
 		gid9 := rxoff[ai];
 		if(gid9 >= 0 && gid9 < RX_CAPS){
-			rxsave[gid9] = pos;
-			rxend[gid9] = -1;
+			if(!(rxlbcapbase >= 0 &&
+			   gid9 >= rxlbcapbase &&
+			   gid9 < rxlbcapend &&
+			   rxsave[gid9] >= 0)){
+				rxsave[gid9] = pos;
+				rxend[gid9] = -1;
+			}
 		}
 		return rxmatchat(text, pos, ai + 1);
 	}
 	if(k == 10){
 		gid9 := rxoff[ai];
-		if(gid9 >= 0 && gid9 < RX_CAPS)
-			rxend[gid9] = pos;
+		if(gid9 >= 0 && gid9 < RX_CAPS){
+			if(!(rxlbcapbase >= 0 &&
+			   gid9 >= rxlbcapbase &&
+			   gid9 < rxlbcapend &&
+			   rxend[gid9] >= 0))
+				rxend[gid9] = pos;
+		}
 		return rxmatchat(text, pos, ai + 1);
 	}
 	if(k == 3 || k == 4){
@@ -28383,35 +28410,76 @@ rxmatchat(text: string, pos: int, ai: int): int
 		enb := 0;
 		sb := array[RX_CAPS] of int;
 		eb := array[RX_CAPS] of int;
+		vstarts := array[128] of int;
+		vends := array[128] of int;
+		nvb := 0;
+		vsb: array of string;
+		(vsb, nvb) = rxvariants(innerb);
+		if(nvb > 128)
+			nvb = 128;
 		rxnogroup = 0;
 		rxng = bbs;
-		stb = rxn;
-		rxparse_seq(innerb);
+		rxn = saveNb;
+		for(vb := 0; vb < nvb; vb++){
+			vstarts[vb] = rxn;
+			rxparse_seq(vsb[vb]);
+			vends[vb] = rxn;
+		}
 		rxng = saveGbng;
 		rxnogroup = saveGb;
-		enb = rxn;
-		rxlimit = enb;
-		subb := text[0:pos];
-		for(slb := 0; slb <= pos; slb++){
-			for(zb := 0; zb < RX_CAPS; zb++){
-				sb[zb] = rxsave[zb];
-				eb[zb] = rxend[zb];
-			}
-			rbl := rxmatchat(subb, slb, stb);
-			if(rbl == pos){
-				okb = 1;
-				break;
-			}
-			for(zb = 0; zb < RX_CAPS; zb++){
-				rxsave[zb] = sb[zb];
-				rxend[zb] = eb[zb];
+		stb = vstarts[0];
+		enb = vends[nvb-1];
+		oldcap := rxendcap;
+		oldex := rxexact;
+		oldlbm := rxlbmode;
+		rxlbmode = 1;
+		rxendcap = pos;
+		for(pass := 0; pass < 2 && okb == 0; pass++){
+			if(pass == 0)
+				rxexact = -1;
+			else
+				rxexact = pos;
+			for(slb := 0; slb <= pos; slb++){
+				for(zb1 := 0; zb1 < RX_CAPS; zb1++){
+					sb[zb1] = rxsave[zb1];
+					eb[zb1] = rxend[zb1];
+				}
+				for(vb2 := 0; vb2 < nvb; vb2++){
+					for(zb0 := bbs;
+					   zb0 < saveGbng &&
+					   zb0 < RX_CAPS; zb0++){
+						rxsave[zb0] = -1;
+						rxend[zb0] = -1;
+					}
+					rxlimit = vends[vb2];
+					rbl := rxmatchat(text, slb,
+						vstarts[vb2]);
+					rxendcap = pos;
+					if(pass == 0)
+						rxexact = -1;
+					else
+						rxexact = pos;
+					if(rbl == pos){
+						okb = 1;
+						break;
+					}
+				}
+				if(okb != 0)
+					break;
+				for(zb2 := 0; zb2 < RX_CAPS; zb2++){
+					rxsave[zb2] = sb[zb2];
+					rxend[zb2] = eb[zb2];
+				}
 			}
 		}
-		if(okb == 0)
-			for(zb := 0; zb < RX_CAPS; zb++){
-				rxsave[zb] = sb[zb];
-				rxend[zb] = eb[zb];
+		if(k == 13 || okb == 0)
+			for(zb3 := 0; zb3 < RX_CAPS; zb3++){
+				rxsave[zb3] = sb[zb3];
+				rxend[zb3] = eb[zb3];
 			}
+		rxendcap = oldcap;
+		rxexact = oldex;
+		rxlbmode = oldlbm;
 		rxlimit = saveLb;
 		rxn = saveNb;
 		if(k == 13)
@@ -28424,6 +28492,12 @@ rxmatchat(text: string, pos: int, ai: int): int
 		inner7 := rxset[ai];
 		saveN7 := rxn;
 		saveL7 := rxlimit;
+		saveC7 := rxendcap;
+		rxendcap = -1;
+		saveX7 := rxexact;
+		rxexact = -1;
+		saveM7 := rxlbmode;
+		rxlbmode = 0;
 		saveG7 := rxnogroup;
 		saveG7ng := rxng;
 		b7 := rxoff[ai];
@@ -28473,6 +28547,9 @@ rxmatchat(text: string, pos: int, ai: int): int
 				rxend[vi7] = vend[vi7];
 			}
 		}
+		rxendcap = saveC7;
+		rxexact = saveX7;
+		rxlbmode = saveM7;
 		if(!ok7){
 			if(rxmin[ai] == 0)
 				return rxmatchat(text, pos, ai + 1);
@@ -28586,13 +28663,25 @@ rxmatchat(text: string, pos: int, ai: int): int
 			snap8[(cap8 + 2) * (ngs8 + 1) + sz] = rxend[bs8m+sz];
 		}
 		cur8 := pos;
+		oldb8 := rxlbcapbase;
+		olde8 := rxlbcapend;
+		if(mx > 1 && rxlbmode != 0){
+			rxlbcapbase = bs8m;
+			rxlbcapend = saveN8g;
+		}
 		while(cnt8 < lim8){
 			adv8 := 0;
 			empty8 := 0;
 			for(ai8 := 0; ai8 < nalt8; ai8++){
 				for(sz = 0; sz < ngs8; sz++){
-					rxsave[bs8m+sz] = -1;
-					rxend[bs8m+sz] = -1;
+					gid8 := bs8m + sz;
+					if(!(rxlbcapbase >= 0 &&
+					   gid8 >= rxlbcapbase &&
+					   gid8 < rxlbcapend &&
+					   rxsave[gid8] >= 0)){
+						rxsave[gid8] = -1;
+						rxend[gid8] = -1;
+					}
 				}
 				rxn = saveN8;
 				saveG8 := rxnogroup;
@@ -28641,6 +28730,8 @@ rxmatchat(text: string, pos: int, ai: int): int
 				break;
 			}
 		}
+		rxlbcapbase = oldb8;
+		rxlbcapend = olde8;
 		rxlimit = saveL8;
 		rxn = saveN8;
 		if(rxlazy[ai] != 0){
