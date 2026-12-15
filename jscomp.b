@@ -160,6 +160,7 @@ has_evalhome: int;
 has_evalsuper: int;
 evalprivs: array of string;
 nevalpriv: int;
+usingok: int;
 
 evalprivhas(name: string): int
 {
@@ -1090,10 +1091,47 @@ parseProgram(): ref Node
 	return n;
 }
 
+parseUsing(): ref Node
+{
+	tp++;
+	n := mknode(NK_VAR);
+	n.s = "const";
+	n.kids = nil;
+	n.n = 0;
+	for(;;){
+		if(cur().k != TK_ID){
+			perr = "SyntaxError: expected identifier";
+			return n;
+		}
+		name := cur().s;
+		if(kwd(name) != 0){
+			perr = "SyntaxError: reserved word as identifier";
+			return n;
+		}
+		tp++;
+		if(!eatp("=")){
+			perr = "SyntaxError: missing initializer";
+			return n;
+		}
+		d := mknode(NK_DECL);
+		d.s = name;
+		d.a = mkid(name);
+		d.b = parseAssign();
+		n.kids = listadd(n.kids, n.n, d);
+		n.n++;
+		if(!eatp(","))
+			break;
+	}
+	semi();
+	return n;
+}
+
 parseBlock(): ref Node
 {
 	sv := noin;
+	olduse := usingok;
 	noin = 0;
+	usingok = 1;
 	n := mknode(NK_BLOCK);
 	expectp("{");
 	while(perr == "" && tp < ntok && !punc("}")){
@@ -1105,6 +1143,7 @@ parseBlock(): ref Node
 	}
 	expectp("}");
 	noin = sv;
+	usingok = olduse;
 	return n;
 }
 
@@ -1167,6 +1206,10 @@ parseStatement(): ref Node
 		if(t.s == "let" && tp + 1 < ntok &&
 		   toks[tp+1].k == TK_PUNC && toks[tp+1].s == ":")
 			return parseLabelStmt();
+		if(usingok != 0 && t.s == "using" && t.esc == 0 &&
+		   tp + 1 < ntok && toks[tp+1].k == TK_ID &&
+		   toks[tp+1].nl == 0)
+			return parseUsing();
 		if(t.s == "var" || t.s == "const" ||
 		   (t.s == "let" && tp + 1 < ntok &&
 		    (toks[tp+1].k == TK_ID ||
@@ -7758,6 +7801,7 @@ compile(r: ref JsRead->R, src: string, mode: int,
 	tp = 0;
 	perr = "";
 	evallow = 0;
+	usingok = 0;
 	evalinit = 0;
 	has_evalactive = 0;
 	has_evalhome = 0;

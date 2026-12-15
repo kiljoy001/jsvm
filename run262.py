@@ -155,10 +155,18 @@ def module_bundle(path, opts):
     with _modlock:
         if d in _moddone:
             return _moddone[d]
-        h = hashlib.sha1((d + str(os.path.getmtime(QJSBC))).encode()).hexdigest()[:12]
+        h = hashlib.sha1((d + str(os.path.getmtime(QJSBC)) +
+                          str(os.path.getmtime(__file__))).encode()).hexdigest()[:12]
         out = os.path.join(EMU_ROOT, "mods", h)
         try:
             os.makedirs(out, exist_ok=True)
+            prelude = b""
+            for hf in ("sta.js", "assert.js"):
+                try:
+                    with open(os.path.join(ROOT, "harness", hf), "rb") as pf:
+                        prelude += pf.read() + b"\n"
+                except Exception:
+                    pass
             for f in sorted(os.listdir(d)):
                 src = os.path.join(d, f)
                 if not f.endswith(".js"):
@@ -182,8 +190,19 @@ def module_bundle(path, opts):
                 if os.path.exists(dst) and \
                    os.path.getmtime(dst) >= os.path.getmtime(src):
                     continue
+                cs = src
+                if prelude and not f.endswith("_FIXTURE.js"):
+                    try:
+                        staged = os.path.join(out, f + ".staged.js")
+                        with open(src, "rb") as sf:
+                            body = sf.read()
+                        with open(staged, "wb") as df:
+                            df.write(prelude + body)
+                        cs = staged
+                    except Exception:
+                        cs = src
                 try:
-                    cr = subprocess.run([QJSBC, src, dst, "-m"],
+                    cr = subprocess.run([QJSBC, cs, dst, "-m"],
                                         capture_output=True, text=True,
                                         timeout=opts["compile_timeout"])
                     ep = dst + ".err"

@@ -229,7 +229,9 @@ N_DATE_LOCALEDATE, N_DATE_LOCALETIME,
 N_DATE_TOSTRING,
 N_SAB_BYTELEN, N_AGEN_NEXT, N_AGEN_RETURN, N_AGEN_THROW, N_REG_INPUT_SET, N_TMPLOBJ,
 N_PRIVGET, N_PRIVSET, N_PRIVIN, N_PRIVTARGET, N_BIGLIT,
-N_GLXDEF, N_GLXSET, N_SCRCHECK, N_DYNSETVAR, N_IMPORTJOB, N_MODCB: con iota;
+N_GLXDEF, N_GLXSET, N_SCRCHECK, N_DYNSETVAR, N_IMPORTJOB, N_MODCB,
+N_USING_NEW, N_USING_ADD, N_USING_DISPOSE, N_USING_DISPOSE_ERR,
+N_USING_STEP, N_USING_STEPERR: con iota;
 
 # Temporal instance classes (Obj.cls for OK_PLAIN instances)
 TD_NONE, TD_PDATE, TD_PTIME, TD_DATETIME, TD_DURATION, TD_INSTANT,
@@ -991,6 +993,21 @@ ads_continue(S: ref JsRead->Obj)
 		}
 		res: JsRead->V;
 		threw := 0;
+		if(mode == 5){
+			{
+				callv(curg, currr, mv, vv, nil);
+			} exception ex {
+			"js: throw" =>
+				ev := throwval;
+				throwval.tag = JsRead->VUNDEF;
+				ads_error(S, ev);
+				threw = 1;
+			"*" =>
+				raise ex;
+			}
+			threw = 0;
+			continue;
+		}
 		{
 			if(mode == 0)
 				res = callv(curg, currr, mv, vv, nil);
@@ -1081,6 +1098,187 @@ ds_dispose(o: ref JsRead->Obj, async: int): JsRead->V
 	if(errv.tag != JsRead->VUNDEF){
 		throwval = errv;
 		raise "js: throw";
+	}
+	return mkundef();
+}
+
+using_async_error(S: ref JsRead->Obj, ev: JsRead->V)
+{
+	if(!hasplain(S, "@@err"))
+		setplain(S, "@@err", ev);
+	else
+		setplain(S, "@@err",
+			ds_throw_chain(ev, getplain(S, "@@err")));
+}
+
+using_async_continue(S: ref JsRead->Obj)
+{
+	el := getplain(S, "@@ul");
+	idx := int numval(getplain(S, "@@idx"));
+	while(el.tag == JsRead->VOBJ && idx >= 0){
+		e := el.o.elems[idx];
+		idx--;
+		setplain(S, "@@idx", mkint(idx));
+		if(e.tag != JsRead->VOBJ ||
+		   e.o.nkind != OK_LIST || e.o.nelem < 3)
+			continue;
+		vv := e.o.elems[0];
+		mv := e.o.elems[1];
+		ak := int numval(e.o.elems[2]);
+		res: JsRead->V;
+		threw := 0;
+		{
+			res = callv(curg, currr, mv, vv, nil);
+		} exception ex {
+		"js: throw" =>
+			ev := throwval;
+			throwval.tag = JsRead->VUNDEF;
+			using_async_error(S, ev);
+			threw = 1;
+		"*" =>
+			raise ex;
+		}
+		if(threw != 0)
+			continue;
+		if(ak != 0){
+			pr := newpromise();
+			resolvep(pr, res);
+			cont := bindfn(mknative(N_USING_STEP),
+				mkobj(S));
+			errc := bindfn(mknative(N_USING_STEPERR),
+				mkobj(S));
+			attach(pr, cont, errc, mkundef());
+			return;
+		}
+	}
+	p := getplain(S, "@@p");
+	if(hasplain(S, "@@err"))
+		rejectp(p, getplain(S, "@@err"));
+	else
+		resolvep(p, mkundef());
+}
+
+using_dispose_run(stackv: JsRead->V, haserr: int,
+	origerr: JsRead->V): JsRead->V
+{
+	if(stackv.tag != JsRead->VOBJ || stackv.o == nil ||
+	   !hasplain(stackv.o, "@@ul"))
+		return mkundef();
+	st := stackv.o;
+	ua := truthy(getplain(st, "@@ua"));
+	el := getplain(st, "@@ul");
+	setplain(st, "@@ul", mkobj(newlist()));
+	setplain(st, "@@ua", mkbool(0));
+	if(ua != 0){
+		p := newpromise();
+		S := ref JsRead->Obj;
+		S.nkind = OK_PLAIN;
+		setplain(S, "@@p", p);
+		setplain(S, "@@ul", el);
+		ni := -1;
+		if(el.tag == JsRead->VOBJ)
+			ni = el.o.nelem - 1;
+		setplain(S, "@@idx", mkint(ni));
+		if(haserr != 0)
+			setplain(S, "@@err", origerr);
+		using_async_continue(S);
+		return p;
+	}
+	errv := origerr;
+	he := haserr;
+	if(el.tag == JsRead->VOBJ && el.o.nkind == OK_LIST){
+		for(i := el.o.nelem - 1; i >= 0; i--){
+			e := el.o.elems[i];
+			if(e.tag != JsRead->VOBJ ||
+			   e.o.nkind != OK_LIST || e.o.nelem < 3)
+				continue;
+			vv := e.o.elems[0];
+			mv := e.o.elems[1];
+			{
+				callv(curg, currr, mv, vv, nil);
+			} exception ex {
+			"js: throw" =>
+				ev := throwval;
+				throwval.tag = JsRead->VUNDEF;
+				if(he == 0){
+					errv = ev;
+					he = 1;
+				}else
+					errv = ds_throw_chain(ev, errv);
+			"*" =>
+				raise ex;
+			}
+		}
+	}
+	if(he != 0){
+		throwval = errv;
+		raise "js: throw";
+	}
+	return mkundef();
+}
+
+using_native(g: ref G, rr: ref JsRead->R, id: int,
+	recv: JsRead->V, argv: array of JsRead->V): JsRead->V
+{
+	if(id == N_USING_NEW){
+		o := ref JsRead->Obj;
+		o.nkind = OK_PLAIN;
+		setplain(o, "@@ul", mkobj(newlist()));
+		setplain(o, "@@ua", mkbool(0));
+		return mkobj(o);
+	}
+	if(id == N_USING_ADD){
+		stackv := argat(argv, 0);
+		v := argat(argv, 1);
+		isasync := truthy(argat(argv, 2));
+		if(stackv.tag != JsRead->VOBJ || stackv.o == nil ||
+		   !hasplain(stackv.o, "@@ul"))
+			typethrow("invalid using stack");
+		el := getplain(stackv.o, "@@ul");
+		if(el.tag != JsRead->VOBJ || el.o.nkind != OK_LIST)
+			typethrow("invalid using stack");
+		if(isasync != 0)
+			setplain(stackv.o, "@@ua", mkbool(1));
+		if(v.tag == JsRead->VUNDEF || v.tag == JsRead->VNULL)
+			return mkundef();
+		if(isobjv(v) == 0)
+			typethrow("value is not an object");
+		m: JsRead->V;
+		ak := 0;
+		if(isasync != 0){
+			m = getprop(v, "@@asyncDispose");
+			if(m.tag == JsRead->VUNDEF ||
+			   m.tag == JsRead->VNULL){
+				m = getprop(v, "@@dispose");
+			}else
+				ak = 1;
+		}else
+			m = getprop(v, "@@dispose");
+		if(!callable(m))
+			typethrow("value is not disposable");
+		entry := newlist();
+		listpush(entry, v);
+		listpush(entry, m);
+		listpush(entry, mkint(ak));
+		listpush(el.o, mkobj(entry));
+		return mkundef();
+	}
+	if(id == N_USING_DISPOSE)
+		return using_dispose_run(argat(argv, 0), 0, mkundef());
+	if(id == N_USING_DISPOSE_ERR)
+		return using_dispose_run(argat(argv, 0), 1,
+			argat(argv, 1));
+	if(id == N_USING_STEP){
+		if(recv.tag == JsRead->VOBJ && hasplain(recv.o, "@@p"))
+			using_async_continue(recv.o);
+		return mkundef();
+	}
+	if(id == N_USING_STEPERR){
+		if(recv.tag == JsRead->VOBJ && hasplain(recv.o, "@@p")){
+			using_async_error(recv.o, argat(argv, 0));
+			using_async_continue(recv.o);
+		}
+		return mkundef();
 	}
 	return mkundef();
 }
@@ -45741,6 +45939,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return mkstr(nm);
 		return mkstr(nm + ": " + ms);
 	}
+	if(id >= N_USING_NEW && id <= N_USING_STEPERR)
+		return using_native(g, rr, id, recv, argv);
 	if(id == N_SUPERR_CTOR){
 		spe := subproto();
 		o := ref JsRead->Obj;
@@ -45797,15 +45997,18 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(v.tag != JsRead->VOBJ && v.tag != JsRead->VFUNC)
 			typethrow("value is not an object");
 		m := mkundef();
+		pmode := 0;
 		if(expAsync != 0){
 			m = getprop(v, "@@asyncDispose");
-			if(!callable(m))
+			if(!callable(m)){
 				m = getprop(v, "@@dispose");
+				pmode = 5;
+			}
 		}else
 			m = getprop(v, "@@dispose");
 		if(!callable(m))
 			typethrow("value is not disposable");
-		ds_push(recv.o, v, m, 0);
+		ds_push(recv.o, v, m, pmode);
 		return v;
 	}
 	if(id == N_DS_ADOPT || id == N_ADS_ADOPT){
@@ -69799,6 +70002,14 @@ if(root.tag != JsRead->VFUNC){
 	setg(g, "__dyngfn", mknative(N_DYNGFN));
 	setg(g, "__rest", mknative(N_PATREST));
 	setg(g, "__dynvar", mknative(N_DYNVAR));
+	setg(g, "__using_new", mkn(N_USING_NEW, "__using_new"));
+	setg(g, "__using_add", mkn(N_USING_ADD, "__using_add"));
+	setg(g, "__using_dispose",
+		mkn(N_USING_DISPOSE, "__using_dispose"));
+	setg(g, "__using_dispose_err",
+		mkn(N_USING_DISPOSE_ERR, "__using_dispose_err"));
+	setg(g, "__using_step", mknative(N_USING_STEP));
+	setg(g, "__using_steperr", mknative(N_USING_STEPERR));
 	setg(g, "__dyntypeof", mknative(N_DYNTYPEOF));
 	setg(g, "__gfnchk", mknative(N_GFNCHK));
 	setg(g, "__glxdef", mknative(N_GLXDEF));
