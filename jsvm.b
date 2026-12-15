@@ -12353,6 +12353,10 @@ callv(g: ref G, rr: ref JsRead->R, fv: JsRead->V, recv: JsRead->V, argv: array o
 			resolvep(fv.o.pval, mkresult(av, 0));
 			return mkundef();
 		}
+		if(fv.o.refkind == 13){
+			resolvep(fv.o.pval, mkresult(av, 1));
+			return mkundef();
+		}
 		if(fv.o.refkind == 8){
 			# awaited yield fulfilled: settle the head request, resume
 			gi := fv.o.off;
@@ -48730,13 +48734,30 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(ov.tag == JsRead->VOBJ){
 				fo := ov.o;
 				j: int;
-				if(fo.nkind == OK_LIST && fo.takind != 0 &&
-				   id != N_OBJ_PREVENT){
-					badta := talen(fo) > 0;
+				if(fo.nkind == OK_LIST && fo.takind != 0){
+					badta := 0;
+					resiz := 0;
+					sh := 0;
 					if(fo.pval.tag == JsRead->VOBJ &&
-					   fo.pval.o.nkind == OK_ABUF &&
-					   fo.pval.o.refkind != 0)
-						badta = 1;
+					   fo.pval.o.nkind == OK_ABUF){
+						if(fo.pval.o.refkind != 0)
+							resiz = 1;
+						if(fo.pval.o.tstr == "shared")
+							sh = 1;
+					}
+					if(id == N_OBJ_PREVENT){
+						if(resiz != 0 &&
+						   (sh == 0 || fo.etype == 1))
+							badta = 1;
+					}else{
+						if(talen(fo) > 0)
+							badta = 1;
+						if(resiz != 0 && sh == 0)
+							badta = 1;
+						if(resiz != 0 && sh != 0 &&
+						   fo.etype == 1)
+							badta = 1;
+					}
 					if(badta != 0){
 						fo.frozen = 3;
 						typethrow("Cannot seal or freeze a non-empty typed array");
@@ -59813,13 +59834,32 @@ asynccall(g: ref G, rr: ref JsRead->R, f: ref JsRead->Func,
 async_attach_await(idx: int, p: JsRead->V, av: JsRead->V)
 {
 	direct := 0;
+	bad := 0;
+	ev: JsRead->V;
+	ev = mkundef();
 	if(av.tag == JsRead->VOBJ && av.o.nkind == OK_PROMISE){
-		cv := getprop(av, "constructor");
-		if(cv.tag == VNATIVE && cv.b == N_PROMISE_CTOR)
-			direct = 1;
+		{
+			cv := getprop(av, "constructor");
+			if(cv.tag == VNATIVE && cv.b == N_PROMISE_CTOR)
+				direct = 1;
+		} exception e {
+		"js: throw" =>
+			ev = throwval;
+			throwval.tag = JsRead->VUNDEF;
+			bad = 1;
+		"*" =>
+			ev = mkerr(E_ERROR, "await failed");
+			bad = 1;
+		}
 	}
 	cr := mkasyncp(idx, p, 0);
 	er := mkasyncp(idx, p, 1);
+	if(bad != 0){
+		ap2 := newpromise();
+		rejectp(ap2, ev);
+		attach(ap2, cr, er, mkundef());
+		return;
+	}
 	if(direct != 0){
 		attach(av, cr, er, mkundef());
 		return;
@@ -59881,6 +59921,32 @@ promise_resolve_intrinsic(g: ref G, rr: ref JsRead->R,
 	return p;
 }
 
+agawait_return(g: ref G, rr: ref JsRead->R, p: JsRead->V,
+               v: JsRead->V)
+{
+	bad := 0;
+	ev: JsRead->V;
+	ap: JsRead->V;
+	ap = mkundef();
+	{
+		ap = promise_resolve_intrinsic(g, rr, v);
+	} exception e {
+	"js: throw" =>
+		ev = throwval;
+		throwval.tag = JsRead->VUNDEF;
+		bad = 1;
+	"*" =>
+		raise e;
+	}
+	if(bad != 0){
+		rejectp(p, ev);
+		return;
+	}
+	cr := mkasyncp(-1, p, 13);
+	er := mkasyncp(-1, p, 5);
+	attach(ap, cr, er, mkundef());
+}
+
 # AsyncGeneratorResumeNext.  rk 0 processes the head request (resuming a
 # suspended generator with the request's value and completion kind);
 # rk 1/2 restart an await continuation (value / throw), which settles the
@@ -59908,40 +59974,10 @@ agstep(g: ref G, rr: ref JsRead->R, gen: JsRead->V, rk: int): int
 				if(magic == 2)
 					rejectp(p, sent);
 				else if(magic == 1)
-					resolvep(p, mkresult(sent, 1));
+					agawait_return(g, rr, p, sent);
 				else
 					resolvep(p, mkresult(mkundef(), 1));
 				continue;
-			}
-			if(o.refkind == 2 && magic == 1 && fr.gresume == 0 &&
-			   fr.aystar == 0){
-				o.refkind = 4;
-				ap2: JsRead->V;
-				evr: JsRead->V;
-				bad := 0;
-				{
-					ap2 = promise_resolve_intrinsic(g,
-						rr, sent);
-				} exception e {
-				"js: throw" =>
-					evr = throwval;
-					throwval.tag = JsRead->VUNDEF;
-					bad = 1;
-				"*" =>
-					raise e;
-				}
-				if(bad != 0){
-					o.refkind = 2;
-					fr.gval = evr;
-					agstep(g, rr, gen, 2);
-					return 0;
-				}
-				cr2 := mkasyncp(idx, p, 11);
-				cr2.o.gfn = gen;
-				er2 := mkasyncp(idx, p, 12);
-				er2.o.gfn = gen;
-				attach(ap2, cr2, er2, mkundef());
-				return 0;
 			}
 			if(o.refkind == 2){
 				if(magic == 2 && fr.aystar == 0){
@@ -59965,7 +60001,7 @@ agstep(g: ref G, rr: ref JsRead->R, gen: JsRead->V, rk: int): int
 					o.refkind = 3;
 					agqdrop(fr);
 					gens[idx] = nil;
-					resolvep(p, mkresult(sent, 1));
+					agawait_return(g, rr, p, sent);
 					continue;
 				}
 			}
@@ -59979,11 +60015,11 @@ agstep(g: ref G, rr: ref JsRead->R, gen: JsRead->V, rk: int): int
 		}
 		rk = 0;
 		fr.gresume = 0;
+		o.refkind = 1;
 		{
 			rv := runframe(g, rr, fr);
 			o.refkind = 3;
 			agqdrop(fr);
-			gens[idx] = nil;
 			resolvep(p, mkresult(rv, 1));
 			continue;
 		} exception e {
@@ -59994,14 +60030,9 @@ agstep(g: ref G, rr: ref JsRead->R, gen: JsRead->V, rk: int): int
 		"g:yield" =>
 			o.refkind = 2;
 			fr.aystar = 0;
-			ap := newpromise();
-			resolvep(ap, yieldval);
-			cr := mkasyncp(idx, p, 8);
-			cr.o.gfn = gen;
-			er := mkasyncp(idx, p, 9);
-			er.o.gfn = gen;
-			attach(ap, cr, er, mkundef());
-			return 0;
+			agqdrop(fr);
+			resolvep(p, mkresult(yieldval, 0));
+			continue;
 		"g:ystar" =>
 			o.refkind = 2;
 			fr.aystar = 1;
@@ -60011,25 +60042,18 @@ agstep(g: ref G, rr: ref JsRead->R, gen: JsRead->V, rk: int): int
 		"g:ystarsync" =>
 			o.refkind = 2;
 			fr.aystar = 1;
-			ap3 := newpromise();
-			resolvep(ap3, yieldval);
-			cr3 := mkasyncp(idx, p, 8);
-			cr3.o.gfn = gen;
-			er3 := mkasyncp(idx, p, 9);
-			er3.o.gfn = gen;
-			attach(ap3, cr3, er3, mkundef());
-			return 0;
+			agqdrop(fr);
+			resolvep(p, mkresult(yieldval, 0));
+			continue;
 		"js: throw" =>
 			o.refkind = 3;
 			agqdrop(fr);
-			gens[idx] = nil;
 			rejectp(p, throwval);
 			throwval.tag = JsRead->VUNDEF;
 			continue;
 		* =>
 			o.refkind = 3;
 			agqdrop(fr);
-			gens[idx] = nil;
 			rejectp(p, mkerr(E_ERROR, "async generator failed"));
 			continue;
 		}
@@ -60048,7 +60072,7 @@ agennext(g: ref G, rr: ref JsRead->R, gen: JsRead->V,
 		if(magic == 2)
 			rejectp(p, sent);
 		else if(magic == 1)
-			resolvep(p, mkresult(sent, 1));
+			agawait_return(g, rr, p, sent);
 		else
 			resolvep(p, mkresult(mkundef(), 1));
 		return p;

@@ -1108,8 +1108,9 @@ parseStatement(): ref Node
 			return parseVar(t.s);
 		if(t.s == "function")
 			return parseFunctionDecl(0);
-		if(t.s == "async" && tp + 1 < ntok &&
-		   toks[tp+1].s == "function"){
+		if(t.s == "async" && t.esc == 0 && tp + 1 < ntok &&
+		   toks[tp+1].s == "function" &&
+		   toks[tp+1].esc == 0){
 			tp++;
 			ad := parseFunctionDecl(1);
 			if(ad != nil && ad.a != nil)
@@ -1278,6 +1279,11 @@ parseFunctionDecl(asyncf: int): ref Node
 	evallow = 16r240;
 	oldgen2 := genparse;
 	oldinp2 := inparams;
+	oldasp2d := asyncparse;
+	if(asyncf != 0)
+		asyncparse = 1;
+	else
+		asyncparse = 0;
 	if(gen != 0)
 		genparse = 1;
 	else
@@ -1290,6 +1296,7 @@ parseFunctionDecl(asyncf: int): ref Node
 	evallow = oldevd;
 	genparse = oldgen2;
 	inparams = oldinp2;
+	asyncparse = oldasp2d;
 	fnode := mknode(NK_FUNC);
 	fnode.s = name;
 	fnode.kids = params;
@@ -2633,72 +2640,66 @@ parsePrimary(): ref Node
 		}
 		if(t.s == "function")
 			return parseFunctionExpr(0);
-		if(t.s == "async" && tp + 1 < ntok &&
-		   toks[tp+1].s == "function"){
+		if(t.s == "async" && t.esc == 0 && tp + 1 < ntok &&
+		   toks[tp+1].s == "function" &&
+		   toks[tp+1].esc == 0){
 			tp++;
 			return parseFunctionExpr(1);
 		}
-		if(t.s == "async" && tp + 1 < ntok &&
-		   (toks[tp+1].s == "(" || toks[tp+1].k == TK_ID)){
+		if(t.s == "async" && t.esc == 0 && tp + 1 < ntok &&
+		   (toks[tp+1].s == "(" ||
+		    (toks[tp+1].k == TK_ID && toks[tp+1].s != "await"))){
 			savea := tp;
 			savda := perr;
 			tp++;
 			if(punc("(")){
 				tp++;
-				aparams: array of ref Node = nil;
-				anp := 0;
-				aok := 1;
-				while(tp < ntok && !punc(")")){
-					if(cur().k != TK_ID){
-						aok = 0;
-						break;
-					}
-					aparams = listadd(aparams, anp,
-						mkid(cur().s));
-					anp++;
+				oldasp2 := asyncparse;
+				oldinp2 := inparams;
+				asyncparse = 1;
+				inparams = 1;
+				(nilp4, aparams) := parseParams();
+				asyncparse = oldasp2;
+				inparams = oldinp2;
+				if(perr == "" && punc("=>")){
+					if(toks[tp].nl != 0)
+						perr = "SyntaxError: line terminator before =>";
 					tp++;
-					if(punc(",")){
-						tp++;
-						continue;
-					}
-					break;
+					aexpr := 1;
+					abody: ref Node;
+					oldasp3 := asyncparse;
+					oldinp3 := inparams;
+					asyncparse = 1;
+					inparams = 0;
+					if(punc("{")){
+						aexpr = 0;
+						abody = parseBlock();
+					}else
+						abody = parseAssign();
+					asyncparse = oldasp3;
+					inparams = oldinp3;
+					ar := mkarrow(aparams,
+						len aparams, abody, aexpr);
+					ar.iv = ar.iv | F_ASYNC;
+					return ar;
 				}
-				if(aok && tp < ntok && punc(")")){
-					tp++;
-					if(punc("=>")){
-						if(toks[tp].nl != 0)
-							perr = "SyntaxError: line terminator before =>";
-						tp++;
-						aexpr := 1;
-						abody: ref Node;
-						oldasp2 := asyncparse;
-						asyncparse = 1;
-						if(punc("{")){
-							aexpr = 0;
-							abody = parseBlock();
-						}else
-							abody = parseAssign();
-						asyncparse = oldasp2;
-						ar := mkarrow(aparams, anp,
-							abody, aexpr);
-						ar.iv = ar.iv | F_ASYNC;
-						return ar;
-					}
-				}
-			}else if(cur().k == TK_ID && tp + 1 < ntok &&
-			   toks[tp+1].s == "=>"){
+			}else if(cur().k == TK_ID && cur().s != "await" &&
+			   tp + 1 < ntok && toks[tp+1].s == "=>"){
 				aparams2 := listadd(nil, 0, mkid(cur().s));
 				tp += 2;
 				aexpr2 := 1;
 				abody2: ref Node;
-				oldasp3 := asyncparse;
+				oldasp4 := asyncparse;
+				oldinp4 := inparams;
 				asyncparse = 1;
+				inparams = 0;
 				if(punc("{")){
 					aexpr2 = 0;
 					abody2 = parseBlock();
 				}else
 					abody2 = parseAssign();
-				asyncparse = oldasp3;
+				asyncparse = oldasp4;
+				inparams = oldinp4;
 				ar2 := mkarrow(aparams2, 1, abody2,
 					aexpr2);
 				ar2.iv = ar2.iv | F_ASYNC;
@@ -2729,8 +2730,11 @@ parsePrimary(): ref Node
 		# look ahead for an arrow parameter list
 		save := tp;
 		savd := perr;
+		oldinpl := inparams;
 		tp++;
+		inparams = 1;
 		(nilp3, params) := parseParams();
+		inparams = oldinpl;
 		if(perr == "" && punc("=>")){
 			if(toks[tp].nl != 0)
 				perr = "SyntaxError: line terminator before =>";
