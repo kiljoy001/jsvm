@@ -39205,7 +39205,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(id == N_TD_NOW_INSTANT){
 			o := tdnew(TD_INSTANT);
 			(nsec0, nns0) := (big 0, 0);
-			(nsec0, nns0) = tdbig2ep(big (int nowms()) * big 1000000);
+			(nsec0, nns0) = tdbig2ep(real2big(mt->floor(nowms())) * big 1000000);
 			o.tsec = nsec0; o.tnsec = nns0;
 			o.tstr = "UTC";
 			return mkobj(o);
@@ -39240,7 +39240,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(argv != nil && len argv >= 1 &&
 			   argv[0].tag != JsRead->VUNDEF)
 				z = tdtzid(argv[0]);
-			(nsec1, nns1) := tdbig2ep(big (int nowms()) * big 1000000);
+			(nsec1, nns1) := tdbig2ep(
+				real2big(mt->floor(nowms())) * big 1000000);
 			return tdzdt_new(nsec1, nns1, z);
 		}
 		if(id == N_TD_NOW_TZID)
@@ -61573,6 +61574,10 @@ if(root.tag != JsRead->VFUNC){
 	setplain(tns, "ZonedDateTime", mkn(N_TD_ZDT_CTOR, "ZonedDateTime"));
 	tnow := ref JsRead->Obj;
 	tnow.nkind = OK_PLAIN;
+	if(objproto != nil)
+		tnow.proto = objproto;
+	setplain(tnow, "@@toStringTag", mkstr("Temporal.Now"));
+	pfset(tnow, "@@toStringTag", P_NONENUM | P_NONWRITE, 1);
 	setplain(tnow, "instant", mkn(N_TD_NOW_INSTANT, "instant"));
 	setplain(tnow, "plainDateISO", mkn(N_TD_NOW_PDATE, "plainDateISO"));
 	setplain(tnow, "plainDateTimeISO", mkn(N_TD_NOW_PDT, "plainDateTimeISO"));
