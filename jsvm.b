@@ -869,12 +869,10 @@ setmethod_native(g: ref G, rr: ref JsRead->R, av: JsRead->V,
 	res.nkind = OK_SET;
 	res.proto = setproto;
 	if(id == N_SET_INTERSECTION && olive <= osz2){
-		snapI := newlist();
-		for(i = 0; i < o.nelem; i++)
-			if(!setslot_hole(o.elems[i]))
-				listpush(snapI, o.elems[i]);
-		for(i = 0; i < snapI.nelem; i++){
-			iv := snapI.elems[i];
+		for(i = 0; i < o.nelem; i++){
+			if(setslot_hole(o.elems[i]))
+				continue;
+			iv := o.elems[i];
 			if(setrec_has(g, rr, av, hf, iv) &&
 			   !setloc_has(res, iv))
 				listpush(res, iv);
@@ -8597,10 +8595,43 @@ uriunreserved(c: int, comp: int): int
 	return 0;
 }
 
+utf8ascii: array of string;
+utf8bytes: array of byte;
+pcthex: array of string;
+hexvtab: array of int;
+
+uriinit()
+{
+	if(pcthex != nil)
+		return;
+	utf8bytes = array[4] of byte;
+	hexvtab = array[128] of int;
+	hx := "0123456789ABCDEF";
+	pcthex = array[256] of string;
+	for(i := 0; i < 256; i++)
+		pcthex[i] = "%" + hx[i/16:i/16+1] +
+			hx[i%16:i%16+1];
+	for(i = 0; i < 128; i++)
+		hexvtab[i] = rxhex(i);
+}
+
 # append one code point encoded as UTF-8 (sys->sprint("%c") drops NUL)
 utf8app(out: string, cp: int): string
 {
-	bs := array[4] of byte;
+	if(cp >= 0 && cp < 128){
+		if(utf8ascii == nil){
+			utf8ascii = array[128] of string;
+			for(i := 0; i < 128; i++){
+				b1 := array[1] of byte;
+				b1[0] = byte i;
+				utf8ascii[i] = string b1;
+			}
+		}
+		return out + utf8ascii[cp];
+	}
+	if(utf8bytes == nil)
+		utf8bytes = array[4] of byte;
+	bs := utf8bytes;
 	n := 1;
 	if(cp < 128)
 		bs[0] = byte cp;
@@ -8625,7 +8656,7 @@ utf8app(out: string, cp: int): string
 
 urienc(s: string, comp: int): string
 {
-	hex := "0123456789ABCDEF";
+	uriinit();
 	out := "";
 	ii := 0;
 	start: int;
@@ -8650,55 +8681,30 @@ urienc(s: string, comp: int): string
 			continue;
 		}
 		if(c < 128)
-			out += "%" + hex[c/16:c/16+1] +
-				hex[c%16:c%16+1];
-		else if(c < 2048)
-			out += "%" + hex[(192+(c>>6))/16:
-				(192+(c>>6))/16+1] +
-				hex[(192+(c>>6))%16:
-				(192+(c>>6))%16+1] +
-				"%" + hex[(128+(c&63))/16:
-				(128+(c&63))/16+1] +
-				hex[(128+(c&63))%16:
-				(128+(c&63))%16+1];
-		else if(c < 65536)
-			out += "%" + hex[(224+(c>>12))/16:
-				(224+(c>>12))/16+1] +
-				hex[(224+(c>>12))%16:
-				(224+(c>>12))%16+1] +
-				"%" + hex[(128+((c>>6)&63))/16:
-				(128+((c>>6)&63))/16+1] +
-				hex[(128+((c>>6)&63))%16:
-				(128+((c>>6)&63))%16+1] +
-				"%" + hex[(128+(c&63))/16:
-				(128+(c&63))/16+1] +
-				hex[(128+(c&63))%16:
-				(128+(c&63))%16+1];
-		else
-			out += "%" + hex[(240+(c>>18))/16:
-				(240+(c>>18))/16+1] +
-				hex[(240+(c>>18))%16:
-				(240+(c>>18))%16+1] +
-				"%" + hex[(128+((c>>12)&63))/16:
-				(128+((c>>12)&63))/16+1] +
-				hex[(128+((c>>12)&63))%16:
-				(128+((c>>12)&63))%16+1] +
-				"%" + hex[(128+((c>>6)&63))/16:
-				(128+((c>>6)&63))/16+1] +
-				hex[(128+((c>>6)&63))%16:
-				(128+((c>>6)&63))%16+1] +
-				"%" + hex[(128+(c&63))/16:
-				(128+(c&63))/16+1] +
-				hex[(128+(c&63))%16:
-				(128+(c&63))%16+1];
+			out += pcthex[c];
+		else if(c < 2048){
+			out += pcthex[192+(c>>6)];
+			out += pcthex[128+(c&63)];
+		}else if(c < 65536){
+			out += pcthex[224+(c>>12)];
+			out += pcthex[128+((c>>6)&63)];
+			out += pcthex[128+(c&63)];
+		}else{
+			out += pcthex[240+(c>>18)];
+			out += pcthex[128+((c>>12)&63)];
+			out += pcthex[128+((c>>6)&63)];
+			out += pcthex[128+(c&63)];
+		}
 	}
 	return out;
 }
 
 uridec(s: string, comp: int): string
 {
+	uriinit();
 	out := "";
 	i := 0;
+	bs := array[4] of int;
 	while(i < len s){
 		if(s[i] != '%'){
 			out += s[i:i+1];
@@ -8707,11 +8713,12 @@ uridec(s: string, comp: int): string
 		}
 		if(i + 2 >= len s)
 			errthrow(E_URI, "URI malformed");
-		hi := hexdig(int s[i+1]);
-		lo := hexdig(int s[i+2]);
-		if(hi < 0 || lo < 0)
+		c1 := int s[i+1];
+		c2h := int s[i+2];
+		if(c1 >= 128 || c2h >= 128 ||
+		   hexvtab[c1] < 0 || hexvtab[c2h] < 0)
 			errthrow(E_URI, "URI malformed");
-		b := hi * 16 + lo;
+		b := hexvtab[c1] * 16 + hexvtab[c2h];
 		if(!comp && (b == ';' || b == '/' || b == '?' || b == ':' ||
 		   b == '@' || b == '&' || b == '=' || b == '+' || b == '$' ||
 		   b == ',' || b == '#')){
@@ -8733,18 +8740,18 @@ uridec(s: string, comp: int): string
 			need = 3;
 		if(need < 0)
 			errthrow(E_URI, "URI malformed");
-		bs := array[4] of int;
 		bs[0] = b;
 		j := i;
 		for(k := 1; k <= need; k++){
 			j += 3;
 			if(j + 2 >= len s || s[j] != '%')
 				errthrow(E_URI, "URI malformed");
-			h2 := hexdig(int s[j+1]);
-			l2 := hexdig(int s[j+2]);
-			if(h2 < 0 || l2 < 0)
+			h1b := int s[j+1];
+			h2b := int s[j+2];
+			if(h1b >= 128 || h2b >= 128 ||
+			   hexvtab[h1b] < 0 || hexvtab[h2b] < 0)
 				errthrow(E_URI, "URI malformed");
-			c2 := h2 * 16 + l2;
+			c2 := hexvtab[h1b] * 16 + hexvtab[h2b];
 			if((c2 & 192) != 128)
 				errthrow(E_URI, "URI malformed");
 			bs[k] = c2;
