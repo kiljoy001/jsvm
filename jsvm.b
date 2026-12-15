@@ -50810,7 +50810,23 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(nm == "")
 			return mkundef();
 		(lk, lf, li) := dynlocate(evalparent, nm);
-		if(lk == 1 || lk == 2)
+		if(lk == 1){
+			lex0 := 0;
+			if(lf != nil && lf.f != nil){
+				slot0 := li;
+				idx0 := slot0;
+				if(fisqjs(lf.f) != 0)
+					idx0 = slot0 - lf.f.nargs;
+				if(idx0 >= 0 && idx0 < len lf.f.locals){
+					fl0 := lf.f.locals[idx0].flags;
+					if((fl0 & 16r20) != 0 ||
+					   (fl0 & 15) == 3)
+						lex0 = 1;
+				}
+			}
+			if(lex0 == 0)
+				return mkundef();
+		}else if(lk == 2 || lk == 3)
 			return mkundef();
 		vf := dynvarframe(evalparent);
 		if(vf != nil && vf.f != rootfunc){
@@ -59984,6 +60000,16 @@ objkeys(o: ref JsRead->Obj): ref JsRead->Obj
 	return enumkeystrings(mkobj(o));
 }
 
+strhash(s: string): int
+{
+	h := 0;
+	for(i := 0; i < len s; i++)
+		h = h * 131 + int s[i];
+	if(h < 0)
+		h = -h;
+	return h;
+}
+
 ownkeyidx(s: string): int
 {
 	if(s == "" || len s > 10)
@@ -60064,38 +60090,82 @@ objkeysall(o: ref JsRead->Obj): ref JsRead->Obj
 			   rv.tag != JsRead->VFUNC)
 				typethrow("ownKeys result is not an object");
 			ks := materialize(rv);
+			keys := array[ks.nelem + 1] of string;
 			for(kq := 0; kq < ks.nelem; kq++){
 				kv := ks.elems[kq];
 				if(kv.tag != JsRead->VSTR &&
 				   !(kv.tag == JsRead->VOBJ &&
 				     kv.o.nkind == OK_SYMBOL))
 					typethrow("ownKeys element is not a property key");
+				keys[kq] = propekey(kv);
 			}
-			for(ki := 0; ki < ks.nelem; ki++)
-				for(kj := ki + 1; kj < ks.nelem; kj++)
-					if(sameval(ks.elems[ki],
-					   ks.elems[kj]))
+			cap := 4;
+			while(cap < ks.nelem * 2 + 2)
+				cap = cap * 2;
+			mask := cap - 1;
+			ht := array[cap] of int;
+			for(kq = 0; kq < ks.nelem; kq++){
+				pos := strhash(keys[kq]) & mask;
+				for(;;){
+					if(ht[pos] == 0)
+						break;
+					if(keys[ht[pos]-1] == keys[kq])
 						typethrow("ownKeys duplicate");
+					pos = (pos + 1) & mask;
+				}
+				ht[pos] = kq + 1;
+			}
 			tv := o.pval;
 			if(tv.tag == JsRead->VOBJ){
 				tk := objkeysall(tv.o);
+				tkeys := array[tk.nelem + 1] of string;
+				tcap := 4;
+				while(tcap < tk.nelem * 2 + 2)
+					tcap = tcap * 2;
+				tmask := tcap - 1;
+				tht := array[tcap] of int;
 				for(ti := 0; ti < tk.nelem; ti++){
 					tn := propekey(tk.elems[ti]);
+					tkeys[ti] = tn;
+					pos := strhash(tn) & tmask;
+					for(;;){
+						if(tht[pos] == 0)
+							break;
+						pos = (pos + 1) & tmask;
+					}
+					tht[pos] = ti + 1;
+				}
+				for(ti = 0; ti < tk.nelem; ti++){
+					tn := tkeys[ti];
+					pos := strhash(tn) & mask;
 					found := 0;
-					for(ki = 0; ki < ks.nelem; ki++)
-						if(propekey(ks.elems[ki]) == tn)
+					for(;;){
+						if(ht[pos] == 0)
+							break;
+						if(keys[ht[pos]-1] == tn){
 							found = 1;
+							break;
+						}
+						pos = (pos + 1) & mask;
+					}
 					if(!found && ((inv_flags(tv, tn) &
 					    P_NONCONF) != 0 || inv_frozen(tv)))
 						typethrow("ownKeys invariant");
 				}
 				if(inv_frozen(tv)){
-					for(ki = 0; ki < ks.nelem; ki++){
-						kn2 := propekey(ks.elems[ki]);
+					for(ki2 := 0; ki2 < ks.nelem; ki2++){
+						kn2 := keys[ki2];
+						pos := strhash(kn2) & tmask;
 						f2 := 0;
-						for(ti := 0; ti < tk.nelem; ti++)
-							if(propekey(tk.elems[ti]) == kn2)
+						for(;;){
+							if(tht[pos] == 0)
+								break;
+							if(tkeys[tht[pos]-1] == kn2){
 								f2 = 1;
+								break;
+							}
+							pos = (pos + 1) & tmask;
+						}
 						if(!f2)
 							typethrow("ownKeys invariant");
 					}
