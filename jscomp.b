@@ -171,9 +171,37 @@ evalprivhas(name: string): int
 
 isalpha(c: int): int
 {
-	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-		c == '_' || c == '$' || c == 16r2118 || c == 16r212E ||
-		c == 16r309B || c == 16r309C;
+	if((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+	   c == '_' || c == '$' || c == 16r2118 || c == 16r212E ||
+	   c == 16r309B || c == 16r309C)
+		return 1;
+	if((c >= 16r88F && c <= 16r88F) ||
+	   (c >= 16rC5C && c <= 16rC5C) ||
+	   (c >= 16rCDC && c <= 16rCDC) ||
+	   (c >= 16rA7CE && c <= 16rA7CF) ||
+	   (c >= 16rA7D2 && c <= 16rA7D2) ||
+	   (c >= 16rA7D4 && c <= 16rA7D4) ||
+	   (c >= 16rA7F1 && c <= 16rA7F1) ||
+	   (c >= 16r10940 && c <= 16r10959) ||
+	   (c >= 16r10EC5 && c <= 16r10EC7) ||
+	   (c >= 16r11DB0 && c <= 16r11DDB) ||
+	   (c >= 16r16EA0 && c <= 16r16EB8) ||
+	   (c >= 16r16EBB && c <= 16r16ED3) ||
+	   (c >= 16r16FF2 && c <= 16r16FF6) ||
+	   (c >= 16r187F8 && c <= 16r187FF) ||
+	   (c >= 16r18D09 && c <= 16r18D1E) ||
+	   (c >= 16r18D80 && c <= 16r18DF2) ||
+	   (c >= 16r1E6C0 && c <= 16r1E6DE) ||
+	   (c >= 16r1E6E0 && c <= 16r1E6E2) ||
+	   (c >= 16r1E6E4 && c <= 16r1E6E5) ||
+	   (c >= 16r1E6E7 && c <= 16r1E6ED) ||
+	   (c >= 16r1E6F0 && c <= 16r1E6F4) ||
+	   (c >= 16r1E6FE && c <= 16r1E6FF) ||
+	   (c >= 16r2B73A && c <= 16r2B73F) ||
+	   (c >= 16r2CEA2 && c <= 16r2CEAD) ||
+	   (c >= 16r323B0 && c <= 16r33479))
+		return 1;
+	return 0;
 }
 
 isdigit(c: int): int
@@ -183,9 +211,21 @@ isdigit(c: int): int
 
 isalnum(c: int): int
 {
-	return isalpha(c) || isdigit(c) || c == 16rB7 || c == 16r387 ||
-		(c >= 16r1369 && c <= 16r1371) || c == 16r19DA ||
-		c == 16r200C || c == 16r200D;
+	if(isalpha(c) || isdigit(c) || c == 16rB7 || c == 16r387 ||
+	   (c >= 16r1369 && c <= 16r1371) || c == 16r19DA ||
+	   c == 16r200C || c == 16r200D)
+		return 1;
+	if((c >= 16r1ACF && c <= 16r1ADD) ||
+	   (c >= 16r1AE0 && c <= 16r1AEB) ||
+	   (c >= 16r10EFA && c <= 16r10EFB) ||
+	   (c >= 16r11B60 && c <= 16r11B67) ||
+	   (c >= 16r11DE0 && c <= 16r11DE9) ||
+	   (c >= 16r1E6E3 && c <= 16r1E6E3) ||
+	   (c >= 16r1E6E6 && c <= 16r1E6E6) ||
+	   (c >= 16r1E6EE && c <= 16r1E6EF) ||
+	   (c >= 16r1E6F5 && c <= 16r1E6F5))
+		return 1;
+	return 0;
 }
 
 puttok(k: int, s: string, iv: int, rv: real, nl: int)
