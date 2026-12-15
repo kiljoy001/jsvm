@@ -11569,6 +11569,7 @@ htmlattr(s: string): string
 strlowtab: array of int;
 strupptab: array of int;
 strfoldtab: array of int;
+strmaptab: array of int;
 
 strinitcase()
 {
@@ -12137,10 +12138,9 @@ iscased(c: int): int
 	return 0;
 }
 
-strmap(s: string, upper: int): string
+strmaptabinit(): array of int
 {
-	out := "";
-	tab := array[] of {
+	return array[] of {
 		0, 304, 2, 105, 775, 0, 902, 1, 940, 0, 905, 1,
 		942, 0, 911, 1, 974, 0, 1333, 1, 1381, 0, 1339, 1,
 		1387, 0, 1341, 1, 1389, 0, 1348, 1, 1396, 0, 1350, 1,
@@ -12209,6 +12209,14 @@ strmap(s: string, upper: int): string
 		1, 64277, 2, 1348, 1339, 1, 64278, 2, 1358, 1350, 1, 64279,
 		2, 1348, 1341,
 	};
+}
+
+strmap(s: string, upper: int): string
+{
+	out := "";
+	if(strmaptab == nil)
+		strmaptab = strmaptabinit();
+	tab := strmaptab;
 	for(i := 0; i < len s; i++){
 		c := int s[i];
 		found := 0;
