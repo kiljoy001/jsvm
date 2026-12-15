@@ -14794,8 +14794,16 @@ tdinstant_str3(sec: big, nsec: int, fdigits: int, hasf: int,
 			nsec / 1000 % 1000, nsec % 1000, fdigits, hasf);
 	if(zonegiven == 0)
 		out += "Z";
-	else
-		out += tzoffstr(off);
+	else{
+		aoff := off;
+		osg := 1;
+		if(aoff < 0){
+			osg = -1;
+			aoff = -aoff;
+		}
+		offr := osg * ((aoff + 30) / 60) * 60;
+		out += tzoffstr(offr);
+	}
 	return out;
 }
 
@@ -17439,6 +17447,109 @@ tdtotalrelcal(st: ref JsRead->Obj, en: ref JsRead->Obj,
 	return tdtotwb(numw, unitlen);
 }
 
+tdzdtcmp(a: ref JsRead->Obj, b: ref JsRead->Obj): int
+{
+	if(a.tsec < b.tsec)
+		return -1;
+	if(a.tsec > b.tsec)
+		return 1;
+	if(a.tnsec < b.tnsec)
+		return -1;
+	if(a.tnsec > b.tnsec)
+		return 1;
+	return 0;
+}
+
+tdzdtaddunit(o: ref JsRead->Obj, unit: string,
+             k: int): ref JsRead->Obj
+{
+	r := ref Dur;
+	if(unit == "day")
+		r.d = big k;
+	else if(unit == "week")
+		r.w = big k;
+	else if(unit == "month")
+		r.mo = big k;
+	else
+		r.y = big k;
+	v := tdzdtadd(o, r, 1);
+	return v.o;
+}
+
+tdzdtepdiff(a: ref JsRead->Obj,
+            b: ref JsRead->Obj): ref JsRead->Big
+{
+	g := wbmulbig(wbfrombig(a.tsec - b.tsec),
+		big 1000000000);
+	return wbadd(g, wbfrombig(big (a.tnsec - b.tnsec)), 0);
+}
+
+# Duration.total for a ZonedDateTime relativeTo in calendar units
+tdzdtreltotal(st: ref JsRead->Obj, en: ref JsRead->Obj,
+              unit: string): real
+{
+	sgn := tdzdtcmp(en, st);
+	if(sgn == 0)
+		return 0.0;
+	if(sgn < 0)
+		sgn = -1;
+	else
+		sgn = 1;
+	n: int;
+	if(unit == "day")
+		n = daysfrom(en.ty, en.tm, en.td) -
+			daysfrom(st.ty, st.tm, st.td);
+	else if(unit == "week")
+		n = (daysfrom(en.ty, en.tm, en.td) -
+			daysfrom(st.ty, st.tm, st.td)) / 7;
+	else if(unit == "month")
+		n = (en.ty - st.ty) * 12 + (en.tm - st.tm);
+	else
+		n = en.ty - st.ty;
+	for(gd := 0; gd < 10000; gd++){
+		m0 := tdzdtaddunit(st, unit, n);
+		if(sgn > 0){
+			if(tdzdtcmp(m0, en) > 0){
+				n--;
+				continue;
+			}
+			m1 := tdzdtaddunit(st, unit, n + 1);
+			if(tdzdtcmp(m1, en) <= 0){
+				n++;
+				continue;
+			}
+		}else{
+			if(tdzdtcmp(m0, en) < 0){
+				n++;
+				continue;
+			}
+			m1 := tdzdtaddunit(st, unit, n - 1);
+			if(tdzdtcmp(m1, en) >= 0){
+				n--;
+				continue;
+			}
+		}
+		break;
+	}
+	mid := tdzdtaddunit(st, unit, n);
+	nxt := tdzdtaddunit(st, unit, n + sgn);
+	rem := tdzdtepdiff(en, mid);
+	span := tdzdtepdiff(nxt, mid);
+	if(rem.neg != 0)
+		rem = wbmk(0, rem.limbs[0], rem.limbs[1]);
+	if(span.neg != 0)
+		span = wbmk(0, span.limbs[0], span.limbs[1]);
+	an := n;
+	if(an < 0)
+		an = -an;
+	numw := wbmulbig(span, big an);
+	numw = wbadd(numw, rem, 0);
+	if(sgn < 0)
+		numw = wbmk(1, numw.limbs[0], numw.limbs[1]);
+	den := span.limbs[0];
+	return tdtotwb(numw, den);
+}
+
 tdtotalrel(st: ref JsRead->Obj, dr: ref Dur,
            dunit: string): real
 {
@@ -17454,7 +17565,7 @@ tdtotalrel(st: ref JsRead->Obj, dr: ref Dur,
 			return tdtotwb(wbfromep(dsec, dn),
 				tdunitns(dunit));
 		}
-		return tdtotalrelcal(st, en, dunit);
+		return tdzdtreltotal(st, en, dunit);
 	}
 	en := tdaddpdt(st, dr, 1);
 	return tdtotalrelcal(st, en, dunit);
@@ -19603,7 +19714,17 @@ tdpdtaddobj(o: ref JsRead->Obj, r: ref Dur, sg: int): ref JsRead->Obj
 	if(monthsb > big 10000000 || monthsb < big -10000000)
 		errthrow(E_RANGE, "datetime out of range");
 	months := int monthsb;
-	(ny, nm, nd) := tdaddmonths(o.ty, o.tm, o.td, months);
+	ny: int;
+	nm: int;
+	nd: int;
+	if(tdcalreal(cal) == 1){
+		(cy, cm, cd) := tdi2c(cal, o.ty, o.tm, o.td);
+		(cny, cnm, cnd) := tdcaladdup(cal, cy, cm, cd,
+			sg * int r.y, sg * int r.mo);
+		(ny, nm, nd) = tdc2i(cal, cny, cnm, cnd);
+	}else{
+		(ny, nm, nd) = tdaddmonths(o.ty, o.tm, o.td, months);
+	}
 	daybase := daysfrom(ny, nm, nd);
 	lt := wbfromep(big daybase * big 86400 +
 		big (o.th * 3600 + o.tmi * 60 + o.ts),
@@ -19764,12 +19885,17 @@ tdzdtadd(o: ref JsRead->Obj, r: ref Dur, sg: int): JsRead->V
 	if(day0b > big 2147483000 || day0b < big -2147483000)
 		errthrow(E_RANGE, "date out of range");
 	day0 := int day0b;
-	(lseca, lnseca) := tdmkep(day0, o.th, o.tmi, o.ts,
-		o.tms, o.tus, o.tns, 0);
-	(asec, aoff) := tzutc(o.tstr, lseca);
-	ansec := lnseca;
 	dn := tddurtimewide(r);
-	lt := wbfromep(asec, ansec);
+	lt: ref JsRead->Big;
+	if(r.y == big 0 && r.mo == big 0 && r.w == big 0 &&
+	   r.d == big 0)
+		lt = wbfromep(o.tsec, o.tnsec);
+	else{
+		(lseca, lnseca) := tdmkep(day0, o.th, o.tmi, o.ts,
+			o.tms, o.tus, o.tns, 0);
+		(asec, aoff) := tzutc(o.tstr, lseca);
+		lt = wbfromep(asec, lnseca);
+	}
 	if(sg < 0)
 		lt = wbadd(lt, dn, 1);
 	else
@@ -38832,6 +38958,18 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 							tdrelcur = tdrelparse(rel);
 					}else if(o3.tag != JsRead->VUNDEF)
 						rel = o3;
+				}
+				hasdate := da.y != big 0 || da.mo != big 0 ||
+					da.w != big 0 || da.d != big 0 ||
+					db.y != big 0 || db.mo != big 0 ||
+					db.w != big 0 || db.d != big 0;
+				if(hasdate && rel.tag != JsRead->VUNDEF &&
+				   tdrelcur != nil && tdrelcur.cls == TD_ZDT){
+					tdreldurcheck(da);
+					tdreldurcheck(db);
+					ea := tdzdtadd(tdrelcur, da, 1);
+					eb := tdzdtadd(tdrelcur, db, 1);
+					return mkint(tdzdtcmp(ea.o, eb.o));
 				}
 				cal := da.y != big 0 || da.mo != big 0 || da.w != big 0 ||
 					db.y != big 0 || db.mo != big 0 || db.w != big 0 ||
