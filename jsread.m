@@ -15,6 +15,7 @@ Then: adt {
 	onf:	V;
 	onr:	V;
 	deriv:	V;
+	owner:	int;
 };
 
 Local: adt {

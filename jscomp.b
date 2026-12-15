@@ -887,7 +887,7 @@ numvaltxt(txt: string, ishex: int): (int, real)
 	i := 0;
 	if(ishex){
 		v := 0;
-		for(; i < len txt; i++){
+		for(i = 2; i < len txt; i++){
 			h := hexval(txt[i]);
 			if(h < 0) break;
 			v = v * 16 + h;

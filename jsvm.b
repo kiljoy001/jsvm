@@ -231,7 +231,10 @@ N_SAB_BYTELEN, N_AGEN_NEXT, N_AGEN_RETURN, N_AGEN_THROW, N_REG_INPUT_SET, N_TMPL
 N_PRIVGET, N_PRIVSET, N_PRIVIN, N_PRIVTARGET, N_BIGLIT,
 N_GLXDEF, N_GLXSET, N_SCRCHECK, N_DYNSETVAR, N_IMPORTJOB, N_MODCB,
 N_USING_NEW, N_USING_ADD, N_USING_DISPOSE, N_USING_DISPOSE_ERR,
-N_USING_STEP, N_USING_STEPERR: con iota;
+N_USING_STEP, N_USING_STEPERR,
+N_AGENT_START, N_AGENT_BROADCAST, N_AGENT_RECEIVE, N_AGENT_REPORT,
+N_AGENT_GETREPORT, N_AGENT_LEAVING, N_AGENT_SLEEP, N_AGENT_MONOTONIC,
+N_SHADOW_CTOR, N_SHADOW_EVALUATE, N_SHADOW_IMPORTVALUE: con iota;
 
 # Temporal instance classes (Obj.cls for OK_PLAIN instances)
 TD_NONE, TD_PDATE, TD_PTIME, TD_DATETIME, TD_DURATION, TD_INSTANT,
@@ -316,6 +319,7 @@ Task: adt {
 	cb:	JsRead->V;	# callback (timer/event/job) or unused
 	p:	JsRead->V;	# promise to settle (fetch/job)
 	v:	JsRead->V;	# value (fetch body/job argument)
+	owner:	int;		# agent context id, 0 for main
 };
 
 FetchJob: adt {
@@ -323,7 +327,81 @@ FetchJob: adt {
 	p:	JsRead->V;
 };
 
+AThread: adt {
+	go:	chan of int;
+	state:	int;
+	ag:	ref Agent;
+	ctx:	ref ECtx;
+};
+
+Agent: adt {
+	id:	int;
+	src:	string;
+	cb:	JsRead->V;
+	sab:	JsRead->V;
+	evaled:	int;
+	g:	ref G;
+	glx:	ref G;
+	gobj:	ref JsRead->Obj;
+	t:	ref AThread;
+	waitres: string;
+};
+
+Realm: adt {
+	g:	ref G;
+	glx:	ref G;
+	gobj:	ref JsRead->Obj;
+	rr:	ref JsRead->R;
+};
+
+ECtx: adt {
+	curg:		ref G;
+	glx:		ref G;
+	currr:		ref JsRead->R;
+	curgobj:	ref JsRead->Obj;
+	curstrict:	int;
+	constructing:	int;
+	natctor:	int;
+	setok:		int;
+	defok:		int;
+	throwval:	JsRead->V;
+	throwttfn:	JsRead->V;
+	newtargetv:	JsRead->V;
+	yieldval:	JsRead->V;
+	curop:		int;
+	curpc:		int;
+	lastfield:	string;
+	forinseen:	array of string;
+	scriptevalmode:	int;
+	curfr:		ref Frame;
+	callDepth:	int;
+	evalparent:	ref Frame;
+	pendingevalup:	ref Frame;
+	evalargscope:	int;
+	evalrootscope:	int;
+	evalargscopenext: int;
+	dynstrict:	int;
+	evalvisslots:	array of int;
+	nevalvis:	int;
+	evalvisslotsnext: array of int;
+	nevalvisnext:	int;
+	evalcaps:	array of ref Frame;
+	evalcapn:	int;
+	gbase:		int;
+	g_rou:		int;
+	g_roi:		int;
+	g_ron:		int;
+	annexgnames:	array of string;
+	rxinput:	string;
+	rxlast:		string;
+	rxlastparen:	string;
+	rxleft:		string;
+	textcap:	string;
+	rxright:	string;
+};
+
 timerch: chan of ref Task;
+wakech: chan of ref Task;
 evch: chan of ref Task;
 fetchch: chan of ref Task;
 jobs:	list of ref Task;
@@ -365,6 +443,23 @@ glx: ref G;
 scriptevalmode: int;
 currr: ref JsRead->R;
 atomwaiters: list of ref JsRead->Obj;
+TH_DONE, TH_IDLE, TH_RUN, TH_WAIT, TH_BWAIT: con iota;
+agents: array of ref Agent;
+nagents: int;
+mainth: ref AThread;
+active_thread: ref AThread;
+activeagent: ref Agent;
+agent_t0: int;
+agent_reports: array of string;
+agent_report_n: int;
+agent_report_h: int;
+jobrunning: int;
+realms: array of ref Realm;
+nrealms: int;
+mainrealm: ref Realm;
+cur_realm: ref Realm;
+shadow_evaling: int;
+shadowproto: ref JsRead->Obj;
 moddir: string;
 modspec: array of string;
 modns: array of JsRead->V;
@@ -3648,6 +3743,9 @@ callable(v: JsRead->V): int
 		return 1;
 	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_PROXY)
 		return callable(v.o.pval);
+	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_PLAIN &&
+	   v.o.tstr == "@@wrap")
+		return 1;
 	if(v.tag == JsRead->VOBJ && v.o == funcproto)
 		return 1;
 	return 0;
@@ -4072,7 +4170,8 @@ newpromise(): JsRead->V
 	return mkobj(o);
 }
 
-enqueue(f: JsRead->V, val: JsRead->V, deriv: JsRead->V, bad: int)
+enqueue(f: JsRead->V, val: JsRead->V, deriv: JsRead->V, bad: int,
+	owner: int)
 {
 	t := ref Task;
 	t.kind = TK_JOB;
@@ -4080,6 +4179,7 @@ enqueue(f: JsRead->V, val: JsRead->V, deriv: JsRead->V, bad: int)
 	t.cb = f;
 	t.v = val;
 	t.p = deriv;
+	t.owner = owner;
 	if(jobs == nil)
 		jobs = t :: nil;
 	else{
@@ -4095,26 +4195,27 @@ enqueue(f: JsRead->V, val: JsRead->V, deriv: JsRead->V, bad: int)
 
 attach(src: JsRead->V, onf: JsRead->V, onr: JsRead->V, deriv: JsRead->V)
 {
+	ow := agent_owner();
 	if(!callable(onf))
 		onf = mkundef();
 	if(!callable(onr))
 		onr = mkundef();
 	if(src.tag != JsRead->VOBJ || src.o.nkind != OK_PROMISE){
-		enqueue(onf, src, deriv, 0);
+		enqueue(onf, src, deriv, 0, ow);
 		return;
 	}
 	if(src.o.pstate != 0){
 		if(src.o.pstate == 1)
-			enqueue(onf, src.o.pval, deriv, 0);
+			enqueue(onf, src.o.pval, deriv, 0, ow);
 		else
-			enqueue(onr, src.o.pval, deriv, 1);
+			enqueue(onr, src.o.pval, deriv, 1, ow);
 		return;
 	}
 	n := src.o.nthen;
 	nt := array[n+1] of JsRead->Then;
 	for(i := 0; i < n; i++)
 		nt[i] = src.o.thens[i];
-	nt[n] = JsRead->Then(onf, onr, deriv);
+	nt[n] = JsRead->Then(onf, onr, deriv, ow);
 	src.o.thens = nt;
 	src.o.nthen = n + 1;
 }
@@ -4154,7 +4255,8 @@ resolvep(p: JsRead->V, v: JsRead->V)
 			bo.pval = mknative(N_THENJOB);
 			bo.gfn = mkobj(st);
 			bo.off = -1;
-			enqueue(mkobj(bo), mkundef(), mkundef(), 0);
+			enqueue(mkobj(bo), mkundef(), mkundef(), 0,
+				agent_owner());
 			return;
 		}
 	}
@@ -4164,7 +4266,7 @@ resolvep(p: JsRead->V, v: JsRead->V)
 	ts := p.o.thens;
 	p.o.nthen = 0;
 	for(i := 0; i < n; i++)
-		enqueue(ts[i].onf, v, ts[i].deriv, 0);
+		enqueue(ts[i].onf, v, ts[i].deriv, 0, ts[i].owner);
 }
 
 # fulfill without the thenable lookup (a deferred namespace must not
@@ -4179,7 +4281,7 @@ fulfillp(p: JsRead->V, v: JsRead->V)
 	ts := p.o.thens;
 	p.o.nthen = 0;
 	for(i := 0; i < n; i++)
-		enqueue(ts[i].onf, v, ts[i].deriv, 0);
+		enqueue(ts[i].onf, v, ts[i].deriv, 0, ts[i].owner);
 }
 
 rejectp(p: JsRead->V, v: JsRead->V)
@@ -4192,7 +4294,7 @@ rejectp(p: JsRead->V, v: JsRead->V)
 	ts := p.o.thens;
 	p.o.nthen = 0;
 	for(i := 0; i < n; i++)
-		enqueue(ts[i].onr, v, ts[i].deriv, 1);
+		enqueue(ts[i].onr, v, ts[i].deriv, 1, ts[i].owner);
 }
 
 promisespecies(thisv: JsRead->V): JsRead->V
@@ -4238,23 +4340,33 @@ runjobs(g: ref G, rr: ref JsRead->R)
 		t := hd jobs;
 		jobs = tl jobs;
 		r: JsRead->V;
+		ow := agent_job_enter(t.owner);
 		if(t.cb.tag == JsRead->VUNDEF || !callable(t.cb)){
 			settlecap(t.p, t.v, t.bad);
+			agent_job_leave(ow);
 			continue;
 		}
 		threw := 0;
+		left := 0;
 		{
-			r = callv(g, rr, t.cb, mkundef(),
+			r = callv(curg, currr, t.cb, mkundef(),
 				array[1] of {* => t.v});
 		} exception e {
+		"vm:agentleave" =>
+			left = 1;
 		"*" =>
 			tv := throwval;
 			throwval.tag = JsRead->VUNDEF;
 			settlecap(t.p, tv, 1);
 			threw = 1;
 		}
+		if(left != 0){
+			agent_job_leave(ow);
+			continue;
+		}
 		if(threw == 0)
 			settlecap(t.p, r, 0);
+		agent_job_leave(ow);
 	}
 }
 
@@ -5877,6 +5989,8 @@ nativeName(id: int): string
 		return "Symbol";
 	if(id == N_PROXY_CTOR)
 		return "Proxy";
+	if(id == N_SHADOW_CTOR)
+		return "ShadowRealm";
 	if(id == N_TYPEDARRAY_CTOR)
 		return "TypedArray";
 	if(id == N_ITER_CTOR)
@@ -11177,8 +11291,11 @@ atomtoint(v: JsRead->V, o: ref JsRead->Obj, wait: int): int
 	if(v.tag == JsRead->VUNDEF)
 		return -1;
 	x := numval(toprim(curg, currr, v, "number"));
-	if(isnanx(x))
-		return -1;
+	if(isnanx(x)){
+		if(wait != 0)
+			return -1;
+		return 0;
+	}
 	if(isinfx(x)){
 		if(x < 0.0)
 			return 0;
@@ -11219,6 +11336,7 @@ atomics_native(g: ref G, rr: ref JsRead->R, id: int,
 		return mkbool(x0 == 1.0 || x0 == 2.0 ||
 			x0 == 4.0 || x0 == 8.0);
 	}
+	agent_tick();
 	waitable := 0;
 	if(id == N_ATOMICS_WAIT || id == N_ATOMICS_NOTIFY ||
 	   id == N_ATOMICS_WAITASYNC)
@@ -11243,6 +11361,31 @@ atomics_native(g: ref G, rr: ref JsRead->R, id: int,
 			return mkobj(resne);
 		}
 		if(id == N_ATOMICS_WAIT){
+			if(activeagent != nil && active_thread != nil &&
+			   active_thread.ag == activeagent &&
+			   jobrunning == 0){
+				if(tmo == 0)
+					return mkstr("timed-out");
+				dl := -1;
+				if(tmo > 0)
+					dl = sys->millisec() + tmo;
+				w := ref JsRead->Obj;
+				w.nkind = OK_PLAIN;
+				setplain(w, "@@buf", o.pval);
+				setplain(w, "@@addr", mkint(o.off +
+					i * tabytes(k)));
+				setplain(w, "@@sync", mkbool(1));
+				setplain(w, "@@agid",
+					mkint(activeagent.id + 1));
+				setplain(w, "@@dl", mkint(dl));
+				atomwaiters = w :: atomwaiters;
+				activeagent.waitres = "";
+				activeagent.t.state = TH_WAIT;
+				agent_yield(activeagent.t);
+				resw := activeagent.waitres;
+				activeagent.waitres = "";
+				return mkstr(resw);
+			}
 			if(argv != nil && len argv >= 4 &&
 			   argv[3].tag == JsRead->VINT &&
 			   argv[3].b == 0)
@@ -11257,13 +11400,21 @@ atomics_native(g: ref G, rr: ref JsRead->R, id: int,
 			return mkobj(res);
 		}
 		pr := newpromise();
+		dl := -1;
+		if(tmo > 0)
+			dl = sys->millisec() + tmo;
 		w := ref JsRead->Obj;
 		w.nkind = OK_PLAIN;
 		setplain(w, "@@buf", o.pval);
 		setplain(w, "@@addr", mkint(o.off +
 			i * tabytes(k)));
 		setplain(w, "@@p", pr);
+		setplain(w, "@@sync", mkbool(0));
+		setplain(w, "@@agid", mkint(0));
+		setplain(w, "@@dl", mkint(dl));
 		atomwaiters = w :: atomwaiters;
+		if(dl >= 0)
+			spawn waitasync_timeout(w, tmo);
 		setplain(res, "async", mkbool(1));
 		setplain(res, "value", pr);
 		return mkobj(res);
@@ -11276,33 +11427,33 @@ atomics_native(g: ref G, rr: ref JsRead->R, id: int,
 		if(cnt == 0)
 			return mkint(0);
 		addr := o.off + i * tabytes(k);
+		arrw := waiter_array();
+		nw := len arrw;
+		hitw := array[nw] of int;
 		woken := 0;
-		nl2: list of ref JsRead->Obj = nil;
-		rl2: list of ref JsRead->Obj = nil;
-		for(l := atomwaiters; l != nil; l = tl l){
-			w := hd l;
-			match := 0;
+		for(wi := 0; wi < nw; wi++){
 			if(cnt < 0 || woken < cnt){
-				bv := getplain(w, "@@buf");
+				bv := getplain(arrw[wi], "@@buf");
 				if(bv.tag == JsRead->VOBJ &&
 				   o.pval.tag == JsRead->VOBJ &&
 				   bv.o == o.pval.o &&
-				   int numval(getplain(w,
+				   int numval(getplain(arrw[wi],
 				    "@@addr")) == addr){
-					match = 1;
+					hitw[wi] = 1;
 					woken++;
 				}
 			}
-			if(match != 0)
-				rl2 = w :: rl2;
-			else
-				nl2 = w :: nl2;
 		}
+		if(woken == 0)
+			return mkint(0);
+		nl2: list of ref JsRead->Obj = nil;
+		for(wi = 0; wi < nw; wi++)
+			if(hitw[wi] == 0)
+				nl2 = arrw[wi] :: nl2;
 		atomwaiters = nl2;
-		for(l = rl2; l != nil; l = tl l){
-			w := hd l;
-			resolvep(getplain(w, "@@p"), mkstr("ok"));
-		}
+		for(wi = 0; wi < nw; wi++)
+			if(hitw[wi] != 0)
+				wake_waiter(arrw[wi], "ok");
 		return mkint(woken);
 	}
 	i := atomidx(argat(argv, 1), o, 1);
@@ -12566,6 +12717,8 @@ iscallablev(v: JsRead->V): int
 	if(v.tag == JsRead->VOBJ){
 		if(v.o.nkind == OK_BOUND)
 			return 1;
+		if(v.o.nkind == OK_PLAIN && v.o.tstr == "@@wrap")
+			return 1;
 		if(v.o.nkind == OK_PROXY){
 			if(v.o.refkind != 0)
 				typethrow("Cannot perform 'IsCallable' on a proxy that has been revoked");
@@ -13375,6 +13528,9 @@ applycb(g: ref G, rr: ref JsRead->R, cb: JsRead->V)
 
 callv(g: ref G, rr: ref JsRead->R, fv: JsRead->V, recv: JsRead->V, argv: array of JsRead->V): JsRead->V
 {
+	if(fv.tag == JsRead->VOBJ && fv.o.nkind == OK_PLAIN &&
+	   fv.o.tstr == "@@wrap")
+		return shadow_call_wrap(fv, argv);
 	if(fv.tag == JsRead->VOBJ && fv.o.nkind == OK_PROXY){
 		tr := proxytrap(fv, "apply");
 		if(callable(tr)){
@@ -38756,6 +38912,10 @@ wmaphashrebuild(o: ref JsRead->Obj)
 
 native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsRead->V): JsRead->V
 {
+	if(id >= N_AGENT_START && id <= N_AGENT_MONOTONIC)
+		return agent_native(g, rr, id, argv);
+	if(id >= N_SHADOW_CTOR && id <= N_SHADOW_IMPORTVALUE)
+		return shadow_native(g, rr, id, recv, argv);
 	# one-shot: true only when this very native invocation is a [[Construct]]
 	wasctor := natctor;
 	natctor = 0;
@@ -51354,7 +51514,40 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				typethrow("Object.getOwnPropertyDescriptors called on non-object");
 			no := ref JsRead->Obj;
 			no.nkind = OK_PLAIN;
-			if(ov.tag == JsRead->VOBJ){
+			if(ov.tag == JsRead->VOBJ &&
+			   ov.o.nkind == OK_GLOBAL){
+				knl := newlist();
+				for(i = 0; i < curg.n; i++){
+					nm0 := curg.names[i];
+					if(len nm0 >= 2 && nm0[0:2] == "__")
+						continue;
+					if(len nm0 >= 1 && nm0[0] == ' ')
+						continue;
+					if(nm0 == "$ERROR" || nm0 == "$DONOTEVALUATE")
+						continue;
+					listpush(knl, mkstr(nm0));
+				}
+				if(ov.o != nil)
+					for(i = 0; i < ov.o.nprop; i++){
+						nm := ov.o.props[i].name;
+						skip := 0;
+						for(j := 0; j < knl.nelem; j++)
+							if(strval(knl.elems[j]) == nm)
+								skip = 1;
+						if(skip == 0)
+							listpush(knl, mkstr(nm));
+					}
+				for(i = 0; i < knl.nelem; i++){
+					kn := strval(knl.elems[i]);
+					aa := array[2] of JsRead->V;
+					aa[0] = ov;
+					aa[1] = knl.elems[i];
+					dv := native(N_OBJ_DESC, g, rr,
+						recv, aa);
+					if(dv.tag != JsRead->VUNDEF)
+						setplain(no, kn, dv);
+				}
+			}else if(ov.tag == JsRead->VOBJ){
 				ks := objkeysall(ov.o);
 				for(i := 0; i < ks.nelem; i++){
 					kn := propekey(ks.elems[i]);
@@ -51406,6 +51599,18 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				if(gi < 0)
 					return mkundef();
 				setplain(dv, "value", curg.vals[gi]);
+				if(gi < gbase){
+					setplain(dv, "writable", mkbool(1));
+					setplain(dv, "enumerable", mkbool(0));
+					if(kn == "NaN" || kn == "Infinity" ||
+					   kn == "undefined")
+						setplain(dv, "configurable",
+							mkbool(0));
+					else
+						setplain(dv, "configurable",
+							mkbool(1));
+					return mkobj(dv);
+				}
 				setplain(dv, "writable", mkbool(1));
 				setplain(dv, "enumerable", mkbool(1));
 				cf := 0;
@@ -53465,6 +53670,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					glx.lexw[gi] = 2;
 				}
 			}
+		}else if(shadow_evaling != 0){
+			gi2 := lxfind(nm);
+			if(gi2 >= 0)
+				glx.vals[gi2] = mkobj(uninitv);
 		}
 		return mkundef();
 	}
@@ -56663,7 +56872,7 @@ importinto(g: ref G, rr: ref JsRead->R, spv: JsRead->V,
 	ibo.pval = mknative(N_IMPORTJOB);
 	ibo.gfn = mkobj(ist);
 	ibo.off = -1;
-	enqueue(mkobj(ibo), mkundef(), mkundef(), 0);
+	enqueue(mkobj(ibo), mkundef(), mkundef(), 0, agent_owner());
 }
 
 importrun(g: ref G, rr: ref JsRead->R, spec: string, typ: string,
@@ -57305,8 +57514,11 @@ gobjownflags(nm: string): int
 
 global_check_lex(nm: string)
 {
-	if(lxfind(nm) >= 0)
+	if(lxfind(nm) >= 0){
+		if(shadow_evaling != 0)
+			return;
 		errthrow(E_SYNTAX, "redeclaration of " + nm);
+	}
 	if(curgobj != nil && hasplain(curgobj, nm) &&
 	   (pfget(curgobj, nm) & P_NONCONF) != 0)
 		errthrow(E_SYNTAX, "redeclaration of " + nm);
@@ -57865,6 +58077,1033 @@ g_rou: int;
 g_roi: int;
 g_ron: int;
 annexgnames: array of string;
+
+newg(): ref G
+{
+	g := ref G;
+	g.names = array[64] of string;
+	g.vals = array[64] of JsRead->V;
+	g.lexw = array[64] of int;
+	g.hslot = array[8192] of int;
+	for(i := 0; i < 8192; i++)
+		g.hslot[i] = -1;
+	return g;
+}
+
+cloneg(src: ref G): ref G
+{
+	ng := newg();
+	if(src == nil)
+		return ng;
+	nn := len src.names;
+	if(nn < 64)
+		nn = 64;
+	ng.names = array[nn] of string;
+	ng.vals = array[nn] of JsRead->V;
+	ng.lexw = array[nn] of int;
+	ng.hslot = array[8192] of int;
+	for(i := 0; i < 8192; i++){
+		if(src.hslot != nil && i < len src.hslot)
+			ng.hslot[i] = src.hslot[i];
+		else
+			ng.hslot[i] = -1;
+	}
+	ng.n = src.n;
+	for(i = 0; i < src.n; i++){
+		ng.names[i] = src.names[i];
+		ng.vals[i] = src.vals[i];
+		if(src.lexw != nil && i < len src.lexw)
+			ng.lexw[i] = src.lexw[i];
+	}
+	return ng;
+}
+
+ctxsave(c: ref ECtx)
+{
+	c.curg = curg;
+	c.glx = glx;
+	c.currr = currr;
+	c.curgobj = curgobj;
+	c.curstrict = curstrict;
+	c.constructing = constructing;
+	c.natctor = natctor;
+	c.setok = setok;
+	c.defok = defok;
+	c.throwval = throwval;
+	c.throwttfn = throwttfn;
+	c.newtargetv = newtargetv;
+	c.yieldval = yieldval;
+	c.curop = curop;
+	c.curpc = curpc;
+	c.lastfield = lastfield;
+	c.forinseen = forinseen;
+	c.scriptevalmode = scriptevalmode;
+	c.curfr = curfr;
+	c.callDepth = callDepth;
+	c.evalparent = evalparent;
+	c.pendingevalup = pendingevalup;
+	c.evalargscope = evalargscope;
+	c.evalrootscope = evalrootscope;
+	c.evalargscopenext = evalargscopenext;
+	c.dynstrict = dynstrict;
+	c.evalvisslots = evalvisslots;
+	c.nevalvis = nevalvis;
+	c.evalvisslotsnext = evalvisslotsnext;
+	c.nevalvisnext = nevalvisnext;
+	c.evalcaps = evalcaps;
+	c.evalcapn = evalcapn;
+	c.gbase = gbase;
+	c.g_rou = g_rou;
+	c.g_roi = g_roi;
+	c.g_ron = g_ron;
+	c.annexgnames = annexgnames;
+	c.rxinput = rxinput;
+	c.rxlast = rxlast;
+	c.rxlastparen = rxlastparen;
+	c.rxleft = rxleft;
+	c.textcap = textcap;
+	c.rxright = rxright;
+}
+
+ctxload(c: ref ECtx)
+{
+	curg = c.curg;
+	glx = c.glx;
+	currr = c.currr;
+	curgobj = c.curgobj;
+	curstrict = c.curstrict;
+	constructing = c.constructing;
+	natctor = c.natctor;
+	setok = c.setok;
+	defok = c.defok;
+	throwval = c.throwval;
+	throwttfn = c.throwttfn;
+	newtargetv = c.newtargetv;
+	yieldval = c.yieldval;
+	curop = c.curop;
+	curpc = c.curpc;
+	lastfield = c.lastfield;
+	forinseen = c.forinseen;
+	scriptevalmode = c.scriptevalmode;
+	curfr = c.curfr;
+	callDepth = c.callDepth;
+	evalparent = c.evalparent;
+	pendingevalup = c.pendingevalup;
+	evalargscope = c.evalargscope;
+	evalrootscope = c.evalrootscope;
+	evalargscopenext = c.evalargscopenext;
+	dynstrict = c.dynstrict;
+	evalvisslots = c.evalvisslots;
+	nevalvis = c.nevalvis;
+	evalvisslotsnext = c.evalvisslotsnext;
+	nevalvisnext = c.nevalvisnext;
+	evalcaps = c.evalcaps;
+	evalcapn = c.evalcapn;
+	gbase = c.gbase;
+	g_rou = c.g_rou;
+	g_roi = c.g_roi;
+	g_ron = c.g_ron;
+	annexgnames = c.annexgnames;
+	rxinput = c.rxinput;
+	rxlast = c.rxlast;
+	rxlastparen = c.rxlastparen;
+	rxleft = c.rxleft;
+	textcap = c.textcap;
+	rxright = c.rxright;
+}
+
+agent_lookup(id: int): ref Agent
+{
+	if(id <= 0 || id > nagents)
+		return nil;
+	return agents[id - 1];
+}
+
+agent_owner(): int
+{
+	if(activeagent == nil)
+		return 0;
+	return activeagent.id + 1;
+}
+
+waiter_array(): array of ref JsRead->Obj
+{
+	n := 0;
+	for(l := atomwaiters; l != nil; l = tl l)
+		n++;
+	arr := array[n] of ref JsRead->Obj;
+	l2 := atomwaiters;
+	for(i := n - 1; i >= 0; i--){
+		arr[i] = hd l2;
+		l2 = tl l2;
+	}
+	return arr;
+}
+
+wake_waiter(w: ref JsRead->Obj, res: string)
+{
+	if(truthy(getplain(w, "@@sync")) != 0){
+		agid := int numval(getplain(w, "@@agid"));
+		ag := agent_lookup(agid);
+		if(ag != nil){
+			ag.waitres = res;
+			if(ag.t != nil && ag.t.state == TH_WAIT)
+				ag.t.state = TH_RUN;
+		}
+		return;
+	}
+	resolvep(getplain(w, "@@p"), mkstr(res));
+}
+
+agent_poll()
+{
+	if(atomwaiters == nil)
+		return;
+	now := sys->millisec();
+	arr := waiter_array();
+	n := len arr;
+	hit := array[n] of int;
+	any := 0;
+	for(i := 0; i < n; i++){
+		dlv := getplain(arr[i], "@@dl");
+		dl := -1;
+		if(dlv.tag == JsRead->VINT)
+			dl = dlv.b;
+		if(dl >= 0 && now >= dl){
+			hit[i] = 1;
+			any = 1;
+		}
+	}
+	if(any == 0)
+		return;
+	nl: list of ref JsRead->Obj = nil;
+	for(i = 0; i < n; i++)
+		if(hit[i] == 0)
+			nl = arr[i] :: nl;
+	atomwaiters = nl;
+	for(i = 0; i < n; i++)
+		if(hit[i] != 0)
+			wake_waiter(arr[i], "timed-out");
+}
+
+waitasync_timeout(w: ref JsRead->Obj, ms: int)
+{
+	if(ms > 0)
+		sys->sleep(ms);
+	t := ref Task;
+	t.kind = TK_EVENT;
+	t.v = mkobj(w);
+	wakech <-= t;
+}
+
+agent_pick(me: ref AThread): ref AThread
+{
+	total := 1 + nagents;
+	cur := 0;
+	if(me != nil && me.ag != nil)
+		cur = me.ag.id + 1;
+	for(step := 1; step <= total; step++){
+		idx := (cur + step) % total;
+		tt: ref AThread;
+		if(idx == 0)
+			tt = mainth;
+		else
+			tt = agents[idx - 1].t;
+		if(tt != nil && tt.state == TH_RUN)
+			return tt;
+	}
+	return me;
+}
+
+agent_has_other(me: ref AThread): int
+{
+	for(i := 0; i < nagents; i++){
+		if(agents[i].t != me && agents[i].t.state == TH_RUN)
+			return 1;
+	}
+	if(mainth != me && mainth.state == TH_RUN)
+		return 1;
+	return 0;
+}
+
+agent_yield(me: ref AThread)
+{
+	if(me == nil || jobrunning != 0)
+		return;
+	agent_poll();
+	if(!agent_has_other(me))
+		return;
+	ctxsave(me.ctx);
+	nxt := agent_pick(me);
+	if(nxt == nil || nxt == me)
+		return;
+	active_thread = nxt;
+	activeagent = nxt.ag;
+	ctxload(nxt.ctx);
+	nxt.go <-= 1;
+	if(me.state != TH_DONE)
+		<- me.go;
+}
+
+agent_tick()
+{
+	if(jobrunning != 0)
+		return;
+	agent_poll();
+	me := active_thread;
+	if(me == nil)
+		return;
+	if(!agent_has_other(me))
+		return;
+	agent_yield(me);
+}
+
+agent_leave_thread(me: ref AThread)
+{
+	if(jobrunning != 0)
+		return;
+	ctxsave(me.ctx);
+	me.state = TH_DONE;
+	nxt := agent_pick(me);
+	if(nxt == nil || nxt == me)
+		return;
+	active_thread = nxt;
+	activeagent = nxt.ag;
+	ctxload(nxt.ctx);
+	nxt.go <-= 1;
+}
+
+agent_sleep(ms: int)
+{
+	if(ms < 0)
+		ms = 0;
+	end := sys->millisec() + ms;
+	for(;;){
+		agent_poll();
+		me := active_thread;
+		if(me != nil && jobrunning == 0 &&
+		   agent_has_other(me))
+			agent_yield(me);
+		now := sys->millisec();
+		if(now >= end)
+			break;
+		rem := end - now;
+		if(rem > 5)
+			rem = 5;
+		if(rem > 0)
+			sys->sleep(rem);
+	}
+}
+
+agent_throw_msg(): string
+{
+	s := "";
+	if(throwval.tag != JsRead->VUNDEF){
+		s = strval(throwval);
+		throwval.tag = JsRead->VUNDEF;
+	}
+	return s;
+}
+
+agent_thread(a: ref Agent)
+{
+	t := a.t;
+	<- t.go;
+	if(a.evaled == 0){
+		a.evaled = 1;
+		oldse := scriptevalmode;
+		scriptevalmode = 1;
+		{
+			doeval(a.g, currr, a.src, 2, mkundef());
+			scriptevalmode = oldse;
+		} exception e {
+		"vm:agentleave" =>
+			scriptevalmode = oldse;
+			agent_leave_thread(t);
+			return;
+		"*" =>
+			scriptevalmode = oldse;
+			if(throwval.tag != JsRead->VUNDEF){
+				msg := agent_throw_msg();
+				if(trace)
+					sys->print("agent %d source error: %s\n",
+						a.id, msg);
+			}
+			agent_leave_thread(t);
+			return;
+		}
+	}
+	if(callable(a.cb) && a.sab.tag == JsRead->VUNDEF){
+		t.state = TH_BWAIT;
+		agent_yield(t);
+	}
+	if(callable(a.cb)){
+		cbf := a.cb;
+		a.cb = mkundef();
+		one := array[1] of JsRead->V;
+		one[0] = a.sab;
+		{
+			callv(a.g, currr, cbf, mkundef(), one);
+		} exception e {
+		"vm:agentleave" =>
+			agent_leave_thread(t);
+			return;
+		"*" =>
+			if(throwval.tag != JsRead->VUNDEF){
+				msg := agent_throw_msg();
+				if(trace)
+					sys->print("agent %d error: %s\n",
+						a.id, msg);
+			}
+			agent_leave_thread(t);
+			return;
+		}
+	}
+	agent_leave_thread(t);
+}
+
+agent_job_enter(owner: int): int
+{
+	if(owner <= 0)
+		return 0;
+	ag := agent_lookup(owner);
+	if(ag == nil)
+		return 0;
+	ctxsave(mainth.ctx);
+	ctxload(ag.t.ctx);
+	activeagent = ag;
+	jobrunning++;
+	return owner;
+}
+
+agent_job_leave(owner: int)
+{
+	if(owner <= 0)
+		return;
+	ag := agent_lookup(owner);
+	jobrunning--;
+	if(ag != nil)
+		ctxsave(ag.t.ctx);
+	ctxload(mainth.ctx);
+	activeagent = nil;
+}
+
+agent_report_add(s: string)
+{
+	if(agent_report_h > 0 && agent_report_h == agent_report_n){
+		agent_report_h = 0;
+		agent_report_n = 0;
+	}
+	if(agent_report_n >= len agent_reports){
+		n := len agent_reports;
+		if(n < 16)
+			n = 16;
+		else
+			n = n * 2;
+		na := array[n] of string;
+		base := agent_report_h;
+		for(i := base; i < agent_report_n; i++)
+			na[i - base] = agent_reports[i];
+		agent_report_n -= base;
+		agent_report_h = 0;
+		agent_reports = na;
+	}
+	agent_reports[agent_report_n++] = s;
+}
+
+mkagentns(): ref JsRead->Obj
+{
+	ag := ref JsRead->Obj;
+	ag.nkind = OK_PLAIN;
+	setplain(ag, "start", mkn(N_AGENT_START, "start"));
+	setplain(ag, "broadcast", mkn(N_AGENT_BROADCAST, "broadcast"));
+	setplain(ag, "receiveBroadcast",
+		mkn(N_AGENT_RECEIVE, "receiveBroadcast"));
+	setplain(ag, "report", mkn(N_AGENT_REPORT, "report"));
+	setplain(ag, "getReport", mkn(N_AGENT_GETREPORT, "getReport"));
+	setplain(ag, "leaving", mkn(N_AGENT_LEAVING, "leaving"));
+	setplain(ag, "sleep", mkn(N_AGENT_SLEEP, "sleep"));
+	setplain(ag, "monotonicNow",
+		mkn(N_AGENT_MONOTONIC, "monotonicNow"));
+	return ag;
+}
+
+agent_native(g: ref G, rr: ref JsRead->R, id: int,
+	argv: array of JsRead->V): JsRead->V
+{
+	if(id == N_AGENT_START){
+		srcv := argat(argv, 0);
+		src := "";
+		if(srcv.tag == JsRead->VSTR)
+			src = srcv.s;
+		else
+			src = strval(srcv);
+		a := ref Agent;
+		a.id = nagents;
+		a.src = src;
+		a.cb = mkundef();
+		a.sab = mkundef();
+		a.evaled = 0;
+		a.g = cloneg(g);
+		a.glx = newg();
+		og := ref JsRead->Obj;
+		og.nkind = OK_GLOBAL;
+		a.gobj = og;
+		a.waitres = "";
+		c := ref ECtx;
+		c.curg = a.g;
+		c.glx = a.glx;
+		c.currr = currr;
+		c.curgobj = a.gobj;
+		c.throwval = mkundef();
+		c.throwttfn = mkundef();
+		c.newtargetv = mkundef();
+		c.yieldval = mkundef();
+		c.scriptevalmode = 1;
+		c.gbase = gbase;
+		t := ref AThread;
+		t.go = chan[1] of int;
+		t.state = TH_RUN;
+		t.ag = a;
+		t.ctx = c;
+		a.t = t;
+		na := array[nagents + 1] of ref Agent;
+		for(i := 0; i < nagents; i++)
+			na[i] = agents[i];
+		na[nagents] = a;
+		agents = na;
+		nagents++;
+		spawn agent_thread(a);
+		return mkundef();
+	}
+	if(id == N_AGENT_BROADCAST){
+		sabv := argat(argv, 0);
+		for(i := 0; i < nagents; i++){
+			a := agents[i];
+			if(a.t.state == TH_IDLE || a.t.state == TH_RUN ||
+			   a.t.state == TH_BWAIT){
+				a.sab = sabv;
+				a.t.state = TH_RUN;
+			}
+		}
+		agent_tick();
+		return mkundef();
+	}
+	if(id == N_AGENT_RECEIVE){
+		if(activeagent != nil && argv != nil && len argv >= 1 &&
+		   callable(argv[0]))
+			activeagent.cb = argv[0];
+		return mkundef();
+	}
+	if(id == N_AGENT_REPORT){
+		v := argat(argv, 0);
+		agent_report_add(strval(v));
+		return mkundef();
+	}
+	if(id == N_AGENT_GETREPORT){
+		agent_tick();
+		if(agent_report_h < agent_report_n){
+			s := agent_reports[agent_report_h++];
+			return mkstr(s);
+		}
+		return mknull();
+	}
+	if(id == N_AGENT_LEAVING){
+		raise "vm:agentleave";
+	}
+	if(id == N_AGENT_SLEEP){
+		v := argat(argv, 0);
+		ms := 0;
+		if(v.tag == JsRead->VINT)
+			ms = v.b;
+		else if(v.tag == JsRead->VREAL)
+			ms = int v.r;
+		agent_sleep(ms);
+		return mkundef();
+	}
+	if(id == N_AGENT_MONOTONIC){
+		return mkint(sys->millisec() - agent_t0);
+	}
+	return mkundef();
+}
+
+realm_idx(r: ref Realm): int
+{
+	for(i := 0; i < nrealms; i++)
+		if(realms[i] == r)
+			return i;
+	return 0;
+}
+
+shadow_primitive(v: JsRead->V): int
+{
+	if(v.tag == JsRead->VOBJ && v.o != nil &&
+	   v.o.nkind == OK_SYMBOL)
+		return 1;
+	if(v.tag == JsRead->VOBJ || v.tag == JsRead->VFUNC ||
+	   v.tag == VNATIVE)
+		return 0;
+	return 1;
+}
+
+shadow_load(r: ref Realm)
+{
+	curg = r.g;
+	glx = r.glx;
+	curgobj = r.gobj;
+	currr = r.rr;
+	curstrict = 0;
+	constructing = 0;
+	natctor = 0;
+	setok = 0;
+	defok = 0;
+	throwval = mkundef();
+	throwttfn = mkundef();
+	newtargetv = mkundef();
+	yieldval = mkundef();
+	curop = 0;
+	curpc = 0;
+	lastfield = "";
+	forinseen = nil;
+	scriptevalmode = 1;
+	curfr = nil;
+	evalparent = nil;
+	pendingevalup = nil;
+	evalargscope = 0;
+	evalrootscope = 0;
+	evalargscopenext = 0;
+	dynstrict = 0;
+	evalvisslots = nil;
+	nevalvis = 0;
+	evalvisslotsnext = nil;
+	nevalvisnext = 0;
+}
+
+shadow_clonebase(src: ref G, lim: int): ref G
+{
+	ng := cloneg(src);
+	if(lim <= 0)
+		lim = src.n;
+	if(lim < ng.n)
+		ng.n = lim;
+	return ng;
+}
+
+shadow_newrealm(): ref Realm
+{
+	r := ref Realm;
+	lim := gbase;
+	srcg := curg;
+	templ := curgobj;
+	if(mainrealm != nil){
+		if(mainrealm.g != nil)
+			srcg = mainrealm.g;
+		if(mainrealm.gobj != nil)
+			templ = mainrealm.gobj;
+	}
+	r.g = shadow_clonebase(srcg, lim);
+	r.glx = newg();
+	r.rr = currr;
+	if(mainrealm != nil && mainrealm.rr != nil)
+		r.rr = mainrealm.rr;
+	og := ref JsRead->Obj;
+	og.nkind = OK_GLOBAL;
+	og.proto = objproto;
+	if(templ != nil){
+		for(i := 0; i < templ.nprop; i++){
+			nm := templ.props[i].name;
+			keep := 0;
+			if(nm == "globalThis" || nm == "undefined" ||
+			   nm == "NaN" || nm == "Infinity")
+				keep = 1;
+			else{
+				gi := find(srcg, nm);
+				if(gi >= 0 && gi < lim)
+					keep = 1;
+			}
+			if(keep == 0)
+				continue;
+			if(nm == "globalThis")
+				setplain(og, nm, mkobj(og));
+			else
+				setplain(og, nm, templ.props[i].val);
+			fl := templ.props[i].flags;
+			if(fl != 0)
+				pfset(og, nm, fl, 1);
+		}
+	}
+	r.gobj = og;
+	gi2 := find(r.g, "globalThis");
+	if(gi2 >= 0)
+		r.g.vals[gi2] = mkobj(og);
+	else
+		setg(r.g, "globalThis", mkobj(og));
+	return r;
+}
+
+shadow_wrap(target: JsRead->V, fromidx: int, toidx: int): JsRead->V
+{
+	o := ref JsRead->Obj;
+	o.nkind = OK_PLAIN;
+	o.tstr = "@@wrap";
+	o.pval = target;
+	o.off = fromidx;
+	o.refkind = toidx;
+	if(funcproto != nil)
+		o.proto = funcproto;
+	if(target.tag == JsRead->VOBJ &&
+	   target.o.nkind == OK_PROXY){
+		proxy_desc(target, "name");
+		proxy_desc(target, "length");
+	}
+	nv := getprop(target, "name");
+	nm := "";
+	if(nv.tag == JsRead->VSTR)
+		nm = nv.s;
+	lv := getprop(target, "length");
+	lnv: JsRead->V;
+	if(lv.tag == JsRead->VINT)
+		lnv = mkint(lv.b);
+	else{
+		x := numval(toprim(curg, currr, lv, "number"));
+		if(isnanx(x) || x <= 0.0)
+			lnv = mkint(0);
+		else if(isinfx(x)){
+			if(x > 0.0)
+				lnv = mkreal(x);
+			else
+				lnv = mkint(0);
+		}else{
+			n := truncr(x);
+			if(n < 0)
+				n = 0;
+			lnv = mkint(n);
+		}
+	}
+	setplain(o, "name", mkstr(nm));
+	pfset(o, "name", P_NONENUM | P_NONWRITE, 1);
+	setplain(o, "length", lnv);
+	pfset(o, "length", P_NONENUM | P_NONWRITE, 1);
+	return mkobj(o);
+}
+
+shadow_realm_arg(recv: JsRead->V): ref Realm
+{
+	if(recv.tag != JsRead->VOBJ || recv.o == nil ||
+	   recv.o.nkind != OK_PLAIN || recv.o.tstr != "@@shadowrealm")
+		typethrow("not a ShadowRealm");
+	idx := recv.o.off;
+	if(idx < 0 || idx >= nrealms)
+		typethrow("not a ShadowRealm");
+	return realms[idx];
+}
+
+shadow_call_wrap(fv: JsRead->V, argv: array of JsRead->V): JsRead->V
+{
+	o := fv.o;
+	target := o.pval;
+	toidx := o.refkind;
+	if(toidx < 0 || toidx >= nrealms)
+		typethrow("invalid wrapped function");
+	tr := realms[toidx];
+	outer := ref ECtx;
+	ctxsave(outer);
+	oldr := cur_realm;
+	calleridx := realm_idx(oldr);
+	n := 0;
+	if(argv != nil)
+		n = len argv;
+	wargs := array[n] of JsRead->V;
+	for(i := 0; i < n; i++){
+		a := argv[i];
+		if(shadow_primitive(a) != 0)
+			wargs[i] = a;
+		else if(callable(a) != 0){
+			badw := 0;
+			wv: JsRead->V;
+			{
+				wv = shadow_wrap(a, toidx, calleridx);
+			} exception e {
+			"*" =>
+				throwval.tag = JsRead->VUNDEF;
+				badw = 1;
+			}
+			if(badw != 0)
+				typethrow("argument cannot be wrapped");
+			wargs[i] = wv;
+		}else
+			typethrow("argument is not wrappable");
+	}
+	shadow_load(tr);
+	cur_realm = tr;
+	rv: JsRead->V;
+	threw := 0;
+	{
+		rv = callv(tr.g, tr.rr, target, mkundef(), wargs);
+	} exception e {
+	"js: throw" =>
+		throwval.tag = JsRead->VUNDEF;
+		threw = 1;
+	"*" =>
+		ctxload(outer);
+		cur_realm = oldr;
+		raise e;
+	}
+	if(threw != 0){
+		ctxload(outer);
+		cur_realm = oldr;
+		typethrow("wrapped function threw");
+	}
+	if(shadow_primitive(rv) != 0){
+		ctxload(outer);
+		cur_realm = oldr;
+		return rv;
+	}
+	if(callable(rv) != 0){
+		badr := 0;
+		wrv: JsRead->V;
+		{
+			wrv = shadow_wrap(rv, calleridx, toidx);
+		} exception e {
+		"*" =>
+			throwval.tag = JsRead->VUNDEF;
+			badr = 1;
+		}
+		ctxload(outer);
+		cur_realm = oldr;
+		if(badr != 0)
+			typethrow("return value cannot be wrapped");
+		return wrv;
+	}
+	ctxload(outer);
+	cur_realm = oldr;
+	typethrow("return value is not wrappable");
+	return mkundef();
+}
+
+shadow_eval(r: ref Realm, src: string): JsRead->V
+{
+	outer := ref ECtx;
+	ctxsave(outer);
+	oldr := cur_realm;
+	calleridx := realm_idx(oldr);
+	ridx := realm_idx(r);
+	shadow_load(r);
+	cur_realm = r;
+	if(jc == nil){
+		jc = load JsComp JsComp->PATH;
+		if(jc != nil){
+			e0 := jc->init();
+			if(e0 != "")
+				jc = nil;
+		}
+	}
+	if(jc == nil){
+		ctxload(outer);
+		cur_realm = oldr;
+		typethrow("eval compiler is not available");
+	}
+	(f, err) := jc->compile(r.rr, src, 2, nil);
+	if(err != ""){
+		ctxload(outer);
+		cur_realm = oldr;
+		throwval = mkerr(E_SYNTAX, err);
+		raise "js: throw";
+	}
+	rv: JsRead->V;
+	threw := 0;
+	oldsh := shadow_evaling;
+	shadow_evaling = 1;
+	{
+		rv = run(r.g, r.rr, f, nil, mkobj(r.gobj), nil);
+	} exception e {
+	"js: throw" =>
+		shadow_evaling = oldsh;
+		throwval.tag = JsRead->VUNDEF;
+		threw = 1;
+	"*" =>
+		shadow_evaling = oldsh;
+		ctxload(outer);
+		cur_realm = oldr;
+		raise e;
+	}
+	shadow_evaling = oldsh;
+	if(threw != 0){
+		ctxload(outer);
+		cur_realm = oldr;
+		typethrow("ShadowRealm evaluate threw");
+	}
+	if(shadow_primitive(rv) != 0){
+		ctxload(outer);
+		cur_realm = oldr;
+		return rv;
+	}
+	if(callable(rv) != 0){
+		badr := 0;
+		wrv: JsRead->V;
+		{
+			wrv = shadow_wrap(rv, calleridx, ridx);
+		} exception e {
+		"*" =>
+			throwval.tag = JsRead->VUNDEF;
+			badr = 1;
+		}
+		ctxload(outer);
+		cur_realm = oldr;
+		if(badr != 0)
+			typethrow("return value cannot be wrapped");
+		return wrv;
+	}
+	ctxload(outer);
+	cur_realm = oldr;
+	typethrow("return value is not wrappable");
+	return mkundef();
+}
+
+shadow_import(r: ref Realm, spec: string, expname: string): JsRead->V
+{
+	p := newpromise();
+	outer := ref ECtx;
+	ctxsave(outer);
+	oldr := cur_realm;
+	calleridx := realm_idx(oldr);
+	ridx := realm_idx(r);
+	shadow_load(r);
+	cur_realm = r;
+	dep: JsRead->V;
+	dep = mkundef();
+	threw := 0;
+	{
+		dep = loadmodule(spec);
+	} exception e {
+	"js: throw" =>
+		throwval.tag = JsRead->VUNDEF;
+		threw = 1;
+	"*" =>
+		ctxload(outer);
+		cur_realm = oldr;
+		raise e;
+	}
+	val: JsRead->V;
+	val = mkundef();
+	found := 0;
+	if(threw == 0 && dep.tag == JsRead->VOBJ){
+		for(i := 0; i < dep.o.nprop; i++)
+			if(dep.o.props[i].name == expname){
+				found = 1;
+				break;
+			}
+		if(found != 0)
+			val = getprop(dep, expname);
+	}
+	if(threw != 0 || found == 0){
+		ctxload(outer);
+		cur_realm = oldr;
+		rejectp(p, mkerr(E_TYPE,
+			"module export not available"));
+		return p;
+	}
+	if(shadow_primitive(val) != 0){
+		ctxload(outer);
+		cur_realm = oldr;
+		resolvep(p, val);
+		return p;
+	}
+	if(callable(val) != 0){
+		badw := 0;
+		wv: JsRead->V;
+		{
+			wv = shadow_wrap(val, calleridx, ridx);
+		} exception e {
+		"*" =>
+			throwval.tag = JsRead->VUNDEF;
+			badw = 1;
+		}
+		ctxload(outer);
+		cur_realm = oldr;
+		if(badw != 0){
+			rejectp(p, mkerr(E_TYPE,
+				"module export cannot be wrapped"));
+			return p;
+		}
+		resolvep(p, wv);
+		return p;
+	}
+	ctxload(outer);
+	cur_realm = oldr;
+	rejectp(p, mkerr(E_TYPE, "module export is not wrappable"));
+	return p;
+}
+
+shadow_init_proto(g: ref G)
+{
+	shadowproto = ref JsRead->Obj;
+	shadowproto.nkind = OK_PLAIN;
+	if(objproto != nil)
+		shadowproto.proto = objproto;
+	setplain(shadowproto, "evaluate",
+		mkn(N_SHADOW_EVALUATE, "evaluate"));
+	pfset(shadowproto, "evaluate", P_NONENUM, 1);
+	setplain(shadowproto, "importValue",
+		mkn(N_SHADOW_IMPORTVALUE, "importValue"));
+	pfset(shadowproto, "importValue", P_NONENUM, 1);
+	setplain(shadowproto, "@@toStringTag", mkstr("ShadowRealm"));
+	pfset(shadowproto, "@@toStringTag",
+		P_NONENUM | P_NONWRITE, 1);
+	setplain(shadowproto, "constructor",
+		mkn(N_SHADOW_CTOR, "ShadowRealm"));
+	pfset(shadowproto, "constructor", P_NONENUM, 1);
+	setg(g, "ShadowRealm", mkn(N_SHADOW_CTOR, "ShadowRealm"));
+	sp := getnatprop(N_SHADOW_CTOR);
+	setplain(sp, "prototype", mkobj(shadowproto));
+	natlen[N_SHADOW_CTOR] = 0;
+	natlen[N_SHADOW_EVALUATE] = 1;
+	natlen[N_SHADOW_IMPORTVALUE] = 2;
+}
+
+shadow_native(g: ref G, rr: ref JsRead->R, id: int,
+	recv: JsRead->V, argv: array of JsRead->V): JsRead->V
+{
+	if(id == N_SHADOW_CTOR){
+		if(!constructing)
+			typethrow("Constructor ShadowRealm requires 'new'");
+		r := shadow_newrealm();
+		idx := nrealms;
+		na := array[idx + 1] of ref Realm;
+		for(i := 0; i < idx; i++)
+			na[i] = realms[i];
+		na[idx] = r;
+		realms = na;
+		nrealms++;
+		o := ref JsRead->Obj;
+		o.nkind = OK_PLAIN;
+		o.tstr = "@@shadowrealm";
+		o.off = idx;
+		sp := subproto();
+		if(sp != nil)
+			o.proto = sp;
+		else if(shadowproto != nil)
+			o.proto = shadowproto;
+		return mkobj(o);
+	}
+	if(id == N_SHADOW_EVALUATE){
+		r := shadow_realm_arg(recv);
+		srcv := argat(argv, 0);
+		if(srcv.tag != JsRead->VSTR)
+			typethrow("evaluate requires a string");
+		return shadow_eval(r, srcv.s);
+	}
+	if(id == N_SHADOW_IMPORTVALUE){
+		r := shadow_realm_arg(recv);
+		sv := argat(argv, 0);
+		spec := strval(toprim(curg, currr, sv, "string"));
+		ev := argat(argv, 1);
+		if(ev.tag != JsRead->VSTR)
+			typethrow("exportName must be a string");
+		return shadow_import(r, spec, ev.s);
+	}
+	return mkundef();
+}
 
 greadonly(gi: int): int
 {
@@ -58939,7 +60178,7 @@ isnatctor(id: int): int
 	   id == N_PROMISE_CTOR || id == N_ABUF_CTOR || id == N_SAB_CTOR ||
 	   id == N_DVIEW_CTOR || id == N_TYPEDARRAY_CTOR ||
 	   id == N_BIGINT_CTOR || id == N_SYMBOL || id == N_PROXY_CTOR ||
-	   id == N_ITER_CTOR ||
+	   id == N_ITER_CTOR || id == N_SHADOW_CTOR ||
 	   id == N_WEAKREF_CTOR || id == N_FINREG_CTOR || id == N_AGGERR_CTOR ||
 	   id == N_DS_CTOR || id == N_ADS_CTOR || id == N_SUPERR_CTOR ||
 	   id == N_AMS_CTOR ||
@@ -60418,7 +61657,7 @@ proxy_desc(ov: JsRead->V, kn: string): JsRead->V
 	two[1] = trapkey(kn);
 	rv := callv(curg, currr, tr, ov.o.gfn, two);
 	tv := ov.o.pval;
-	if(rv.tag == JsRead->VUNDEF || rv.tag == JsRead->VNULL){
+	if(rv.tag == JsRead->VUNDEF){
 		if(inv_own(tv, kn) &&
 		   ((inv_flags(tv, kn) & P_NONCONF) != 0 ||
 		    inv_frozen(tv)))
@@ -61060,14 +62299,7 @@ ordinary_set_receiver_block(tv: JsRead->V, name: string,
 			setplain(dobj, "configurable", mkbool(1));
 		}
 		defok = 1;
-		{
-			proxy_define(rcv, name, dsc, mkobj(dobj));
-		} exception ex {
-		"js: throw" =>
-			return 0;
-		* =>
-			raise ex;
-		}
+		proxy_define(rcv, name, dsc, mkobj(dobj));
 		return defok;
 	}
 	if(tv.tag == JsRead->VOBJ &&
@@ -61606,6 +62838,8 @@ arrspeciescheck(origv: JsRead->V)
 	if(origv.tag != JsRead->VOBJ && origv.tag != JsRead->VFUNC)
 		return;
 	cv := getprop(origv, "constructor");
+	if(cv.tag == VNATIVE && cv.b == N_ARRAY_CTOR)
+		return;
 	sp := cv;
 	if(cv.tag == JsRead->VOBJ || cv.tag == JsRead->VFUNC ||
 	   cv.tag == VNATIVE){
@@ -61954,7 +63188,9 @@ arrspeciescreatev(recv: JsRead->V, nv: JsRead->V): JsRead->V
 	}
 	sp := mkundef();
 	cv := getprop(recv, "constructor");
-	if((cv.tag == JsRead->VOBJ && cv.o.nkind != OK_SYMBOL) ||
+	if(cv.tag == VNATIVE && cv.b == N_ARRAY_CTOR)
+		sp = mkundef();
+	else if((cv.tag == JsRead->VOBJ && cv.o.nkind != OK_SYMBOL) ||
 	   cv.tag == JsRead->VFUNC || cv.tag == VNATIVE){
 		sp = getprop(cv, "@@species");
 		if(sp.tag == JsRead->VNULL)
@@ -65459,6 +66695,7 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				nv: JsRead->V;
 				nv.tag = JsRead->VFUNC;
 				nv.f = fr.f;
+				nv.env = fr.env;
 				pushv(fr, nv);
 			}else if(so == 3){
 				pushv(fr, fr.newt);
@@ -65877,7 +67114,7 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			val := popv(fr);
 			ov := popv(fr);
 			setprop(ov, nm, val);
-			if(!setok && curstrict != 0)
+			if(!setok)
 				typethrow("attempt to set a readonly property");
 		K_GET_ARRAY =>
 			key := popv(fr);
@@ -67450,6 +68687,8 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 						ts = "function";
 				}else if(o.o.nkind == OK_BOUND ||
 				   o.o.nkind == OK_ASYNC ||
+				   (o.o.nkind == OK_PLAIN &&
+				    o.o.tstr == "@@wrap") ||
 				   o.o == funcproto)
 					ts = "function";
 				else if(o.o.nkind == OK_SYMBOL)
@@ -68559,6 +69798,14 @@ if(root.tag != JsRead->VFUNC){
 	natlen[N_ATOMICS_NOTIFY] = 3;
 	natlen[N_ATOMICS_WAITASYNC] = 4;
 	natlen[N_ATOMICS_PAUSE] = 0;
+	natlen[N_AGENT_START] = 1;
+	natlen[N_AGENT_BROADCAST] = 1;
+	natlen[N_AGENT_RECEIVE] = 1;
+	natlen[N_AGENT_REPORT] = 1;
+	natlen[N_AGENT_GETREPORT] = 0;
+	natlen[N_AGENT_LEAVING] = 0;
+	natlen[N_AGENT_SLEEP] = 1;
+	natlen[N_AGENT_MONOTONIC] = 0;
 	natlen[N_DATE_PARSE] = 1;
 	natlen[N_TA_SET] = 1;
 	natlen[N_TA_SUBARRAY] = 2;
@@ -69396,6 +70643,7 @@ if(root.tag != JsRead->VFUNC){
 	setplain(d262, "detachArrayBuffer", mkn(N_DETACH, "detachArrayBuffer"));
 	setplain(d262, "evalScript", mkn(N_EVALSCRIPT, "evalScript"));
 	setplain(d262, "createRealm", mkn(N_CREATEREALM, "createRealm"));
+	setplain(d262, "agent", mkobj(mkagentns()));
 	ddv := ref JsRead->Obj;
 	ddv.nkind = OK_BOUND;
 	ddv.pval = mknative(N_HTMLDDA);
@@ -70173,6 +71421,7 @@ if(root.tag != JsRead->VFUNC){
 	setg(g, "$ERROR", mknative(N_ABORT));
 	setg(g, "__abort", mknative(N_ABORT));
 	setg(g, "$DONOTEVALUATE", mknative(N_DONOTEVAL));
+	shadow_init_proto(g);
 	# after every global exists, give its native a real .name (the
 	# prototype "constructor" links may have stamped one earlier)
 	for(gi := 0; gi < g.n; gi++)
@@ -70180,6 +71429,7 @@ if(root.tag != JsRead->VFUNC){
 			natname[g.vals[gi].b] = g.names[gi];
 			natlen[g.vals[gi].b] = arityof(g.names[gi]);
 		}
+	natlen[N_SHADOW_CTOR] = 0;
 	# built-in properties are non-enumerable
 	hideall(objproto); hideall(arrproto); hideall(strproto);
 	hideall(numproto); hideall(boolproto); hideall(funcproto);
@@ -70225,6 +71475,20 @@ if(root.tag != JsRead->VFUNC){
 	timerch = chan[8] of ref Task;
 	evch = chan[8] of ref Task;
 	fetchch = chan[8] of ref Task;
+	wakech = chan[32] of ref Task;
+	agents = array[8] of ref Agent;
+	nagents = 0;
+	mainth = ref AThread;
+	mainth.go = chan[1] of int;
+	mainth.state = TH_RUN;
+	mainth.ctx = ref ECtx;
+	active_thread = mainth;
+	activeagent = nil;
+	agent_t0 = sys->millisec();
+	agent_reports = array[16] of string;
+	agent_report_n = 0;
+	agent_report_h = 0;
+	jobrunning = 0;
 
 	if(argv != nil && hd argv == "-t"){
 		trace = 1;
@@ -70269,6 +71533,15 @@ if(root.tag != JsRead->VFUNC){
 		v: JsRead->V;
 		rootfunc = root.f;
 		gbase = g.n;
+		mainrealm = ref Realm;
+		mainrealm.g = g;
+		mainrealm.glx = glx;
+		mainrealm.gobj = curgobj;
+		mainrealm.rr = rr;
+		realms = array[16] of ref Realm;
+		realms[0] = mainrealm;
+		nrealms = 1;
+		cur_realm = mainrealm;
 		if(rootm != nil){
 			rsi := registerroot(rootm);
 			re := rootenv(rootm);
@@ -70283,8 +71556,11 @@ if(root.tag != JsRead->VFUNC){
 		   v.tag == JsRead->VSTR || v.tag == JsRead->VBOOL))
 			printv(v);
 		for(;;){
+			agent_tick();
 			runjobs(g, rr);
-			if(!live && pending == 0 && jobs == nil)
+			agent_poll();
+			if(!live && pending == 0 && jobs == nil &&
+			   atomwaiters == nil)
 				break;
 			t: ref Task;
 			alt {
@@ -70301,6 +71577,8 @@ if(root.tag != JsRead->VFUNC){
 					rejectp(t.p, t.v);
 				else
 					resolvep(t.p, t.v);
+			t = <-wakech =>
+				agent_poll();
 			}
 		}
 		if(rootm != nil){
