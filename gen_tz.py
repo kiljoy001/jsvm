@@ -77,6 +77,115 @@ def parse_tzif(path):
     return initial, out
 
 
+# Legacy IANA link names that some distributions ship as standalone copy
+# files (backzone expansion) instead of symlinks.  Temporal compares time
+# zones by primary identifier, so keep treating these as links and read the
+# primary's transition data for them.
+LEGACY_LINKS = {
+    'Africa/Accra': 'Africa/Abidjan',
+    'Africa/Addis_Ababa': 'Africa/Nairobi',
+    'Africa/Asmara': 'Africa/Nairobi',
+    'Africa/Bamako': 'Africa/Abidjan',
+    'Africa/Bangui': 'Africa/Lagos',
+    'Africa/Banjul': 'Africa/Abidjan',
+    'Africa/Blantyre': 'Africa/Maputo',
+    'Africa/Brazzaville': 'Africa/Lagos',
+    'Africa/Bujumbura': 'Africa/Maputo',
+    'Africa/Conakry': 'Africa/Abidjan',
+    'Africa/Dakar': 'Africa/Abidjan',
+    'Africa/Dar_es_Salaam': 'Africa/Nairobi',
+    'Africa/Djibouti': 'Africa/Nairobi',
+    'Africa/Douala': 'Africa/Lagos',
+    'Africa/Freetown': 'Africa/Abidjan',
+    'Africa/Gaborone': 'Africa/Maputo',
+    'Africa/Harare': 'Africa/Maputo',
+    'Africa/Kampala': 'Africa/Nairobi',
+    'Africa/Kigali': 'Africa/Maputo',
+    'Africa/Kinshasa': 'Africa/Lagos',
+    'Africa/Libreville': 'Africa/Lagos',
+    'Africa/Lome': 'Africa/Abidjan',
+    'Africa/Luanda': 'Africa/Lagos',
+    'Africa/Lubumbashi': 'Africa/Maputo',
+    'Africa/Lusaka': 'Africa/Maputo',
+    'Africa/Malabo': 'Africa/Lagos',
+    'Africa/Maseru': 'Africa/Johannesburg',
+    'Africa/Mbabane': 'Africa/Johannesburg',
+    'Africa/Mogadishu': 'Africa/Nairobi',
+    'Africa/Niamey': 'Africa/Lagos',
+    'Africa/Nouakchott': 'Africa/Abidjan',
+    'Africa/Ouagadougou': 'Africa/Abidjan',
+    'Africa/Porto-Novo': 'Africa/Lagos',
+    'America/Anguilla': 'America/Puerto_Rico',
+    'America/Antigua': 'America/Puerto_Rico',
+    'America/Aruba': 'America/Puerto_Rico',
+    'America/Atikokan': 'America/Panama',
+    'America/Blanc-Sablon': 'America/Puerto_Rico',
+    'America/Cayman': 'America/Panama',
+    'America/Creston': 'America/Phoenix',
+    'America/Curacao': 'America/Puerto_Rico',
+    'America/Dominica': 'America/Puerto_Rico',
+    'America/Grenada': 'America/Puerto_Rico',
+    'America/Guadeloupe': 'America/Puerto_Rico',
+    'America/Montserrat': 'America/Puerto_Rico',
+    'America/Nassau': 'America/Toronto',
+    'America/Port_of_Spain': 'America/Puerto_Rico',
+    'America/St_Kitts': 'America/Puerto_Rico',
+    'America/St_Lucia': 'America/Puerto_Rico',
+    'America/St_Thomas': 'America/Puerto_Rico',
+    'America/St_Vincent': 'America/Puerto_Rico',
+    'America/Tortola': 'America/Puerto_Rico',
+    'Antarctica/DumontDUrville': 'Pacific/Port_Moresby',
+    'Antarctica/McMurdo': 'Pacific/Auckland',
+    'Antarctica/Syowa': 'Asia/Riyadh',
+    'Asia/Aden': 'Asia/Riyadh',
+    'Asia/Bahrain': 'Asia/Qatar',
+    'Asia/Kuwait': 'Asia/Riyadh',
+    'Asia/Muscat': 'Asia/Dubai',
+    'Asia/Phnom_Penh': 'Asia/Bangkok',
+    'Asia/Vientiane': 'Asia/Bangkok',
+    'Atlantic/St_Helena': 'Africa/Abidjan',
+    'CET': 'Europe/Brussels',
+    'CST6CDT': 'America/Chicago',
+    'EET': 'Europe/Athens',
+    'EST': 'America/Panama',
+    'EST5EDT': 'America/New_York',
+    'Europe/Guernsey': 'Europe/London',
+    'Europe/Isle_of_Man': 'Europe/London',
+    'Europe/Jersey': 'Europe/London',
+    'Europe/Ljubljana': 'Europe/Belgrade',
+    'Europe/Sarajevo': 'Europe/Belgrade',
+    'Europe/Skopje': 'Europe/Belgrade',
+    'Europe/Vaduz': 'Europe/Zurich',
+    'Europe/Zagreb': 'Europe/Belgrade',
+    'HST': 'Pacific/Honolulu',
+    'Indian/Antananarivo': 'Africa/Nairobi',
+    'Indian/Comoro': 'Africa/Nairobi',
+    'Indian/Mayotte': 'Africa/Nairobi',
+    'MET': 'Europe/Brussels',
+    'MST': 'America/Phoenix',
+    'MST7MDT': 'America/Denver',
+    'PST8PDT': 'America/Los_Angeles',
+    'Pacific/Midway': 'Pacific/Pago_Pago',
+    'Pacific/Saipan': 'Pacific/Guam',
+    'WET': 'Europe/Lisbon',
+}
+
+
+PRIMARY_LINKS = {
+    'CET': 'Europe/Brussels',
+    'CST6CDT': 'America/Chicago',
+    'EET': 'Europe/Athens',
+    'EST': 'America/Panama',
+    'EST5EDT': 'America/New_York',
+    'HST': 'Pacific/Honolulu',
+    'MET': 'Europe/Brussels',
+    'MST': 'America/Phoenix',
+    'MST7MDT': 'America/Denver',
+    'PST8PDT': 'America/Los_Angeles',
+    'WET': 'Europe/Lisbon',
+}
+
+
 def main():
     src = sys.argv[1] if len(sys.argv) > 1 else "/usr/share/zoneinfo"
     dst = sys.argv[2] if len(sys.argv) > 2 else "tzdata.b"
@@ -120,10 +229,23 @@ def main():
     for alias in ("Etc/GMT", "Etc/UTC", "Etc/Universal", "Etc/Zulu",
                   "GMT", "Universal", "Zulu", "Z", "UTC"):
         links[alias] = "UTC"
+    for alias, primary in PRIMARY_LINKS.items():
+        if alias in name_set and primary in name_set:
+            links[alias] = primary
 
     records = []
     for name in names:
-        initial, trans = parse_tzif(os.path.join(src, name))
+        path = name
+        if name in PRIMARY_LINKS:
+            target = PRIMARY_LINKS[name]
+            for _ in range(4):
+                if target in PRIMARY_LINKS:
+                    target = PRIMARY_LINKS[target]
+                else:
+                    break
+            if target in name_set:
+                path = target
+        initial, trans = parse_tzif(os.path.join(src, path))
         records.append((name, initial, trans))
 
     with open(dst + ".links", "w", encoding="utf-8") as f:

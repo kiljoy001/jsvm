@@ -20526,12 +20526,117 @@ tzutc(z: string, l: big): (big, int)
 	return (c2, o2);
 }
 
+tzgettrans(z: string, tsec: big, tnsec: int,
+           dir: int): (big, int)
+{
+	if(!tzfload())
+		return (big 0, 0);
+	i := tzfind(z);
+	if(i < 0)
+		return (big 0, 0);
+	off := tzfrecs[i];
+	if(tzfbuf == nil || off < 0 || off + 8 > tzflen)
+		return (big 0, 0);
+	buf := tzfbuf;
+	init := tzbe32i(buf, off);
+	cnt := int tzbe32u(buf, off + 4);
+	if(cnt <= 0 || off + 8 + cnt * 13 > tzflen)
+		return (big 0, 0);
+	lo := 0;
+	hi := cnt - 1;
+	ans := -1;
+	while(lo <= hi){
+		mid := (lo + hi) / 2;
+		tt := tzbe64(buf, off + 8 + mid * 13);
+		if(tt <= tsec){
+			ans = mid;
+			lo = mid + 1;
+		}else
+			hi = mid - 1;
+	}
+	if(dir < 0){
+		k := ans;
+		if(k >= 0 &&
+		   tzbe64(buf, off + 8 + k * 13) == tsec &&
+		   tnsec == 0)
+			k--;
+		while(k >= 0){
+			cur := tzbe32i(buf, off + 8 + k * 13 + 8);
+			prev := init;
+			if(k > 0)
+				prev = tzbe32i(buf, off + 8 +
+					(k - 1) * 13 + 8);
+			if(cur != prev)
+				return (tzbe64(buf, off + 8 + k * 13), 1);
+			k--;
+		}
+	}else{
+		k := ans + 1;
+		while(k < cnt){
+			cur := tzbe32i(buf, off + 8 + k * 13 + 8);
+			prev := init;
+			if(k > 0)
+				prev = tzbe32i(buf, off + 8 +
+					(k - 1) * 13 + 8);
+			if(cur != prev)
+				return (tzbe64(buf, off + 8 + k * 13), 1);
+			k++;
+		}
+	}
+	return (big 0, 0);
+}
+
 tzstartofday(zone: string, day: int): big
 {
 	lsec := big day * big 86400;
-	(esec, eoff) := tzutc(zone, lsec);
-	tdvalidsec(esec);
-	return esec;
+	(fx0, foff0) := tzfixed(zone);
+	if(fx0 != 0){
+		es0 := lsec - big foff0;
+		tdvalidsec(es0);
+		return es0;
+	}
+	i := tzfind(zone);
+	if(i < 0)
+		return lsec;
+	o1 := tzoffat(i, lsec - big 172800);
+	c1 := lsec - big o1;
+	o2 := tzoffat(i, lsec + big 172800);
+	c2 := lsec - big o2;
+	ok1 := tzoffat(i, c1) == o1;
+	ok2 := tzoffat(i, c2) == o2;
+	if(ok1 && ok2){
+		if(c1 <= c2){
+			tdvalidsec(c1);
+			return c1;
+		}
+		tdvalidsec(c2);
+		return c2;
+	}
+	if(ok1){
+		tdvalidsec(c1);
+		return c1;
+	}
+	if(ok2){
+		tdvalidsec(c2);
+		return c2;
+	}
+	# gap: the first valid instant of the day is the transition point
+	lo := c1;
+	hi := c2;
+	if(lo > hi){
+		tmp := lo;
+		lo = hi;
+		hi = tmp;
+	}
+	while(lo < hi){
+		mid := tfloorb(lo + hi, big 2);
+		if(mid + big tzoffat(i, mid) >= lsec)
+			hi = mid;
+		else
+			lo = mid + big 1;
+	}
+	tdvalidsec(lo);
+	return lo;
 }
 
 # epoch for a local time in zone z under a disambiguation option (21.4.3)
@@ -20623,6 +20728,12 @@ tzoffstr(off: int): string
 		return sign + tdpad(h, 2) + ":" + tdpad(mi, 2) +
 			":" + tdpad(se, 2);
 	return sign + tdpad(h, 2) + ":" + tdpad(mi, 2);
+}
+
+tzoffstrr(off: int): string
+{
+	r := tdroundto(big off, big 60, "halfExpand");
+	return tzoffstr(int r);
 }
 
 tdzdt_fill(o: ref JsRead->Obj)
@@ -21015,6 +21126,149 @@ tdoffstr(v: JsRead->V): string
 	return "";
 }
 
+tdpym_fromobj(x: JsRead->V, opts: JsRead->V): ref JsRead->Obj
+{
+	calraw := getprop(x, "calendar");
+	tdcheckcal(calraw);
+	caly := "iso8601";
+	if(calraw.tag == JsRead->VSTR){
+		if(calraw.s == "")
+			errthrow(E_RANGE, "empty calendar");
+		caly = tdcalcanon(calraw.s);
+	}else if(calraw.tag == JsRead->VOBJ)
+		caly = tdcalv(calraw.o);
+	mv := getprop(x, "month");
+	mo0 := 0;
+	mhave := 0;
+	if(mv.tag != JsRead->VUNDEF){
+		mo0 = tdint(mv);
+		mhave = 1;
+	}
+	mcv := getprop(x, "monthCode");
+	mcstr := "";
+	mchave := 0;
+	if(mcv.tag != JsRead->VUNDEF){
+		mcstr = tdmcodestr(mcv);
+		mchave = 1;
+		if(tdmcodesyntax(mcstr) == 0)
+			errthrow(E_RANGE, "invalid monthCode");
+	}
+	yv := getprop(x, "year");
+	y: int;
+	yhave := 0;
+	if(yv.tag != JsRead->VUNDEF){
+		y = tdyear2iso(tdint(yv), caly);
+		yhave = 1;
+	}
+	if(tdhascaleras(caly) != 0){
+		ev := getprop(x, "era");
+		eyv := getprop(x, "eraYear");
+		hasera := ev.tag != JsRead->VUNDEF;
+		haseray := eyv.tag != JsRead->VUNDEF;
+		erastr := "";
+		eyint := 0;
+		if(hasera != 0){
+			if(ev.tag == JsRead->VSTR)
+				erastr = ev.s;
+			else if(ev.tag == JsRead->VOBJ &&
+			   ev.o.nkind == OK_SYMBOL)
+				typethrow("era must be a string");
+			else
+				erastr = strval(toprim(curg, currr, ev,
+					"string"));
+		}
+		if(haseray != 0)
+			eyint = tdint(eyv);
+		if(hasera != haseray)
+			typethrow("era and eraYear must be paired");
+		if(hasera != 0){
+			if(tderaok(erastr, caly) == 0)
+				errthrow(E_RANGE, "invalid era");
+			eyy := yv2iso(erastr, eyint, caly);
+			if(yhave != 0){
+				if(y != eyy)
+					errthrow(E_RANGE,
+					  "eraYear and year conflict");
+			}else{
+				y = eyy;
+				yhave = 1;
+			}
+		}
+	}
+	if(yhave == 0 || (mhave == 0 && mchave == 0))
+		typethrow("year and month are required");
+	tdoptstype(opts);
+	tdsetoverflow(opts);
+	mcode := 0;
+	mcleap := 0;
+	if(mchave != 0){
+		(mcode, mcleap) = tdmcodeparse(mcstr);
+		tdpmdmccheck(caly, mcode, mcleap);
+	}
+	mo := 0;
+	if(mhave != 0){
+		mo = mo0;
+		if(mchave != 0){
+			expmn := mcode;
+			if(caly == "hebrew" || caly == "chinese" ||
+			   caly == "dangi"){
+				expmn = tdpmdmonthnum(caly, y, mcode,
+					mcleap);
+				if(expmn == 0){
+					if(tdreject != 0)
+						errthrow(E_RANGE,
+						  "leap month does not exist");
+					expmn = tdmissmonth(caly, y, mcode);
+				}
+			}
+			if(expmn != mo)
+				errthrow(E_RANGE,
+				  "month and monthCode conflict");
+		}
+	}else{
+		if(mchave == 0)
+			typethrow("year and month are required");
+		if(tdcalreal(caly) == 1 &&
+		   (caly == "hebrew" || caly == "chinese" ||
+		    caly == "dangi")){
+			mn := tdpmdmonthnum(caly, y, mcode, mcleap);
+			if(mn == 0){
+				if(tdreject != 0)
+					errthrow(E_RANGE,
+					  "leap month does not exist");
+				mn = tdmissmonth(caly, y, mcode);
+			}
+			mo = mn;
+		}else
+			mo = mcode;
+	}
+	if(mo < 1)
+		errthrow(E_RANGE, "invalid month");
+	refd := 1;
+	if(tdcalreal(caly) == 1){
+		maxn := tdcalmonthsy(caly, y);
+		if(mo > maxn){
+			if(tdreject != 0)
+				errthrow(E_RANGE, "invalid month");
+			mo = maxn;
+		}
+		(iy, im, id) := tdc2i(caly, y, mo, 1);
+		y = iy; mo = im; refd = id;
+	}else{
+		if(mo > 12){
+			if(tdreject != 0)
+				errthrow(E_RANGE, "invalid month");
+			mo = 12;
+		}
+	}
+	if(!tdvalidym(y, mo))
+		errthrow(E_RANGE, "invalid ISO year-month");
+	o := tdnew(TD_PYM);
+	o.ty = y; o.tm = mo; o.td = refd;
+	o.boxed = caly;
+	return o;
+}
+
 tdpmd_fromobj(x: JsRead->V, opts: JsRead->V): ref JsRead->Obj
 {
 	calp := tdcalinput(x);
@@ -21056,8 +21310,11 @@ tdpmd_fromobj(x: JsRead->V, opts: JsRead->V): ref JsRead->Obj
 	mcv := getprop(x, "monthCode");
 	hasmc := mcv.tag != JsRead->VUNDEF;
 	mcstr := "";
-	if(hasmc != 0)
+	if(hasmc != 0){
 		mcstr = tdmcodestr(mcv);
+		if(tdmcodesyntax(mcstr) == 0)
+			errthrow(E_RANGE, "invalid monthCode");
+	}
 	yv := getprop(x, "year");
 	hasy := yv.tag != JsRead->VUNDEF;
 	yval := 0;
@@ -21290,14 +21547,31 @@ tdzdtwithiso(o: ref JsRead->Obj, xv: JsRead->V, opts: JsRead->V): JsRead->V
 		wsec = lsecw - big offsec;
 	else if(hasoff != 0 && (ofsopt == "prefer" ||
 	   ofsopt == "reject")){
-		(cand, coff) := tzutcdis(o.tstr, lsecw, disamb);
-		if(tzoffsetat(o.tstr, cand) == offsec)
-			wsec = cand;
+		(ms7, mok7) := tzinstmatch(o.tstr, lsecw, offsec, 1);
+		if(mok7 != 0)
+			wsec = ms7;
 		else if(ofsopt == "reject")
 			errthrow(E_RANGE,
 				"offset does not match time zone");
-		else
+		else{
+			(cand, coff) := tzutcdis(o.tstr, lsecw,
+				disamb);
 			wsec = cand;
+		}
+	}else if(hasoff == 0 && (ofsopt == "use" ||
+	   ofsopt == "prefer" || ofsopt == "reject")){
+		off0 := tzoffsetat(o.tstr, o.tsec);
+		(ms8, mok8) := tzinstmatch(o.tstr, lsecw, off0, 1);
+		if(mok8 != 0)
+			wsec = ms8;
+		else if(ofsopt == "reject")
+			errthrow(E_RANGE,
+				"offset does not match time zone");
+		else{
+			(cand2, coff2) := tzutcdis(o.tstr, lsecw,
+				disamb);
+			wsec = cand2;
+		}
 	}else{
 		(wsec, wo) = tzutcdis(o.tstr, lsecw, disamb);
 	}
@@ -21620,14 +21894,20 @@ tdaspym2(v: JsRead->V): ref JsRead->Obj
 		   dayn > daysfrom(275760, 9, 30))
 			errthrow(E_RANGE, "year-month outside the representable range");
 		o := tdnew(TD_PYM);
-		o.ty = y; o.tm = mo; o.td = 1;
 		cc := tdcalinput(v);
+		if(cc != "" && cc != "iso8601"){
+			(cy1, cm1, cd1) := tdi2c(cc, y, mo, dd0);
+			(iy1, im1, id1) := tdc2i(cc, cy1, cm1, 1);
+			o.ty = iy1; o.tm = im1; o.td = id1;
+		}else{
+			o.ty = y; o.tm = mo; o.td = 1;
+		}
 		if(cc != "")
 			o.boxed = cc;
 		return o;
 	}
 	if(v.tag == JsRead->VOBJ)
-		return tdpymv(v);
+		return tdpym_fromobj(v, mkundef());
 	typethrow("cannot convert to PlainYearMonth");
 	return nil;
 }
@@ -22180,8 +22460,11 @@ tdapmd2(v: JsRead->V): ref JsRead->Obj
 		mcv := getprop(v, "monthCode");
 		hasmc := mcv.tag != JsRead->VUNDEF;
 		mcstr := "";
-		if(hasmc != 0)
+		if(hasmc != 0){
 			mcstr = tdmcodestr(mcv);
+			if(tdmcodesyntax(mcstr) == 0)
+				errthrow(E_RANGE, "invalid monthCode");
+		}
 		yv := getprop(v, "year");
 		hasy := yv.tag != JsRead->VUNDEF;
 		yv0 := 0;
@@ -34500,6 +34783,8 @@ dynrootish(f: ref Frame): int
 			return 1;
 		if(q.f == nil || (q.f.flags & (1 << 7)) == 0)
 			break;
+		if((q.f.jsmode & 1) != 0)
+			return 0;
 	}
 	return 0;
 }
@@ -37022,11 +37307,13 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				fnsec: int;
 				ok: int;
 				hastime := 0;
+				donly := 0;
 				for(ti := 0; ti < len sx; ti++)
 					if(sx[ti] == 'T' || sx[ti] == 't' ||
 					   sx[ti] == ' ')
 						hastime = 1;
 				if(hastime == 0){
+					donly = 1;
 					(y0, mo0, d0, okd) := tdparse_date(sx);
 					if(okd == 0)
 						errthrow(E_RANGE,
@@ -37058,11 +37345,15 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					if(ovf == "reject")
 						tdreject = 1;
 				}
-				if(hadf != 0)
+				if(donly != 0)
+					fsec = tzstartofday(zone,
+						int (fsec / big 86400));
+				else if(hadf != 0)
 					fsec = tdzstrresolve(sx, zone, ofsopt,
 						hadf, fsec);
 				else{
-					(lsecf, foff2) := tzutc(zone, fsec);
+					(lsecf, foff2) := tzutcdis(zone, fsec,
+						tddis);
 					fsec = lsecf;
 				}
 				tdvalidsec(fsec);
@@ -37095,8 +37386,13 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 						errthrow(E_RANGE, "invalid offset string");
 					if(ofsopt == "use")
 						vsec = lsec - big offsec;
-					else if(ofsopt == "reject"){
-						if(offsec != tzoffsetat(zone, vsec))
+					else if(ofsopt == "reject" ||
+					   ofsopt == "prefer"){
+						(ms9, mok9) := tzinstmatch(zone,
+							lsec, offsec, 1);
+						if(mok9 != 0)
+							vsec = ms9;
+						else if(ofsopt == "reject")
 							errthrow(E_RANGE,
 							  "offset does not match time zone");
 					}
@@ -37280,6 +37576,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(recv.tag != JsRead->VOBJ || recv.o.cls != TD_ZDT)
 				typethrow("not a ZonedDateTime");
 			zb := tdaszdt(argat(argv, 0), recv.o.tstr);
+			if(tdcalcanon(tdcalv(recv.o)) !=
+			   tdcalcanon(tdcalv(zb)))
+				errthrow(E_RANGE, "calendars must match");
 			zopts := argat(argv, 1);
 			tdobjopts(zopts);
 			zlargest := tdnormunit(tdoptstr(zopts, "largestUnit", "auto"));
@@ -37295,6 +37594,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				errthrow(E_RANGE, "invalid unit");
 			zinc = tdcheckinc(zinc, zsmallest);
 			if(tdunitrank(zlargest) >= 7){
+				if(tzeq(recv.o.tstr, zb.tstr) == 0)
+					errthrow(E_RANGE,
+						"time zones must match");
 				# calendar-unit differences use zone-aware boundaries
 				if(id == N_TD_ZDT_SINCE)
 					return tdnegv(tddiffzdtz(recv.o, zb,
@@ -37400,11 +37702,20 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 						if(!tdvalidym(y, mo)) mo = 4;
 					}
 				}
+				cc := tdcalinput(x);
+				if(cc != "" && cc != "iso8601"){
+					tdoptstype(argat(argv, 1));
+					tdsetoverflow(argat(argv, 1));
+					return mkobj(tmp);
+				}
 				o := tdnew(TD_PYM);
 				o.ty = y; o.tm = mo; o.td = 1;
-				cc := tdcalinput(x);
 				if(cc != "")
 					o.boxed = cc;
+				return mkobj(o);
+			}
+			if(x.tag == JsRead->VOBJ){
+				o := tdpym_fromobj(x, argat(argv, 1));
 				return mkobj(o);
 			}
 			if(x.tag == JsRead->VOBJ){
@@ -37659,21 +37970,28 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				mo = nmp;
 			}
 			if(tdcalreal(calp) == 1){
+				maxnp := tdcalmonthsy(calp, y);
+				if(mo > maxnp){
+					if(tdreject != 0)
+						errthrow(E_RANGE,
+						  "invalid month");
+					mo = maxnp;
+				}
 				(iy, im, id) := tdc2i(calp, y, mo, refd);
 				y = iy; mo = im; refd = id;
-			}else if(calp == "buddhist")
-				y = y - 543;
-			else if(calp == "roc")
-				y = y + 1911;
-			if(tdcalreal(calp) == 0 && calp != "japanese"){
-				if(mo < 1 || mo > 12){
+			}else{
+				if(calp == "buddhist")
+					y = y - 543;
+				else if(calp == "roc")
+					y = y + 1911;
+				if(mo < 1)
+					errthrow(E_RANGE,
+					  "invalid month");
+				if(mo > 12){
 					if(tdreject != 0)
 						errthrow(E_RANGE,
 						  "invalid ISO year-month");
-					if(mo < 1)
-						mo = 1;
-					else
-						mo = 12;
+					mo = 12;
 				}
 			}
 			if(!tdvalidym(y, mo))
@@ -37755,6 +38073,15 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					real inc, mode));
 				r.y = big byears;
 				r.mo = big nm3y;
+				if(su == "month"){
+					if(r.mo >= big mpy){
+						r.y = r.y + r.mo / big mpy;
+						r.mo = r.mo % big mpy;
+					}else if(r.mo <= -big mpy){
+						r.y = r.y + r.mo / big mpy;
+						r.mo = r.mo % big mpy;
+					}
+				}
 			}else{
 				r.y = big byears;
 				r.mo = big bmonths;
@@ -38673,16 +39000,19 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(recv.tag != JsRead->VOBJ || recv.o.cls != TD_ZDT)
 				typethrow("not a ZonedDateTime");
 			ztv := argat(argv, 0);
-			zth := 0; ztmi := 0; zts := 0; ztms := 0; ztus := 0; ztns := 0;
-			if(ztv.tag != JsRead->VUNDEF){
-				z3 := tdastime(ztv);
-				zth = z3.th; ztmi = z3.tmi; zts = z3.ts;
-				ztms = z3.tms; ztus = z3.tus; ztns = z3.tns;
+			da3 := daysfrom(recv.o.ty, recv.o.tm, recv.o.td);
+			if(ztv.tag == JsRead->VUNDEF){
+				zsec0 := tzstartofday(recv.o.tstr, da3);
+				tdvalidsec(zsec0);
+				pzv0 := tdzdt_new(zsec0, 0, recv.o.tstr);
+				pzv0.o.boxed = tdcalv(recv.o);
+				return pzv0;
 			}
-			(lsec3, lnsec3) := tdmkep(daysfrom(recv.o.ty,
-				recv.o.tm, recv.o.td), zth, ztmi, zts,
-				ztms, ztus, ztns, 0);
-			(zsec3, zoff3) := tzutc(recv.o.tstr, lsec3);
+			z3 := tdastime(ztv);
+			(lsec3, lnsec3) := tdmkep(da3, z3.th, z3.tmi,
+				z3.ts, z3.tms, z3.tus, z3.tns, 0);
+			(zsec3, zoff3) := tzutcdis(recv.o.tstr, lsec3,
+				"compatible");
 			zns3 := lnsec3;
 			tdvalidsec(zsec3);
 			pzv := tdzdt_new(zsec3, zns3, recv.o.tstr);
@@ -38702,7 +39032,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				if(tdis(tzv, TD_ZDT))
 					ptz = tzv.o.tstr;
 				else if(tzv.tag == JsRead->VSTR)
-					ptz = tzv.s;
+					ptz = tdtzid(tzv);
 				else
 					typethrow("timeZone is required");
 				ptv := getprop(p1, "plainTime");
@@ -38710,12 +39040,17 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					ptm = tdastime(ptv);
 			}else
 				typethrow("invalid argument");
-			if(ptm == nil)
-				ptm = tdastime(mkstr("00:00:00"));
-			(lsecp, lnsecp) := tdmkep(daysfrom(recv.o.ty,
-				recv.o.tm, recv.o.td), ptm.th, ptm.tmi,
+			da9 := daysfrom(recv.o.ty, recv.o.tm, recv.o.td);
+			if(ptm == nil){
+				psec0 := tzstartofday(ptz, da9);
+				tdvalidsec(psec0);
+				zsv := tdzdt_new(psec0, 0, ptz);
+				zsv.o.boxed = tdcalv(recv.o);
+				return zsv;
+			}
+			(lsecp, lnsecp) := tdmkep(da9, ptm.th, ptm.tmi,
 				ptm.ts, ptm.tms, ptm.tus, ptm.tns, 0);
-			(psec, poff) := tzutc(ptz, lsecp);
+			(psec, poff) := tzutcdis(ptz, lsecp, "compatible");
 			pnsec := lnsecp;
 			tdvalidsec(psec);
 			pzv0 := tdzdt_new(psec, pnsec, ptz);
@@ -39472,7 +39807,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(o.cls == TD_ZDT){
 				out := tdtimedate2(ro, fdigits, hasf);
 				if(offs != "never")
-					out += tzoffstr(tzoffsetat(o.tstr,
+					out += tzoffstrr(tzoffsetat(o.tstr,
 						ro.tsec));
 				if(tzname != "never"){
 					zc := o.tstr;
@@ -39996,7 +40331,19 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				ds = dv.s;
 			if(ds != "next" && ds != "previous")
 				errthrow(E_RANGE, "invalid direction");
-			return mknull();
+			zdir := 1;
+			if(ds == "previous")
+				zdir = -1;
+			(tzs1, zfound1) := tzgettrans(recv.o.tstr,
+				recv.o.tsec, recv.o.tnsec, zdir);
+			if(zfound1 == 0)
+				return mknull();
+			(zsec4, zns4) := tdbig2ep(tzs1 *
+				big 1000000000);
+			zvt := tdzdt_new(zsec4, zns4,
+				recv.o.tstr);
+			zvt.o.boxed = tdcalv(recv.o);
+			return zvt;
 		}
 		if(id == N_TD_NOW_INSTANT){
 			o := tdnew(TD_INSTANT);
