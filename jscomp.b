@@ -435,6 +435,7 @@ lex(src: string): string
 		if(c == '/' && regexallowed(nl) != 0){
 			i++;
 			body := "";
+			seg := i;
 			incls := 0;
 			ok := 0;
 			while(i < n){
@@ -447,8 +448,9 @@ lex(src: string): string
 					if(nc == '\n' || nc == '\r' ||
 					   nc == 16r2028 || nc == 16r2029)
 						return "SyntaxError: unterminated regexp";
-					body += src[i:i+2];
+					body += src[seg:i+2];
 					i += 2;
+					seg = i;
 					continue;
 				}
 				if(ch == '[')
@@ -456,11 +458,11 @@ lex(src: string): string
 				else if(ch == ']')
 					incls = 0;
 				if(ch == '/' && incls == 0){
+					body += src[seg:i];
 					i++;
 					ok = 1;
 					break;
 				}
-				body += src[i:i+1];
 				i++;
 			}
 			if(ok == 0)
