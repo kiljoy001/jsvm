@@ -50,6 +50,7 @@ Export: adt {
 Import: adt {
 	vidx:	int;
 	isstar:	int;
+	isdefer:int;
 	name:	string;
 	req:	int;
 };
@@ -106,6 +107,7 @@ Obj: adt {
 	cell:	ref Obj;	# live-binding cell for module exports
 	isbind:	int;		# namespace property is a live binding
 	isns:	int;		# module namespace exotic object
+	isdefer:int;		# deferred module namespace exotic object
 	hkeys:	array of int;	# weak collection hash table
 	hvals:	array of int;
 	wid:	int;		# weak collection key identity

@@ -280,6 +280,10 @@ def run_one(path, opts):
             except Exception as e:
                 return ("error", "include %s: %s" % (inc, e),
                         time.time() - t0, rel)
+    if "module" in flags and async_test:
+        pieces.append(
+            '\nif (typeof $DONE === "function") '
+            'globalThis.$DONE = $DONE;\n')
     pieces.append(src)
     text = "\n".join(pieces)
     if "onlyStrict" in flags:

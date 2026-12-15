@@ -375,6 +375,7 @@ modlinked: array of int;
 modstar: array of int;
 modevalp: array of JsRead->V;
 modbodyp: array of JsRead->V;
+moddns: array of JsRead->V;
 modback: array of int;
 modroot: array of int;
 modstack: list of int;
@@ -4778,6 +4779,8 @@ propmethodname(v: JsRead->V): string
 # module namespace [[DefineOwnProperty]]: only no-change redefinitions
 defnsprop(o: ref JsRead->Obj, key: string, desc: ref JsRead->Obj): int
 {
+	if(o.isdefer != 0 && deferkeytrig(key) != 0)
+		defertrig(o);
 	found := -1;
 	for(i := 0; i < o.nprop; i++)
 		if(o.props[i].name == key){
@@ -4872,6 +4875,8 @@ tacanon(key: string): int
 
 defpropobj(o: ref JsRead->Obj, key: string, desc: ref JsRead->Obj): int
 {
+	if(o.isdefer != 0 && deferkeytrig(key) != 0)
+		defertrig(o);
 	if(o == arrproto || o == objproto)
 		protoidxdirty = 1;
 	hasval := dhas(desc, "value");
@@ -5682,6 +5687,8 @@ nativeName(id: int): string
 
 getplain(o: ref JsRead->Obj, name: string): JsRead->V
 {
+	if(o.isdefer != 0 && deferkeytrig(name) != 0)
+		defertrig(o);
 	if(o.nkind == OK_LIST){
 		hi0 := holeparse(name);
 		if(hi0 >= 0){
@@ -5733,6 +5740,8 @@ getproprecv(p: ref JsRead->Obj, recv: JsRead->V, name: string): JsRead->V
 {
 	if(p == nil)
 		return mkundef();
+	if(p.isdefer != 0 && deferkeytrig(name) != 0)
+		defertrig(p);
 	if(p.nkind == OK_PROXY)
 		return proxy_get_recv(mkobj(p), recv, name);
 	if(hasplain(p, name)){
@@ -54070,6 +54079,7 @@ registermodule(nm: string): int
 	modstar[nsi] = 0;
 	modevalp[nsi].tag = JsRead->VUNDEF;
 	modbodyp[nsi].tag = JsRead->VUNDEF;
+	moddns[nsi].tag = JsRead->VUNDEF;
 	modroot[nsi] = 0;
 	m.env = nil;
 	modn++;
@@ -54402,7 +54412,8 @@ linkresolve(nsi: int)
 		}
 		if(di != nsi)
 			linkresolve(di);
-		if(moderr[di].tag != JsRead->VUNDEF){
+		if(modlinked[di] != 2 &&
+		   moderr[di].tag != JsRead->VUNDEF){
 			ed := moderr[di];
 			moderr[nsi] = ed;
 			throwval = ed;
@@ -54445,7 +54456,10 @@ linkresolve(nsi: int)
 			raise "js: throw";
 		}
 		if(imp.isstar != 0 || imp.name == "*"){
-			env[imp.vidx].pval = modns[di];
+			if(imp.isdefer != 0)
+				env[imp.vidx].pval = getdeferns(di);
+			else
+				env[imp.vidx].pval = modns[di];
 			continue;
 		}
 		(rc, rs) := resolveexport(di, imp.name, nil);
@@ -54571,6 +54585,131 @@ linkstars(nsi: int)
 	modstar[nsi] = 2;
 }
 
+reqisdefer(m: ref JsRead->Mod, req: int): int
+{
+	hasimp := 0;
+	for(i := 0; i < m.nimport; i++){
+		if(m.imports[i].req != req)
+			continue;
+		hasimp = 1;
+		if(m.imports[i].isdefer == 0)
+			return 0;
+	}
+	for(i = 0; i < m.nstar; i++)
+		if(m.stars[i] == req)
+			return 0;
+	return hasimp;
+}
+
+getdeferns(di: int): JsRead->V
+{
+	if(di < 0 || di >= modn)
+		return mkundef();
+	if(moddns[di].tag == JsRead->VOBJ)
+		return moddns[di];
+	o := ref JsRead->Obj;
+	o.nkind = OK_PLAIN;
+	o.isns = 1;
+	o.isdefer = 1;
+	o.nullproto = 1;
+	o.off = di;
+	o.frozen = 3;
+	names := starexportnames(di, nil);
+	for(nl := names; nl != nil; nl = tl nl){
+		pn := hd nl;
+		if(len pn >= 2 && pn[0:2] == "@@")
+			continue;
+		(rc, rs) := resolveexport(di, pn, nil);
+		if(rs == 1 && rc != nil){
+			setplain(o, pn, mkbind(rc));
+			pfset(o, pn, P_NONCONF, 1);
+		}
+	}
+	setplain(o, "@@toStringTag", mkstr("Deferred Module"));
+	pfset(o, "@@toStringTag",
+		P_NONENUM | P_NONWRITE | P_NONCONF, 1);
+	v := mkobj(o);
+	moddns[di] = v;
+	return v;
+}
+
+deferkeytrig(name: string): int
+{
+	if(name == "then")
+		return 0;
+	if(len name >= 2 && name[0:2] == "@@")
+		return 0;
+	return 1;
+}
+
+readysync(i: int, seen: array of int): int
+{
+	if(i < 0 || i >= modn)
+		return 1;
+	if(seen[i] != 0)
+		return 1;
+	seen[i] = 1;
+	if(moddone[i] != 0)
+		return 1;
+	if(modloading[i] != 0)
+		return 0;
+	m := modmods[i];
+	if(m.tla != 0)
+		return 0;
+	for(ri := 0; ri < len m.reqs; ri++){
+		typ := attrtype(m.reqs[ri].val);
+		if(typ == "text" || typ == "json" || typ == "bytes")
+			continue;
+		nm := modbase(m.reqs[ri].name);
+		if(nm == "")
+			continue;
+		di := modindex(nm);
+		if(di < 0)
+			continue;
+		if(readysync(di, seen) == 0)
+			return 0;
+	}
+	return 1;
+}
+
+defertrig(o: ref JsRead->Obj)
+{
+	if(o == nil || o.isdefer == 0)
+		return;
+	di := o.off;
+	if(di < 0 || di >= modn)
+		return;
+	if(moderr[di].tag != JsRead->VUNDEF){
+		throwval = moderr[di];
+		raise "js: throw";
+	}
+	if(moddone[di] != 0)
+		return;
+	if(modloading[di] != 0){
+		bp := modbodyp[di];
+		if(bp.tag == JsRead->VOBJ &&
+		   bp.o.nkind == OK_PROMISE && bp.o.pstate == 1){
+			modfinishok(di);
+			return;
+		}
+		if(bp.tag == JsRead->VOBJ &&
+		   bp.o.nkind == OK_PROMISE && bp.o.pstate == 2){
+			modfinishfail(di, bp.o.pval);
+			throwval = moderr[di];
+			raise "js: throw";
+		}
+		typethrow("deferred module is already evaluating");
+	}
+	seen := array[len modspec] of int;
+	if(readysync(di, seen) == 0)
+		typethrow("cannot evaluate deferred module synchronously");
+	evalmodule2(di);
+	if(moderr[di].tag != JsRead->VUNDEF){
+		throwval = moderr[di];
+		raise "js: throw";
+	}
+}
+
 linkmodule(nsi: int)
 {
 	if(nsi < 0 || nsi >= modn)
@@ -54678,11 +54817,36 @@ modcheckdeps(g: ref G, rr: ref JsRead->R, nsi: int, doinit: int): int
 {
 	m := modmods[nsi];
 	if(doinit != 0){
+		dseen := array[len modspec] of int;
 		for(ri := 0; ri < len m.reqs; ri++){
 			typ := attrtype(m.reqs[ri].val);
 			if(typ == "text" || typ == "json" ||
 			   typ == "bytes")
 				continue;
+			if(reqisdefer(m, ri) != 0){
+				nmD := modbase(m.reqs[ri].name);
+				if(nmD == "")
+					continue;
+				diD := modindex(nmD);
+				if(diD < 0)
+					diD = moddepdi(nsi, ri);
+				if(diD < 0){
+					modfinishfail(nsi,
+						mkerr(E_TYPE,
+						"Cannot find module '" +
+						m.reqs[ri].name + "'"));
+					return 2;
+				}
+				tlst := gathertla(diD, dseen);
+				for(lv := tlst; lv != nil; lv = tl lv){
+					ti := hd lv;
+					if(ti >= 0 && ti < modn &&
+					   moddone[ti] == 0 &&
+					   modloading[ti] == 0)
+						evalmodule2(ti);
+				}
+				continue;
+			}
 			nm := modbase(m.reqs[ri].name);
 			if(nm == "")
 				continue;
@@ -54711,6 +54875,40 @@ modcheckdeps(g: ref G, rr: ref JsRead->R, nsi: int, doinit: int): int
 		typ2 := attrtype(m.reqs[ri2].val);
 		if(typ2 == "text" || typ2 == "json" || typ2 == "bytes")
 			continue;
+		if(reqisdefer(m, ri2) != 0){
+			diD2 := modindex(modbase(m.reqs[ri2].name));
+			if(diD2 < 0)
+				continue;
+			tseen := array[len modspec] of int;
+			tlist := gathertla(diD2, tseen);
+			for(lv2 := tlist; lv2 != nil; lv2 = tl lv2){
+				ti2 := hd lv2;
+				if(ti2 < 0 || ti2 >= modn || ti2 == nsi)
+					continue;
+				tgt2 := ti2;
+				cr2 := modroot[ti2];
+				if(cr2 > 0 && cr2 - 1 != nsi)
+					tgt2 = cr2 - 1;
+				if(inmodstack(tgt2) != 0)
+					continue;
+				p2 := modevalp[tgt2];
+				if(p2.tag == JsRead->VOBJ &&
+				   p2.o.nkind == OK_PROMISE){
+					if(p2.o.pstate == 2){
+						modfinishfail(nsi,
+							p2.o.pval);
+						return 2;
+					}
+					if(p2.o.pstate == 0)
+						return 0;
+				}else if(moderr[tgt2].tag !=
+				    JsRead->VUNDEF){
+					modfinishfail(nsi, moderr[tgt2]);
+					return 2;
+				}
+			}
+			continue;
+		}
 		di2 := modindex(modbase(m.reqs[ri2].name));
 		if(di2 < 0 || di2 == nsi)
 			continue;
@@ -54750,6 +54948,30 @@ modattachdeps(nsi: int)
 		typ := attrtype(m.reqs[ri].val);
 		if(typ == "text" || typ == "json" || typ == "bytes")
 			continue;
+		if(reqisdefer(m, ri) != 0){
+			diD3 := modindex(modbase(m.reqs[ri].name));
+			if(diD3 < 0)
+				continue;
+			tseen3 := array[len modspec] of int;
+			tlist3 := gathertla(diD3, tseen3);
+			for(lv3 := tlist3; lv3 != nil; lv3 = tl lv3){
+				ti3 := hd lv3;
+				if(ti3 < 0 || ti3 >= modn || ti3 == nsi)
+					continue;
+				tgt3 := ti3;
+				cr3 := modroot[ti3];
+				if(cr3 > 0 && cr3 - 1 != nsi)
+					tgt3 = cr3 - 1;
+				if(inmodstack(tgt3) != 0)
+					continue;
+				p3 := modevalp[tgt3];
+				if(p3.tag == JsRead->VOBJ &&
+				   p3.o.nkind == OK_PROMISE &&
+				   p3.o.pstate == 0)
+					attach(p3, acb, acb, mkundef());
+			}
+			continue;
+		}
 		di := modindex(modbase(m.reqs[ri].name));
 		if(di < 0 || di == nsi)
 			continue;
@@ -54869,6 +55091,13 @@ deferwait(g: ref G, rr: ref JsRead->R, pr: JsRead->V,
 	attach(elems[0], cb, rcb, mkundef());
 }
 
+intlistpush(a: list of int, x: int): list of int
+{
+	if(a == nil)
+		return x :: nil;
+	return hd a :: intlistpush(tl a, x);
+}
+
 gathertla(i: int, seen: array of int): list of int
 {
 	if(i < 0 || i >= modn || seen[i] != 0)
@@ -54882,6 +55111,8 @@ gathertla(i: int, seen: array of int): list of int
 		typ := attrtype(m.reqs[ri].val);
 		if(typ == "text" || typ == "json" || typ == "bytes")
 			continue;
+		if(reqisdefer(m, ri) != 0)
+			continue;
 		nm := modbase(m.reqs[ri].name);
 		if(nm == "")
 			continue;
@@ -54892,7 +55123,7 @@ gathertla(i: int, seen: array of int): list of int
 			continue;
 		sub := gathertla(di, seen);
 		for(sl := sub; sl != nil; sl = tl sl)
-			out = hd sl :: out;
+			out = intlistpush(out, hd sl);
 	}
 	return out;
 }
@@ -55232,6 +55463,7 @@ registerroot(m: ref JsRead->Mod): int
 	modstar[nsi] = 0;
 	modevalp[nsi].tag = JsRead->VUNDEF;
 	modbodyp[nsi].tag = JsRead->VUNDEF;
+	moddns[nsi].tag = JsRead->VUNDEF;
 	modroot[nsi] = 0;
 	m.env = nil;
 	modn++;
@@ -55391,10 +55623,7 @@ importrun(g: ref G, rr: ref JsRead->R, spec: string, typ: string,
 			rejectp(pr, moderr[i]);
 			return;
 		}
-		if(modmods[i].tla != 0)
-			moddefer[i] = 0;
-		else
-			moddefer[i] = 1;
+		moddefer[i] = 0;
 		seen := array[len modspec] of int;
 		tlalist := gathertla(i, seen);
 		tprom := array[64] of JsRead->V;
@@ -55418,7 +55647,7 @@ importrun(g: ref G, rr: ref JsRead->R, spec: string, typ: string,
 				}
 			}
 		}
-		deferwait(g, rr, pr, modns[i], tprom, tnp);
+		deferwait(g, rr, pr, getdeferns(i), tprom, tnp);
 		return;
 	}
 	dep := loadmodule(spec);
@@ -58728,6 +58957,9 @@ delprop(ov: JsRead->V, key: JsRead->V): int
 	   (ov.o == arrproto || ov.o == objproto))
 		protoidxdirty = 1;
 	kn := propekey(key);
+	if(ov.tag == JsRead->VOBJ && ov.o.isdefer != 0 &&
+	   deferkeytrig(kn) != 0)
+		defertrig(ov.o);
 	if(ov.tag == JsRead->VOBJ && ov.o.nkind == OK_PROXY){
 		tr := proxytrap(ov, "deleteProperty");
 		if(callable(tr)){
@@ -59890,6 +60122,9 @@ hasprop(v: JsRead->V, name: string, depth: int): int
 {
 	if(depth > 32)
 		return 0;
+	if(v.tag == JsRead->VOBJ && v.o.isdefer != 0 &&
+	   deferkeytrig(name) != 0)
+		defertrig(v.o);
 	if(v.tag == JsRead->VOBJ && v.o.isns != 0)
 		return hasplain(v.o, name);
 	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_PROXY){
@@ -60948,6 +61183,8 @@ arrflattenfrom(target: JsRead->V, src: JsRead->V, srcLen: int,
 # module namespace [[OwnPropertyKeys]]: exported names sorted, then symbols
 nskeys(o: ref JsRead->Obj, all: int): ref JsRead->Obj
 {
+	if(o.isdefer != 0)
+		defertrig(o);
 	n := 0;
 	for(i := 0; i < o.nprop; i++){
 		nm := o.props[i].name;
@@ -63457,6 +63694,9 @@ superset(base: JsRead->V, name: string, val: JsRead->V, recv: JsRead->V)
 {
 	found := 0;
 	nonwrite := 0;
+	if(recv.tag == JsRead->VOBJ && recv.o.isdefer != 0 &&
+	   deferkeytrig(name) != 0)
+		defertrig(recv.o);
 	if(base.tag == JsRead->VNULL || base.tag == JsRead->VUNDEF)
 		typethrow("cannot set property of null or undefined");
 	if(base.tag == JsRead->VOBJ){
@@ -66804,6 +67044,7 @@ init(nil: ref Draw->Context, argv: list of string)
 	modstar = array[64] of int;
 	modevalp = array[64] of JsRead->V;
 	modbodyp = array[64] of JsRead->V;
+	moddns = array[64] of JsRead->V;
 	modback = array[4096] of int;
 	modroot = array[64] of int;
 	modstack = nil;
