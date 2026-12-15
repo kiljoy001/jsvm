@@ -600,11 +600,19 @@ lex(src: string): string
 			txt := src[st:i];
 			if(i < n && src[i] == 'n'){
 				i++;
+				if(i < n && (isalnum(src[i]) ||
+				   src[i] == '_' || src[i] == '$' ||
+				   src[i] == '\\'))
+					return "SyntaxError: invalid number";
 				lexp1 = i;
 				puttok(TK_BIG, txt, 0, 0.0, nl);
 				nl = 0;
 				continue;
 			}
+			if(i < n && (isalnum(src[i]) ||
+			   src[i] == '_' || src[i] == '$' ||
+			   src[i] == '\\'))
+				return "SyntaxError: invalid number";
 			(iv, rv) := numvaltxt(txt, ishex);
 			lexp1 = i;
 			puttok(TK_NUM, txt, iv, rv, nl);
@@ -1503,6 +1511,9 @@ collectPat(c: ref CC, n: ref Node)
 toPat(n: ref Node): int
 {
 	if(n == nil)
+		return 0;
+	if(n.paren != 0 &&
+	   (n.k == NK_ARRAY || n.k == NK_OBJECT || n.k == NK_ASSIGN))
 		return 0;
 	case n.k {
 	NK_IDENT or NK_MEMBER or NK_INDEX =>
@@ -5970,14 +5981,34 @@ genBind(c: ref CC, pat: ref Node, t: int)
 	NK_REST =>
 		genBind(c, pat.a, t);
 	NK_MEMBER =>
-		genExpr(c, pat.a);
-		getloc(c, t);
-		emitopatom(c, "put_field", atomid(rc, pat.s));
+		if(pat.a.k == NK_SUPER){
+			loadName(c, "this");
+			emitHome(c);
+			emitop(c, "get_super");
+			emitopatom(c, "push_atom_value",
+				atomid(rc, pat.s));
+			getloc(c, t);
+			emitop(c, "put_super_value");
+		}else{
+			genExpr(c, pat.a);
+			getloc(c, t);
+			emitopatom(c, "put_field", atomid(rc, pat.s));
+		}
 	NK_INDEX =>
-		genExpr(c, pat.a);
-		genExpr(c, pat.b);
-		getloc(c, t);
-		emitop(c, "put_array_el");
+		if(pat.a.k == NK_SUPER){
+			loadName(c, "this");
+			emitHome(c);
+			emitop(c, "get_super");
+			genExpr(c, pat.b);
+			emitop(c, "to_propkey");
+			getloc(c, t);
+			emitop(c, "put_super_value");
+		}else{
+			genExpr(c, pat.a);
+			genExpr(c, pat.b);
+			getloc(c, t);
+			emitop(c, "put_array_el");
+		}
 	NK_ARRAY =>
 		for(i := 0; i < pat.n; i++){
 			kid := pat.kids[i];
