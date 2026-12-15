@@ -26967,7 +26967,12 @@ rxquant2(pat: string, i: int): (int, int, int, int)
 		mn := 0;
 		seen := 0;
 		for(; j < len pat && pat[j] >= '0' && pat[j] <= '9'; j++){
-			mn = mn * 10 + int pat[j] - '0';
+			if(mn <= 107374182){
+				mn = mn * 10 + int pat[j] - '0';
+				if(mn > 1073741824)
+					mn = 1073741824;
+			}else
+				mn = 1073741824;
 			seen = 1;
 		}
 		mx := mn;
@@ -26976,8 +26981,14 @@ rxquant2(pat: string, i: int): (int, int, int, int)
 			mx = 1073741824;
 			if(j < len pat && pat[j] >= '0' && pat[j] <= '9'){
 				mx = 0;
-				for(; j < len pat && pat[j] >= '0' && pat[j] <= '9'; j++)
-					mx = mx * 10 + int pat[j] - '0';
+				for(; j < len pat && pat[j] >= '0' && pat[j] <= '9'; j++){
+					if(mx <= 107374182){
+						mx = mx * 10 + int pat[j] - '0';
+						if(mx > 1073741824)
+							mx = 1073741824;
+					}else
+						mx = 1073741824;
+				}
 			}
 		}
 		if(j < len pat && pat[j] == '}')
@@ -51578,10 +51589,19 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		sx := strval(toprim(g, rr, argat(argv, 0), "string"));
 		lim := 2147483647;
 		lv := argat(argv, 1);
+		fast := rxfastok(recv);
+		snapv: JsRead->V;
+		if(fast){
+			so := ref JsRead->Obj;
+			so.nkind = OK_REGEX;
+			so.boxed = recv.o.boxed;
+			so.off = recv.o.off;
+			snapv = mkobj(so);
+		}
 		if(lv.tag != JsRead->VUNDEF)
 			lim = touint32arg(lv);
-		if(rxfastok(recv)){
-			res9 := rxsplit(sx, recv);
+		if(fast){
+			res9 := rxsplit(sx, snapv);
 			if(res9.nelem > lim)
 				res9.nelem = lim;
 			return mkobj(res9);
@@ -59319,7 +59339,7 @@ nskeys(o: ref JsRead->Obj, all: int): ref JsRead->Obj
 		for(i = 0; i < o.nprop; i++){
 			nm := o.props[i].name;
 			if(len nm >= 2 && nm[0:2] == "@@")
-				listpush(k, mkstr(nm));
+				listpush(k, trapkey(nm));
 		}
 	return k;
 }
