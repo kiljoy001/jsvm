@@ -94,7 +94,7 @@ N_PROMISECAP_EXEC, N_SPECIES_GET,
 N_DS_CTOR, N_ADS_CTOR, N_DS_USE, N_DS_ADOPT, N_DS_DEFER, N_DS_MOVE,
 N_DS_DISPOSE, N_ADS_DISPOSEASYNC, N_DS_DISPOSED, N_ADS_USE, N_ADS_ADOPT,
 N_ADS_DEFER, N_ADS_MOVE, N_ADS_DISPOSED, N_DS_STEP, N_DS_STEPERR,
-N_SUPERR_CTOR,
+N_SUPERR_CTOR, N_AMS_CTOR, N_AMS_TT_GET,
 N_ERR_TOSTRING, N_ERROR_ISERROR, N_JSON_RAWJSON, N_JSON_ISRAWJSON,
 N_ITER_ZIP, N_ITER_ZIPKEYED, N_MAP_GROUPBY,
 N_WMAP_SET, N_WMAP_GET, N_WMAP_HAS, N_WMAP_DELETE,
@@ -381,6 +381,9 @@ modroot: array of int;
 modstack: list of int;
 modmods: array of ref JsRead->Mod;
 modn: int;
+metaspec: array of string;
+metaval: array of JsRead->V;
+metan: int;
 syntspec: array of string;
 syntns: array of JsRead->V;
 syntn: int;
@@ -52790,6 +52793,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 	}
 	if(id == N_THROWTT)
 		typethrow("restricted function property");
+	if(id == N_AMS_CTOR)
+		typethrow("AbstractModuleSource is not constructable");
+	if(id == N_AMS_TT_GET)
+		return mkundef();
 	if(id == N_TOSTRING || id == N_VALUEOF){
 		if(id == N_TOSTRING && recv.tag == JsRead->VOBJ &&
 		   recv.o.nkind == OK_PROXY){
@@ -58727,6 +58734,7 @@ isnatctor(id: int): int
 	   id == N_ITER_CTOR ||
 	   id == N_WEAKREF_CTOR || id == N_FINREG_CTOR || id == N_AGGERR_CTOR ||
 	   id == N_DS_CTOR || id == N_ADS_CTOR || id == N_SUPERR_CTOR ||
+	   id == N_AMS_CTOR ||
 	   id == N_AGF_CTOR || id == N_AF_CTOR || id == N_GENF_CTOR)
 		return 1;
 	if(id >= N_TA_INT8 && id <= N_TA_BIGUINT64)
@@ -65254,13 +65262,43 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				vo.nullproto = 1;
 				pushv(fr, mkobj(vo));
 			}else if(so == 6){
-				mo := ref JsRead->Obj;
-				mo.nkind = OK_PLAIN;
-				mo.nullproto = 1;
-				setplain(mo, "url",
-					mkstr("file://" + moddir + "/" +
-					fr.f.filename));
-				pushv(fr, mkobj(mo));
+				mkey := fr.f.filename;
+				mv: JsRead->V;
+				mv.tag = JsRead->VUNDEF;
+				for(mi := 0; mi < metan &&
+				    metaspec != nil; mi++)
+					if(metaspec[mi] == mkey){
+						mv = metaval[mi];
+						break;
+					}
+				if(mv.tag == JsRead->VUNDEF){
+					mo := ref JsRead->Obj;
+					mo.nkind = OK_PLAIN;
+					mo.nullproto = 1;
+					setplain(mo, "url",
+						mkstr("file://" +
+						moddir + "/" + mkey));
+					mv = mkobj(mo);
+					if(metaspec == nil){
+						metaspec = array[16] of string;
+						metaval = array[16] of JsRead->V;
+						metan = 0;
+					}
+					if(metan >= len metaspec){
+						nms := array[len metaspec * 2] of string;
+						nmv := array[len metaval * 2] of JsRead->V;
+						for(mj := 0; mj < metan; mj++){
+							nms[mj] = metaspec[mj];
+							nmv[mj] = metaval[mj];
+						}
+						metaspec = nms;
+						metaval = nmv;
+					}
+					metaspec[metan] = mkey;
+					metaval[metan] = mv;
+					metan++;
+				}
+				pushv(fr, mv);
 			}else
 				pushv(fr, mkundef());
 		K_IS_UNDEF or K_IS_NULL =>
@@ -68267,6 +68305,7 @@ if(root.tag != JsRead->VFUNC){
 	natlen[N_OBJ_OWNNAMES] = 1;
 	natlen[N_ARR_ISARRAY] = 1;
 	natlen[N_THROWTT] = 0;
+	natlen[N_AMS_CTOR] = 0;
 	natlen[N_PROMISECAP_EXEC] = 2;
 	natlen[N_PROMISE_TRY] = 1;
 	natlen[N_PROMISE_WITH_RESOLVERS] = 0;
@@ -69543,6 +69582,22 @@ if(root.tag != JsRead->VFUNC){
 		mkn(N_FUNC_HASINSTANCE, "[Symbol.hasInstance]"));
 	pfset(funcproto, "@@hasInstance",
 		P_NONENUM | P_NONWRITE | P_NONCONF, 1);
+	amsproto := ref JsRead->Obj;
+	amsproto.nkind = OK_PLAIN;
+	amsproto.proto = objproto;
+	amstg := ref JsRead->Obj;
+	amstg.nkind = OK_ACCESSOR;
+	amstg.gfn = mkn(N_AMS_TT_GET, "get [Symbol.toStringTag]");
+	amstg.sfn = mkundef();
+	setplain(amsproto, "@@toStringTag", mkobj(amstg));
+	pfset(amsproto, "@@toStringTag", P_NONENUM, 1);
+	setplain(amsproto, "constructor",
+		mkn(N_AMS_CTOR, "AbstractModuleSource"));
+	pfset(amsproto, "constructor", P_NONENUM, 1);
+	setplain(d262, "AbstractModuleSource",
+		mkn(N_AMS_CTOR, "AbstractModuleSource"));
+	amsc := getnatprop(N_AMS_CTOR);
+	setplain(amsc, "prototype", mkobj(amsproto));
 	if(genfnproto != nil)
 		genfnproto.proto = funcproto;
 	if(asyncfnproto != nil)
