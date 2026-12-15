@@ -696,7 +696,7 @@ collectiter(v: JsRead->V): ref JsRead->Obj
 	}
 	if(v.tag == JsRead->VOBJ || v.tag == JsRead->VFUNC){
 		iv := getprop(v, "@@iterator");
-		if(iv.tag == JsRead->VFUNC || iv.tag == VNATIVE){
+		if(callable(iv)){
 			it := callv(curg, currr, iv, v, nil);
 			nv := getprop(it, "next");
 			for(;;){
@@ -23820,6 +23820,7 @@ tdastime(v: JsRead->V): ref JsRead->Obj
 # ---------- minimal regular expressions ----------
 
 RX_MAX: con 1024;
+RX_CAPS: con 512;
 rxkind: array of int;
 rxaflags: array of int;
 rxch: array of int;
@@ -24408,10 +24409,8 @@ rxclass(s: string, i: int): (string, int)
 		neg = 1;
 		i++;
 	}
-	first := 1;
 	prev := -1;
-	while(i < len s && (s[i] != ']' || first)){
-		first = 0;
+	while(i < len s && s[i] != ']'){
 		c := int s[i];
 		if(c == '\\' && i + 1 < len s){
 			i++;
@@ -25598,7 +25597,7 @@ rxparse(pat: string, flags: int): int
 	rxgsn = 0;
 	rxnogroup = 0;
 	rxnnames = 0;
-	for(gi0 := 0; gi0 < 64; gi0++){
+	for(gi0 := 0; gi0 < RX_CAPS; gi0++){
 		rxsave[gi0] = -1;
 		rxend[gi0] = -1;
 		rxgnames[gi0] = "";
@@ -25614,7 +25613,7 @@ rxparse(pat: string, flags: int): int
 		start := rxn;
 		nbase := rxng;
 		rxparse_seq(vs[vi]);
-		for(a9 := nbase; a9 < rxng && a9 < 64; a9++){
+		for(a9 := nbase; a9 < rxng && a9 < RX_CAPS; a9++){
 			if(rxgnames[a9] == "")
 				continue;
 			for(b9 := nbase; b9 < a9; b9++)
@@ -25638,7 +25637,7 @@ rxparse(pat: string, flags: int): int
 		}
 	}
 	nname3 := 0;
-	for(gg3a := 1; gg3a < rxng && gg3a < 64; gg3a++)
+	for(gg3a := 1; gg3a < rxng && gg3a < RX_CAPS; gg3a++)
 		if(rxgnames[gg3a] != "")
 			nname3 = 1;
 	if(nname3 == 0){
@@ -25658,7 +25657,7 @@ rxparse(pat: string, flags: int): int
 			continue;
 		nmm := rxset[ai3];
 		fnd := 0;
-		for(gg3 := 1; gg3 < rxng && gg3 < 64; gg3++)
+		for(gg3 := 1; gg3 < rxng && gg3 < RX_CAPS; gg3++)
 			if(rxgnames[gg3] == nmm)
 				fnd = 1;
 		if(fnd == 0)
@@ -25967,7 +25966,7 @@ rxprebody(body: string): int
 				sig := "";
 				for(bd := 0; bd <= depth && bd < 32; bd++)
 					sig += string branch[bd] + ".";
-				if(rxng < 64){
+				if(rxng < RX_CAPS){
 					rxgnames[rxng] = dm;
 					rxgalts[rxng] = sig;
 				}
@@ -26319,7 +26318,7 @@ rxparse_seq(pat: string): int
 							"invalid capture group name");
 					gida := rxng;
 					rxng++;
-					if(gida < 64 && named != 0){
+					if(gida < RX_CAPS && named != 0){
 						rxgnames[gida] = dma;
 						rxgalts[gida] = "";
 					}
@@ -26351,7 +26350,7 @@ rxparse_seq(pat: string): int
 			rxng++;
 			rxadd(9, 0, 0, "", 1, 1);
 			rxoff[rxn-1] = gid9;
-			if(rxgsn < 64){
+			if(rxgsn < RX_CAPS){
 				rxgstack[rxgsn] = gid9;
 				rxgsn++;
 			}
@@ -26365,7 +26364,7 @@ rxparse_seq(pat: string): int
 					if(!rxnmok(dm9))
 						errthrow(E_SYNTAX,
 							"invalid capture group name");
-					if(gid9 < 64){
+					if(gid9 < RX_CAPS){
 						rxgnames[gid9] = dm9;
 						rxgalts[gid9] = "";
 					}
@@ -26729,7 +26728,7 @@ rxmatchat(text: string, pos: int, ai: int): int
 			gidb = rxnamepick(rxset[ai]);
 		sb := -1;
 		eb := -1;
-		if(gidb >= 0 && gidb < 64){
+		if(gidb >= 0 && gidb < RX_CAPS){
 			sb = rxsave[gidb];
 			eb = rxend[gidb];
 		}
@@ -26775,7 +26774,7 @@ rxmatchat(text: string, pos: int, ai: int): int
 	}
 	if(k == 9){
 		gid9 := rxoff[ai];
-		if(gid9 >= 0 && gid9 < 64){
+		if(gid9 >= 0 && gid9 < RX_CAPS){
 			rxsave[gid9] = pos;
 			rxend[gid9] = -1;
 		}
@@ -26783,7 +26782,7 @@ rxmatchat(text: string, pos: int, ai: int): int
 	}
 	if(k == 10){
 		gid9 := rxoff[ai];
-		if(gid9 >= 0 && gid9 < 64)
+		if(gid9 >= 0 && gid9 < RX_CAPS)
 			rxend[gid9] = pos;
 		return rxmatchat(text, pos, ai + 1);
 	}
@@ -26804,8 +26803,8 @@ rxmatchat(text: string, pos: int, ai: int): int
 		okb := 0;
 		stb := 0;
 		enb := 0;
-		sb := array[64] of int;
-		eb := array[64] of int;
+		sb := array[RX_CAPS] of int;
+		eb := array[RX_CAPS] of int;
 		rxnogroup = 0;
 		rxng = bbs;
 		stb = rxn;
@@ -26816,7 +26815,7 @@ rxmatchat(text: string, pos: int, ai: int): int
 		rxlimit = enb;
 		subb := text[0:pos];
 		for(slb := 0; slb <= pos; slb++){
-			for(zb := 0; zb < 64; zb++){
+			for(zb := 0; zb < RX_CAPS; zb++){
 				sb[zb] = rxsave[zb];
 				eb[zb] = rxend[zb];
 			}
@@ -26825,13 +26824,13 @@ rxmatchat(text: string, pos: int, ai: int): int
 				okb = 1;
 				break;
 			}
-			for(zb = 0; zb < 64; zb++){
+			for(zb = 0; zb < RX_CAPS; zb++){
 				rxsave[zb] = sb[zb];
 				rxend[zb] = eb[zb];
 			}
 		}
 		if(okb == 0)
-			for(zb := 0; zb < 64; zb++){
+			for(zb := 0; zb < RX_CAPS; zb++){
 				rxsave[zb] = sb[zb];
 				rxend[zb] = eb[zb];
 			}
@@ -26918,16 +26917,16 @@ rxmatchat(text: string, pos: int, ai: int): int
 			ev9: array of int;
 			bs9: array of int;
 			be9: array of int;
-			sv9 = array[64] of int;
-			ev9 = array[64] of int;
-			bs9 = array[64] of int;
-			be9 = array[64] of int;
-			for(zz1 := 0; zz1 < 64; zz1++){
+			sv9 = array[RX_CAPS] of int;
+			ev9 = array[RX_CAPS] of int;
+			bs9 = array[RX_CAPS] of int;
+			be9 = array[RX_CAPS] of int;
+			for(zz1 := 0; zz1 < RX_CAPS; zz1++){
 				bs9[zz1] = rxsave[zz1];
 				be9[zz1] = rxend[zz1];
 			}
 			for(ai9 := 0; ai9 < nalt8; ai9++){
-				for(zz2 := 0; zz2 < 64; zz2++){
+				for(zz2 := 0; zz2 < RX_CAPS; zz2++){
 					rxsave[zz2] = bs9[zz2];
 					rxend[zz2] = be9[zz2];
 				}
@@ -26953,7 +26952,7 @@ rxmatchat(text: string, pos: int, ai: int): int
 				if(e9 >= 0)
 					return e9;
 			}
-			for(zz4 := 0; zz4 < 64; zz4++){
+			for(zz4 := 0; zz4 < RX_CAPS; zz4++){
 				rxsave[zz4] = bs9[zz4];
 				rxend[zz4] = be9[zz4];
 			}
@@ -26969,8 +26968,8 @@ rxmatchat(text: string, pos: int, ai: int): int
 		ngs8 := saveN8g - bs8m;
 		if(ngs8 < 0)
 			ngs8 = 0;
-		if(ngs8 > 64)
-			ngs8 = 64;
+		if(ngs8 > RX_CAPS)
+			ngs8 = RX_CAPS;
 		snap8 := array[2 * (cap8 + 2) * (ngs8 + 1)] of int;
 		cnt8 := 0;
 		ps8[0] = pos;
@@ -27352,7 +27351,7 @@ rxfind(text: string, from: int): (int, int)
 {
 	text = u16flat(text);
 	pat := "";
-	for(fg := 0; fg < rxng && fg < 64; fg++){
+	for(fg := 0; fg < rxng && fg < RX_CAPS; fg++){
 		rxsave[fg] = -1;
 		rxend[fg] = -1;
 	}
@@ -27387,7 +27386,7 @@ rxisrx(v: JsRead->V): int
 rxnamepick(nm: string): int
 {
 	first := -1;
-	for(gg := 1; gg < rxng && gg < 64; gg++){
+	for(gg := 1; gg < rxng && gg < RX_CAPS; gg++){
 		if(rxgnames[gg] != nm)
 			continue;
 		if(first < 0)
@@ -27437,13 +27436,13 @@ rxsubst(rep: string, matched: string, pre: string, post: string): string
 					j++;
 				}
 			}
-			if(g < rxng && g < 64 && rxsave[g] >= 0 &&
+			if(g < rxng && g < RX_CAPS && rxsave[g] >= 0 &&
 			   rxend[g] >= rxsave[g])
 				out += textcap[rxsave[g]:rxend[g]];
 			i = j;
 		}else if(d == '<'){
 			hasn2 := 0;
-			for(gg := 1; gg < rxng && gg < 64; gg++)
+			for(gg := 1; gg < rxng && gg < RX_CAPS; gg++)
 				if(rxgnames[gg] != "")
 					hasn2 = 1;
 			if(hasn2 == 0){
@@ -27886,10 +27885,10 @@ rxapply(repl: JsRead->V, matched: string, off: int): string
 {	textcap = rxinput;
 	if(repl.tag == JsRead->VFUNC || repl.tag == VNATIVE){
 		n := 3;
-		for(gn1 := 1; gn1 < rxng && gn1 < 64; gn1++)
+		for(gn1 := 1; gn1 < rxng && gn1 < RX_CAPS; gn1++)
 			n++;
 		hasn := 0;
-		for(gn2 := 1; gn2 < rxng && gn2 < 64; gn2++)
+		for(gn2 := 1; gn2 < rxng && gn2 < RX_CAPS; gn2++)
 			if(rxgnames[gn2] != "")
 				hasn = 1;
 		if(hasn != 0)
@@ -27897,7 +27896,7 @@ rxapply(repl: JsRead->V, matched: string, off: int): string
 		args := array[n] of JsRead->V;
 		args[0] = mkstr(matched);
 		k := 1;
-		for(gn3 := 1; gn3 < rxng && gn3 < 64; gn3++){
+		for(gn3 := 1; gn3 < rxng && gn3 < RX_CAPS; gn3++){
 			if(rxsave[gn3] >= 0 && rxend[gn3] >= rxsave[gn3])
 				args[k] = mkstr(textcap[rxsave[gn3]:rxend[gn3]]);
 			else
@@ -27913,7 +27912,7 @@ rxapply(repl: JsRead->V, matched: string, off: int): string
 		gob.nullproto = 1;
 		if(hasn != 0){
 
-			for(gn4 := 1; gn4 < rxng && gn4 < 64; gn4++){
+			for(gn4 := 1; gn4 < rxng && gn4 < RX_CAPS; gn4++){
 				if(rxgnames[gn4] == "")
 					continue;
 				if(rxsave[gn4] >= 0 && rxend[gn4] >= rxsave[gn4])
@@ -27993,7 +27992,7 @@ rxreplace(text: string, rv: JsRead->V, repl: JsRead->V, forceglobal: int): strin
 # a match anchored exactly at st (the sticky step of String.prototype.split)
 rxmatchatpos(text: string, st: int): int
 {
-	for(fg := 0; fg < 64; fg++){
+	for(fg := 0; fg < RX_CAPS; fg++){
 		rxsave[fg] = -1;
 		rxend[fg] = -1;
 	}
@@ -28033,7 +28032,7 @@ rxsplit(text: string, rv: JsRead->V): ref JsRead->Obj
 			continue;
 		}
 		listpush(no, mkstr(text[p:q]));
-		for(gi := 1; gi < rxng && gi < 64; gi++){
+		for(gi := 1; gi < rxng && gi < RX_CAPS; gi++){
 			if(rxsave[gi] >= 0 && rxend[gi] >= rxsave[gi])
 				listpush(no, mkstr(text[rxsave[gi]:rxend[gi]]));
 			else
@@ -37891,7 +37890,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			regexsetidx(recv, en);
 		no := newlist();
 		listpush(no, mkstr(text[st:en]));
-		for(gi := 1; gi < rxng && gi < 64; gi++){
+		for(gi := 1; gi < rxng && gi < RX_CAPS; gi++){
 			if(rxsave[gi] >= 0 && rxend[gi] >= 0 &&
 			   rxsave[gi] <= rxend[gi])
 				listpush(no, mkstr(text[rxsave[gi]:rxend[gi]]));
@@ -45793,8 +45792,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			iv := getprop(x, "@@iterator");
 			if(iv.tag != JsRead->VUNDEF &&
 			   iv.tag != JsRead->VNULL){
-				if(iv.tag != JsRead->VFUNC &&
-				   iv.tag != VNATIVE)
+				if(!callable(iv))
 					typethrow("@@iterator is not a function");
 				tmp := newlist();
 				it := callv(g, rr, iv, x, nil);
@@ -62642,7 +62640,7 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				   xv.tag != VNATIVE)
 					xv = mkboxprim(xv);
 				mv := getprop(xv, "@@iterator");
-				if(mv.tag == JsRead->VFUNC || mv.tag == VNATIVE){
+				if(callable(mv)){
 					it := callv(g, rr, mv, xv, nil);
 					# GetIteratorFromMethod: the iterator must be an
 					# Object, even before it is ever stepped
@@ -62747,7 +62745,7 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			}
 			if(gen != 0 &&
 			   (itv.tag == JsRead->VOBJ || itv.tag == JsRead->VFUNC)){
-				if(nxt.tag != JsRead->VFUNC && nxt.tag != VNATIVE)
+				if(!callable(nxt))
 					typethrow("iterator next is not a function");
 				# IteratorStepValue: any abrupt completion while
 				# stepping marks the record done, so unwinding must
@@ -62759,8 +62757,9 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 					     res.tag == JsRead->VFUNC ||
 					     res.tag == VNATIVE))
 						typethrow("iterator result is not an object");
-					val = getprop(res, "value");
 					done = truthy(getprop(res, "done"));
+					if(!done)
+						val = getprop(res, "value");
 				} exception fonx {
 				"*" =>
 					fr.stk[ioff] = mkundef();
@@ -62810,8 +62809,9 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			     res.tag == JsRead->VFUNC ||
 			     res.tag == VNATIVE))
 				typethrow("iterator result is not an object");
-			val = getprop(res, "value");
 			done = truthy(getprop(res, "done"));
+			if(!done)
+				val = getprop(res, "value");
 			pushv(fr, val);
 			pushv(fr, mkbool(done));
 		K_ITER_CLOSE =>
@@ -63157,8 +63157,7 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 					pos += len enum.s;
 				}else{
 					iv2 := getprop(enum, "@@iterator");
-					if(iv2.tag == JsRead->VFUNC ||
-					   iv2.tag == VNATIVE){
+					if(callable(iv2)){
 						it2 := callv(g, rr, iv2,
 							enum, nil);
 						if(isobjv(it2) == 0)
@@ -64422,11 +64421,11 @@ init(nil: ref Draw->Context, argv: list of string)
 	gggen = 1;
 	rxmin = array[RX_MAX] of int;
 	rxlazy = array[RX_MAX] of int;
-	rxsave = array[64] of int;
-	rxend = array[64] of int;
-	rxgstack = array[64] of int;
-	rxgnames = array[64] of string;
-	rxgalts = array[64] of string;
+	rxsave = array[RX_CAPS] of int;
+	rxend = array[RX_CAPS] of int;
+	rxgstack = array[RX_CAPS] of int;
+	rxgnames = array[RX_CAPS] of string;
+	rxgalts = array[RX_CAPS] of string;
 	rxraw = array[RX_MAX] of string;
 	rxmax = array[RX_MAX] of int;
 	natdel = array[4096] of int;
