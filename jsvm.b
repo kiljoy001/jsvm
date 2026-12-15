@@ -50071,6 +50071,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		}
 		if(lxfind(nm) >= 0)
 			errthrow(E_SYNTAX, "redeclaration of " + nm);
+		if(curgobj != nil && hasplain(curgobj, nm))
+			return mkundef();
 		gi0 := find(g, nm);
 		if(gi0 >= 0){
 			if(g.lexw != nil && gi0 < len g.lexw &&
@@ -55391,7 +55393,7 @@ refset(g: ref G, fr: ref Frame, rv: JsRead->V, val: JsRead->V)
 			   (fr.f.jsmode & 1) != 0)
 				errthrow(E_REF, nmr + " is not defined");
 			if(curgobj != nil && curgobj.frozen != 0)
-				typethrow("Cannot add a global variable");
+				return;
 			setg(g, nmr, val);
 			if(curgobj != nil)
 				setplain(curgobj, "@@imp:" + nmr,
@@ -61772,32 +61774,38 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 					if(setok == 0 && curstrict != 0)
 						typethrow("attempt to set a readonly property");
 				}else{
-					if(curgobj != nil &&
-					   curgobj.frozen != 0 &&
-					   find(g, nm) < 0)
+					frozen := curgobj != nil &&
+						curgobj.frozen != 0 &&
+						find(g, nm) < 0;
+					if(frozen && (curstrict != 0 ||
+					   (curfr != nil &&
+					    (curfr.f.jsmode & 1) != 0)))
 						typethrow("Cannot add a global variable");
-					existed := find(g, nm) >= 0;
-					if(chk && existed){
-						gichk := find(g, nm);
-						if(gichk >= 0 &&
-						   isuninit(g.vals[gichk]))
-							errthrow(E_REF,
-							  "cannot access lexical declaration before initialization");
-					}
-					if(chk)
-						gsetchk(g, nm, nv);
-					else
-						setg(g, nm, nv);
-					# sloppy assignment to an unresolvable reference
-					# creates a configurable global property
-					if(existed == 0 && curgobj != nil)
-						setplain(curgobj,
-							"@@imp:" + nm,
-							mkbool(1));
-					gi = find(g, nm);
-					if(gi >= 0 && a >= 0 && a < GCMAX){
-						gcaslot[a] = gi;
-						gcagen[a] = gggen;
+					if(!frozen){
+						existed := find(g, nm) >= 0;
+						if(chk && existed){
+							gichk := find(g, nm);
+							if(gichk >= 0 &&
+							   isuninit(g.vals[gichk]))
+								errthrow(E_REF,
+								  "cannot access lexical declaration before initialization");
+						}
+						if(chk)
+							gsetchk(g, nm, nv);
+						else
+							setg(g, nm, nv);
+						# sloppy assignment to an unresolvable reference
+						# creates a configurable global property
+						if(existed == 0 && curgobj != nil)
+							setplain(curgobj,
+								"@@imp:" + nm,
+								mkbool(1));
+						gi = find(g, nm);
+						if(gi >= 0 && a >= 0 &&
+						   a < GCMAX){
+							gcaslot[a] = gi;
+							gcagen[a] = gggen;
+						}
 					}
 				}
 			}
