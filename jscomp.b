@@ -172,7 +172,8 @@ evalprivhas(name: string): int
 isalpha(c: int): int
 {
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-		c == '_' || c == '$';
+		c == '_' || c == '$' || c == 16r2118 || c == 16r212E ||
+		c == 16r309B || c == 16r309C;
 }
 
 isdigit(c: int): int
@@ -182,7 +183,9 @@ isdigit(c: int): int
 
 isalnum(c: int): int
 {
-	return isalpha(c) || isdigit(c);
+	return isalpha(c) || isdigit(c) || c == 16rB7 || c == 16r387 ||
+		(c >= 16r1369 && c <= 16r1371) || c == 16r19DA ||
+		c == 16r200C || c == 16r200D;
 }
 
 puttok(k: int, s: string, iv: int, rv: real, nl: int)
