@@ -665,8 +665,9 @@ collectiter(v: JsRead->V): ref JsRead->Obj
 	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_LIST)
 		return v.o;
 	if(v.tag == JsRead->VSTR){
-		for(i := 0; i < len v.s; i++)
-			listpush(out, mkstr(v.s[i:i+1]));
+		flat := u16flat(v.s);
+		for(i := 0; i < len flat; i++)
+			listpush(out, mkstr(u16combine(flat[i:i+1])));
 		return out;
 	}
 	if(v.tag == JsRead->VOBJ || v.tag == JsRead->VFUNC){
@@ -1776,6 +1777,62 @@ arr_cmp_el(g: ref G, rr: ref JsRead->R, x: JsRead->V, y: JsRead->V,
 		strval(toprim(g, rr, y, "string")));
 }
 
+sortcmp_el(g: ref G, rr: ref JsRead->R, kind: int,
+           x: JsRead->V, y: JsRead->V, cmp: JsRead->V): int
+{
+	if(kind == 0)
+		return arr_cmp_el(g, rr, x, y, cmp);
+	return tasortcmp(kind, x, y, cmp, g, rr);
+}
+
+sort_merge(g: ref G, rr: ref JsRead->R, ls: ref JsRead->Obj,
+           kind: int, cmp: JsRead->V)
+{
+	n := ls.nelem;
+	if(n < 2)
+		return;
+	tmp := array[n] of JsRead->V;
+	width := 1;
+	left := 0;
+	mid := 0;
+	right := 0;
+	i := 0;
+	j := 0;
+	k := 0;
+	while(width < n){
+		left = 0;
+		while(left < n){
+			mid = left + width;
+			if(mid > n)
+				mid = n;
+			right = left + width + width;
+			if(right > n)
+				right = n;
+			i = left;
+			j = mid;
+			k = left;
+			while(i < mid && j < right){
+				if(sortcmp_el(g, rr, kind,
+				   ls.elems[i], ls.elems[j], cmp) <= 0)
+					tmp[k++] = ls.elems[i++];
+				else
+					tmp[k++] = ls.elems[j++];
+			}
+			while(i < mid)
+				tmp[k++] = ls.elems[i++];
+			while(j < right)
+				tmp[k++] = ls.elems[j++];
+			left += width + width;
+		}
+		k = 0;
+		while(k < n){
+			ls.elems[k] = tmp[k];
+			k++;
+		}
+		width += width;
+	}
+}
+
 # spec Array.prototype.sort collection, stable sort and write-back
 arr_sort_generic(g: ref G, rr: ref JsRead->R, recv: JsRead->V,
 	len0: int, cmp: JsRead->V): JsRead->V
@@ -1789,18 +1846,7 @@ arr_sort_generic(g: ref G, rr: ref JsRead->R, recv: JsRead->V,
 			continue;
 		listpush(sv, getindex(recv, mkint(i)));
 	}
-	for(i = 1; i < sv.nelem; i++){
-		v := sv.elems[i];
-		j = i - 1;
-		while(j >= 0){
-			c := arr_cmp_el(g, rr, sv.elems[j], v, cmp);
-			if(c <= 0)
-				break;
-			sv.elems[j+1] = sv.elems[j];
-			j--;
-		}
-		sv.elems[j+1] = v;
-	}
+	sort_merge(g, rr, sv, 0, cmp);
 	ic = sv.nelem;
 	for(i = 0; i < ic; i++)
 		arrsetindex(recv, mkint(i), sv.elems[i]);
@@ -5059,7 +5105,7 @@ defpropobj(o: ref JsRead->Obj, key: string, desc: ref JsRead->Obj): int
 	}
 	if(o.nkind == OK_BOX && o.pval.tag == JsRead->VSTR){
 		bi := arrayname(key);
-		if(key == "length" || (bi >= 0 && bi < len o.pval.s))
+		if(key == "length" || (bi >= 0 && bi < u16len(o.pval.s)))
 			typethrow("Cannot redefine property");
 	}
 	exists := hasplain(o, key);
@@ -5647,10 +5693,10 @@ getproprecv(p: ref JsRead->Obj, recv: JsRead->V, name: string): JsRead->V
 	}
 	if(p.nkind == OK_BOX && p.pval.tag == JsRead->VSTR){
 		if(name == "length")
-			return mkint(len p.pval.s);
+			return mkint(u16len(p.pval.s));
 		bi := arrayname(name);
-		if(bi >= 0 && bi < len p.pval.s)
-			return mkstr(p.pval.s[bi:bi+1]);
+		if(bi >= 0 && bi < u16len(p.pval.s))
+			return mkstr(u16char(p.pval.s, bi));
 	}
 	if(p.nullproto != 0)
 		return mkundef();
@@ -5918,10 +5964,10 @@ getprop(v: JsRead->V, name: string): JsRead->V
 			return pv0;
 		if(v.o.pval.tag == JsRead->VSTR){
 			if(name == "length")
-				return mkint(len v.o.pval.s);
+				return mkint(u16len(v.o.pval.s));
 			bi := arrayname(name);
-			if(bi >= 0 && bi < len v.o.pval.s)
-				return mkstr(v.o.pval.s[bi:bi+1]);
+			if(bi >= 0 && bi < u16len(v.o.pval.s))
+				return mkstr(u16char(v.o.pval.s, bi));
 		}
 		if(v.o.proto != nil)
 			return getproprecv(v.o.proto, v, name);
@@ -6568,6 +6614,11 @@ getprop(v: JsRead->V, name: string): JsRead->V
 	}
 	if(v.tag != JsRead->VOBJ){
 		if(v.tag == JsRead->VSTR){
+			if(name == "length")
+				return mkint(u16len(v.s));
+			bii := arrayname(name);
+			if(bii >= 0 && bii < u16len(v.s))
+				return mkstr(u16char(v.s, bii));
 			if(strproto != nil){
 				pv := getproprecv(strproto, v, name);
 				if(pv.tag != JsRead->VUNDEF)
@@ -6590,7 +6641,7 @@ getprop(v: JsRead->V, name: string): JsRead->V
 			if(name == "valueOf")
 				return nat(name, N_VALUEOF);
 			if(name == "length")
-				return mkint(len v.s);
+				return mkint(u16len(v.s));
 			if(name == "trim")
 				return nat(name, N_TRIM);
 			if(name == "charAt")
@@ -6914,8 +6965,7 @@ getprop(v: JsRead->V, name: string): JsRead->V
 		if(ni >= 0)
 			return getindex(v, mkint(ni));
 		if(name == "length" &&
-		   !(o.tstr == "@@args" && hasplain(o, "@@gone_length"))){
-			if(o.takind != 0)
+		   !(o.tstr == "@@args" && hasplain(o, "@@gone_length"))){			if(o.takind != 0)
 				tasync(o);
 			if(o.takind != 0 && o.pval.tag == JsRead->VOBJ &&
 			   o.pval.o.nkind == OK_ABUF &&
@@ -7581,7 +7631,7 @@ define_receiver(recv: JsRead->V, name: string, val: JsRead->V): int
 	}
 	if(ro.nkind == OK_BOX && ro.pval.tag == JsRead->VSTR){
 		bi1 := arrayname(name);
-		if(bi1 >= 0 && bi1 < len ro.pval.s)
+		if(bi1 >= 0 && bi1 < u16len(ro.pval.s))
 			return 0;
 	}
 	if(hasplain(ro, name)){
@@ -7989,7 +8039,7 @@ setprop(v: JsRead->V, name: string, val: JsRead->V)
 		if(v.tag == JsRead->VSTR){
 			if(name == "length" ||
 			   (arrayname(name) >= 0 &&
-			    arrayname(name) < len v.s)){
+			    arrayname(name) < u16len(v.s))){
 				setok = 0;
 				if(curstrict != 0)
 					typethrow("Cannot assign to read only property");
@@ -8022,7 +8072,7 @@ setprop(v: JsRead->V, name: string, val: JsRead->V)
 		if(o.pval.tag == JsRead->VSTR){
 			bi := arrayname(name);
 			if(name == "length" ||
-			   (bi >= 0 && bi < len o.pval.s)){
+			   (bi >= 0 && bi < u16len(o.pval.s))){
 				setok = 0;
 				if(curstrict != 0)
 					typethrow("Cannot assign to read only property");
@@ -9328,6 +9378,63 @@ u16len(s: string): int
 	return n;
 }
 
+u16flat(s: string): string
+{
+	out := "";
+	for(i := 0; i < len s; i++){
+		c := int s[i];
+		if(c > 16rFFFF){
+			v := c - 16r10000;
+			out = utf8app(out, 16rD800 + (v >> 10));
+			out = utf8app(out, 16rDC00 + (v & 1023));
+		}else
+			out = utf8app(out, c);
+	}
+	return out;
+}
+
+u16combine(s: string): string
+{
+	out := "";
+	i := 0;
+	while(i < len s){
+		c := int s[i];
+		if(c >= 16rD800 && c <= 16rDBFF && i + 1 < len s){
+			c2 := int s[i+1];
+			if(c2 >= 16rDC00 && c2 <= 16rDFFF){
+				out = utf8app(out,
+					16r10000 + ((c - 16rD800) << 10) +
+					(c2 - 16rDC00));
+				i += 2;
+				continue;
+			}
+		}
+		out = utf8app(out, c);
+		i++;
+	}
+	return out;
+}
+
+u16slice(s: string, lo: int, hi: int): string
+{
+	flat := u16flat(s);
+	if(lo < 0)
+		lo = 0;
+	if(hi > len flat)
+		hi = len flat;
+	if(lo >= hi)
+		return "";
+	return u16combine(flat[lo:hi]);
+}
+
+u16char(s: string, i: int): string
+{
+	flat := u16flat(s);
+	if(i < 0 || i >= len flat)
+		return "";
+	return u16combine(flat[i:i+1]);
+}
+
 u16prefix(s: string, n: int): string
 {
 	out := "";
@@ -9721,10 +9828,15 @@ getindex(v: JsRead->V, key: JsRead->V): JsRead->V
 		i := -1;
 		if(kd.tag == JsRead->VINT)
 			i = kd.b;
-		else if(kd.tag == JsRead->VSTR)
+		else if(kd.tag == JsRead->VREAL){
+			if(!isnanx(kd.r) && !isinfx(kd.r) &&
+			   kd.r >= 0.0 && kd.r < 1000000.0 &&
+			   real (int kd.r) == kd.r)
+				i = int kd.r;
+		}else if(kd.tag == JsRead->VSTR)
 			i = arrayname(kd.s);
-		if(i >= 0 && i < len v.s)
-			return mkstr(v.s[i:i+1]);
+		if(i >= 0 && i < u16len(v.s))
+			return mkstr(u16char(v.s, i));
 		return getprop(v, strval(kd));
 	}
 	if(v.tag == JsRead->VOBJ || v.tag == JsRead->VFUNC ||
@@ -13594,7 +13706,7 @@ tdi2c(cal: string, iy: int, im: int, id: int): (int, int, int)
 		for(kk := 1; kk <= mkc; kk++)
 			d1c += chn_mlen(cal, ylc, kk);
 		dcur := jdn - 2440588;
-		if(dcur >= d0c && dcur < d1c){
+		if(dcur >= d0c - 30 && dcur < d1c){
 			(cy0, cm0, cd0) := chn_fromd(cal, dcur);
 			return (cy0, cm0, cd0);
 		}
@@ -23660,6 +23772,7 @@ rxn: int;
 rxflags: int;
 rxnamedpat: int;
 rxnoemptypos: int;
+rxendcap: int;
 rxcacheok: int;
 rxcachepf: int;
 rxcachepat: string;
@@ -24340,6 +24453,7 @@ rxtopsplit(p: string, arr: array of string): int
 rxhasalt(p: string): int
 {
 	b := 0;
+	depth := 0;
 	i := 0;
 	while(i < len p){
 		c := int p[i];
@@ -24358,7 +24472,18 @@ rxhasalt(p: string): int
 			i++;
 			continue;
 		}
-		if(c == '|')
+		if(c == '('){
+			depth++;
+			i++;
+			continue;
+		}
+		if(c == ')'){
+			if(depth > 0)
+				depth--;
+			i++;
+			continue;
+		}
+		if(c == '|' && depth == 0)
 			return 1;
 		i++;
 	}
@@ -25116,6 +25241,7 @@ rxparse(pat: string, flags: int): int
 	rxngtot = rxncaps(pat);
 	rxnamedpat = rxhasnamed(pat);
 	rxnoemptypos = -1;
+	rxendcap = -1;
 	rxn = 0;
 	rxng = 1;
 	rxgsn = 0;
@@ -25812,7 +25938,7 @@ rxparse_seq(pat: string): int
 				rxlazy[rxn-1] = lz;
 				continue;
 			}
-			if(rxhasalt(body)){
+			if(rxhasalt(inner)){
 				if(named != 0 ||
 				   len inner == 0 || inner[0:1] != "?"){
 					kna := 2;
@@ -26138,11 +26264,24 @@ rxmatchat(text: string, pos: int, ai: int): int
 	if(ai >= rxlimit){
 		if(rxnoemptypos >= 0 && pos == rxnoemptypos)
 			return -1;
+		if(rxendcap >= 0 && pos > rxendcap)
+			return -1;
 		return pos;
 	}
 	k := rxkind[ai];
 	mn := rxmin[ai];
 	mx := rxmax[ai];
+	if(k == 16){
+		cont9 := rxoff[ai];
+		contl9 := rxcnt[ai];
+		oldL9 := rxlimit;
+		oldN9 := rxn;
+		rxlimit = contl9;
+		r9 := rxmatchat(text, pos, cont9);
+		rxlimit = oldL9;
+		rxn = oldN9;
+		return r9;
+	}
 	if(k == 11){
 		gidb := rxoff[ai];
 		if(gidb < 0)
@@ -26362,19 +26501,16 @@ rxmatchat(text: string, pos: int, ai: int): int
 				rxng = saveN8g;
 				rxnogroup = saveG9;
 				aen9 := rxn;
-				rxlimit = aen9;
+				rxkind[aen9] = 16;
+				rxoff[aen9] = ai + 1;
+				rxcnt[aen9] = saveL8;
+				rxn = aen9 + 1;
+				rxlimit = aen9 + 1;
 				e9 := rxmatchat(text, pos, saveN8);
 				rxlimit = saveL8;
 				rxn = saveN8;
-				if(e9 < 0)
-					continue;
-				for(zz3 := 0; zz3 < 64; zz3++){
-					sv9[zz3] = rxsave[zz3];
-					ev9[zz3] = rxend[zz3];
-				}
-				r9 := rxmatchat(text, e9, ai + 1);
-				if(r9 >= 0)
-					return r9;
+				if(e9 >= 0)
+					return e9;
 			}
 			for(zz4 := 0; zz4 < 64; zz4++){
 				rxsave[zz4] = bs9[zz4];
@@ -26500,6 +26636,8 @@ rxmatchat(text: string, pos: int, ai: int): int
 			while(cntq < mn){
 				if(!rxatom(text, curq, ai))
 					return -1;
+				if(rxendcap >= 0 && curq + rxadv > rxendcap)
+					return -1;
 				curq += rxadv;
 				cntq++;
 			}
@@ -26507,6 +26645,8 @@ rxmatchat(text: string, pos: int, ai: int): int
 		}
 		while(cntq < lim){
 			if(!rxatom(text, curq, ai))
+				break;
+			if(rxendcap >= 0 && curq + rxadv > rxendcap)
 				break;
 			curq += rxadv;
 			cntq++;
@@ -35262,6 +35402,68 @@ evalsrctrivial(src: string): int
 		return 0;
 	}
 	return 1;
+}
+
+tasort_count16(o: ref JsRead->Obj)
+{
+	k := o.takind;
+	n := talen(o);
+	counts := array[65536] of int;
+	val: JsRead->V;
+	b: int;
+	cnt: int;
+	for(i := 0; i < n; i++){
+		val = taelem(o, i);
+		if(k == TA_INT16)
+			counts[val.b + 32768]++;
+		else if(k == TA_UINT16)
+			counts[val.b]++;
+		else
+			counts[f16enc(numval(val)) & 16rFFFF]++;
+	}
+	pos := 0;
+	if(k == TA_FLOAT16){
+		for(b = 16rFC00; b >= 16r8000; b--){
+			cnt = counts[b];
+			while(cnt > 0){
+				taset1(o, pos++, mkreal(f16dec(b)));
+				cnt--;
+			}
+		}
+		for(b = 0; b <= 16r7C00; b++){
+			cnt = counts[b];
+			while(cnt > 0){
+				taset1(o, pos++, mkreal(f16dec(b)));
+				cnt--;
+			}
+		}
+		for(b = 16r7C01; b <= 16r7FFF; b++){
+			cnt = counts[b];
+			while(cnt > 0){
+				taset1(o, pos++, mkreal(f16dec(b)));
+				cnt--;
+			}
+		}
+		for(b = 16rFC01; b <= 16rFFFF; b++){
+			cnt = counts[b];
+			while(cnt > 0){
+				taset1(o, pos++, mkreal(f16dec(b)));
+				cnt--;
+			}
+		}
+		return;
+	}
+	for(b = 0; b < 65536; b++){
+		cnt = counts[b];
+		if(k == TA_INT16)
+			val = mkint(b - 32768);
+		else
+			val = mkint(b);
+		while(cnt > 0){
+			taset1(o, pos++, val);
+			cnt--;
+		}
+	}
 }
 
 tabigsortcmp(a: JsRead->V, b: JsRead->V): int
@@ -46376,20 +46578,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				no := newlist();
 				for(i = 0; i < lnt; i++)
 					listpush(no, taelem(o, i));
-				for(i = 1; i < no.nelem; i++){
-					v := no.elems[i];
-					j = i - 1;
-					while(j >= 0){
-						c := tasortcmp(o.takind,
-							no.elems[j], v, cmp,
-							g, rr);
-						if(c <= 0)
-							break;
-						no.elems[j+1] = no.elems[j];
-						j--;
-					}
-					no.elems[j+1] = v;
-				}
+				sort_merge(g, rr, no, o.takind, cmp);
 				ta := newtyped(o.takind, lnt);
 				for(i = 0; i < lnt; i++)
 					ta.elems[i] = no.elems[i];
@@ -46797,28 +46986,33 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			typethrow("String.prototype method called on null or undefined");
 		sx := strval(toprim(g, rr, recv, "string"));
 		if(id == N_STR_SUBSTR){
+			flat := u16flat(sx);
+			nx := len flat;
 			st := tointarg(argat(argv, 0), 0);
-			n := len sx - st;
 			if(st < 0){
-				st += len sx;
+				st += nx;
 				if(st < 0)
 					st = 0;
 			}
+			if(st > nx)
+				st = nx;
+			n := nx - st;
 			if(argv != nil && len argv >= 2)
 				n = tointarg(argv[1], n);
 			if(n < 0)
 				n = 0;
-			if(st + n > len sx)
-				n = len sx - st;
-			return mkstr(sx[st:st+n]);
+			if(n > nx - st)
+				n = nx - st;
+			return mkstr(u16combine(flat[st:st+n]));
 		}
 		if(id == N_STR_AT){
+			flat := u16flat(sx);
 			i := tointarg(argat(argv, 0), 0);
 			if(i < 0)
-				i += len sx;
-			if(i < 0 || i >= len sx)
+				i += len flat;
+			if(i < 0 || i >= len flat)
 				return mkundef();
-			return mkstr(sx[i:i+1]);
+			return mkstr(u16combine(flat[i:i+1]));
 		}
 		if(id == N_STR_TRIMSTART){
 			i := 0;
@@ -47237,13 +47431,14 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return mkstr(out);
 		}
 		if(id == N_STR_CODEPOINT){
+			flat := u16flat(sx);
 			i := tointarg(argat(argv, 0), 0);
-			if(i < 0 || i >= len sx)
+			if(i < 0 || i >= len flat)
 				return mkundef();
-			cp := int sx[i];
+			cp := int flat[i];
 			if(cp >= 16rD800 && cp <= 16rDBFF &&
-			   i + 1 < len sx){
-				cp2 := int sx[i+1];
+			   i + 1 < len flat){
+				cp2 := int flat[i+1];
 				if(cp2 >= 16rDC00 && cp2 <= 16rDFFF)
 					cp = 16r10000 +
 						((cp - 16rD800) << 10) +
@@ -48646,16 +48841,16 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			}
 			if(o.nkind == OK_BOX && o.pval.tag == JsRead->VSTR){
 				if(kn == "length"){
-					setplain(d, "value", mkint(len o.pval.s));
+					setplain(d, "value", mkint(u16len(o.pval.s)));
 					setplain(d, "writable", mkbool(0));
 					setplain(d, "enumerable", mkbool(0));
 					setplain(d, "configurable", mkbool(0));
 					return mkobj(d);
 				}
 				bi := arrayname(kn);
-				if(bi >= 0 && bi < len o.pval.s){
+				if(bi >= 0 && bi < u16len(o.pval.s)){
 					setplain(d, "value",
-						mkstr(o.pval.s[bi:bi+1]));
+						mkstr(u16char(o.pval.s, bi)));
 					setplain(d, "writable", mkbool(0));
 					setplain(d, "enumerable", mkbool(1));
 					setplain(d, "configurable", mkbool(0));
@@ -49311,7 +49506,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					"number")) & 16rFFFF;
 				out = utf8app(out, c);
 			}
-		return mkstr(out);
+		return mkstr(u16combine(out));
 	}
 	if(id == N_MATH_FROUND){
 		x := numval(toprim(g, rr, argat(argv, 0), "number"));
@@ -51368,31 +51563,23 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				return orig;
 			}
 			if(o.takind != 0){
+				if(tamethod != 0 &&
+				   cmp.tag == JsRead->VUNDEF &&
+				   (o.takind == TA_INT16 ||
+				    o.takind == TA_UINT16 ||
+				    o.takind == TA_FLOAT16)){
+					tasort_count16(o);
+					return orig;
+				}
 				lens := talen(o);
 				svt := newlist();
 				for(i := 0; i < lens; i++)
 					listpush(svt, taelem(o, i));
-				for(i = 1; i < svt.nelem; i++){
-					vt := svt.elems[i];
-					j = i - 1;
-					while(j >= 0){
-						c := 0;
-						if(tamethod != 0)
-							c = tasortcmp(o.takind,
-								svt.elems[j], vt,
-								cmp, g, rr);
-						else
-							c = arr_cmp_el(g, rr,
-								svt.elems[j], vt,
-								cmp);
-						if(c <= 0)
-							break;
-						svt.elems[j+1] =
-							svt.elems[j];
-						j--;
-					}
-					svt.elems[j+1] = vt;
-				}
+				if(tamethod != 0)
+					sort_merge(g, rr, svt,
+						o.takind, cmp);
+				else
+					sort_merge(g, rr, svt, 0, cmp);
 				for(i = 0; i < lens && i < svt.nelem; i++)
 					taset1(o, i, svt.elems[i]);
 				return orig;
@@ -51575,82 +51762,89 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		case id {
 		N_STR_CHARAT =>
 			i := tointarg(argat(argv, 0), 0);
-			if(i < 0 || i >= len s)
+			flat := u16flat(s);
+			if(i < 0 || i >= len flat)
 				return mkstr("");
-			return mkstr(s[i:i+1]);
+			return mkstr(u16combine(flat[i:i+1]));
 		N_STR_INDEXOF =>
-			sub := symstr(argat(argv, 0));
+			sub := u16flat(symstr(argat(argv, 0)));
 			pos := 0;
 			if(argv != nil && len argv >= 2)
 				pos = tointarg(argv[1], 0);
-			return mkint(indexoffrom(s, sub, pos));
+			return mkint(indexoffrom(u16flat(s), sub, pos));
 		N_STR_SLICE or N_STR_SUBSTRING =>
+			flat := u16flat(s);
+			nsl := len flat;
 			lo := tointarg(argat(argv, 0), 0);
-			hi := len s;
+			hi := nsl;
 			if(argv != nil && len argv >= 2)
-				hi = tointarg(argv[1], len s);
+				hi = tointarg(argv[1], nsl);
 			if(id == N_STR_SLICE){
 				if(lo < 0)
-					lo += len s;
+					lo += nsl;
 				if(hi < 0)
-					hi += len s;
+					hi += nsl;
 				if(lo < 0)
 					lo = 0;
-				if(hi > len s)
-					hi = len s;
-				if(lo > len s)
-					lo = len s;
+				if(hi > nsl)
+					hi = nsl;
+				if(lo > nsl)
+					lo = nsl;
 				if(hi < lo)
 					hi = lo;
-				return mkstr(s[lo:hi]);
+				return mkstr(u16combine(flat[lo:hi]));
 			}
 			if(lo < 0)
 				lo = 0;
 			if(hi < 0)
 				hi = 0;
-			if(lo > len s)
-				lo = len s;
-			if(hi > len s)
-				hi = len s;
+			if(lo > nsl)
+				lo = nsl;
+			if(hi > nsl)
+				hi = nsl;
 			if(lo > hi){
 				tmp := lo;
 				lo = hi;
 				hi = tmp;
 			}
-			return mkstr(s[lo:hi]);
+			return mkstr(u16combine(flat[lo:hi]));
 		N_STR_UPPER => return mkstr(strmap(s, 1));
 		N_STR_LOWER => return mkstr(strmap(s, 0));
 		N_STR_INCLUDES =>
-			p3 := strarg(argat(argv, 0));
+			flat := u16flat(s);
+			p3 := u16flat(strarg(argat(argv, 0)));
 			pos3 := 0;
 			if(argv != nil && len argv >= 2)
 				pos3 = tointarg(argv[1], 0);
 			if(pos3 < 0)
 				pos3 = 0;
-			if(pos3 > len s)
-				pos3 = len s;
-			return mkbool(indexoffrom(s, p3, pos3) >= 0);
+			if(pos3 > len flat)
+				pos3 = len flat;
+			return mkbool(indexoffrom(flat, p3, pos3) >= 0);
 		N_STR_STARTS =>
-			p4 := strarg(argat(argv, 0));
+			flat := u16flat(s);
+			p4 := u16flat(strarg(argat(argv, 0)));
 			pos4 := 0;
 			if(argv != nil && len argv >= 2)
 				pos4 = tointarg(argv[1], 0);
 			if(pos4 < 0)
 				pos4 = 0;
-			if(pos4 > len s)
-				pos4 = len s;
-			return mkbool(len p4 <= len s - pos4 &&
-				s[pos4:pos4+len p4] == p4);
+			if(pos4 > len flat)
+				pos4 = len flat;
+			return mkbool(len p4 <= len flat - pos4 &&
+				flat[pos4:pos4+len p4] == p4);
 		N_STR_ENDS =>
-			p5 := strarg(argat(argv, 0));
-			end5 := len s;
+			flat := u16flat(s);
+			p5 := u16flat(strarg(argat(argv, 0)));
+			end5 := len flat;
 			if(argv != nil && len argv >= 2)
-				end5 = tointarg(argv[1], len s);
+				end5 = tointarg(argv[1], len flat);
 			if(end5 < 0)
 				end5 = 0;
-			if(end5 > len s)
-				end5 = len s;
-			return mkbool(len p5 <= end5 && s[end5-len p5:end5] == p5);
+			if(end5 > len flat)
+				end5 = len flat;
+			return mkbool(len p5 <= end5 &&
+				flat[end5-len p5:end5] == p5);
 		N_STR_REPEAT =>
 			rx := numval(toprim(curg, currr, argat(argv, 0), "number"));
 			if(isnanx(rx))
@@ -51662,7 +51856,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				errthrow(E_RANGE, "Invalid count value");
 			if(n == 0 || s == "")
 				return mkstr("");
-			if(rx > 67108864.0 || n > 67108864 / len s)
+			if(rx > 67108864.0 || n > 67108864 / (len s + 1))
 				errthrow(E_RANGE, "Invalid string length");
 			out := "";
 			base := s;
@@ -51713,10 +51907,11 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			o := ref JsRead->Obj;
 			o.nkind = OK_LIST;
 			if(sep == ""){
-				o.elems = array[len s] of JsRead->V;
-				for(i := 0; i < len s; i++)
-					o.elems[i] = mkstr(s[i:i+1]);
-				o.nelem = len s;
+				flat := u16flat(s);
+				o.elems = array[len flat] of JsRead->V;
+				for(i := 0; i < len flat; i++)
+					o.elems[i] = mkstr(flat[i:i+1]);
+				o.nelem = len flat;
 				if(o.nelem > lim)
 					o.nelem = lim;
 				return mkobj(o);
@@ -51750,23 +51945,26 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(rxisrx(av))
 				return mkstr(rxreplaceg(g, rr, av, s,
 					argat(argv, 1)));
-			a := strval(av);
-			b := symstr(argat(argv, 1));
-			at := indexof(s, a);
+			flat := u16flat(s);
+			a := u16flat(strval(av));
+			b := u16flat(symstr(argat(argv, 1)));
+			at := indexof(flat, a);
 			if(at < 0)
 				return mkstr(s);
-			return mkstr(s[0:at] + b + s[at+len a:]);
+			return mkstr(u16combine(flat[0:at] + b +
+				flat[at+len a:]));
 		N_STR_LASTINDEXOF =>
-			a := symstr(argat(argv, 0));
-			pos := len s;
+			flat := u16flat(s);
+			a := u16flat(symstr(argat(argv, 0)));
+			pos := len flat;
 			if(argv != nil && len argv >= 2){
 				x := numval(toprim(curg, currr,
 					argv[1], "number"));
 				if(isnanx(x))
-					pos = len s;
+					pos = len flat;
 				else if(isinfx(x)){
 					if(x > 0.0)
-						pos = len s;
+						pos = len flat;
 					else
 						pos = 0;
 				}else if(x <= -1.0)
@@ -51775,27 +51973,28 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					t := truncr(x);
 					if(t < 0)
 						t = 0;
-					if(t > len s)
-						t = len s;
+					if(t > len flat)
+						t = len flat;
 					pos = t;
 				}
 			}
 			if(len a == 0)
 				return mkint(pos);
-			if(len a > len s)
+			if(len a > len flat)
 				return mkint(-1);
 			start := pos;
-			if(start > len s - len a)
-				start = len s - len a;
+			if(start > len flat - len a)
+				start = len flat - len a;
 			for(i := start; i >= 0; i--)
-				if(s[i:i+len a] == a)
+				if(flat[i:i+len a] == a)
 					return mkint(i);
 			return mkint(-1);
 		N_STR_CHARCODE =>
 			i := tointarg(argat(argv, 0), 0);
-			if(i < 0 || i >= len s)
+			flat := u16flat(s);
+			if(i < 0 || i >= len flat)
 				return mkreal(nanval());
-			return mkint(int s[i]);
+			return mkint(int flat[i]);
 		N_STR_PADSTART or N_STR_PADEND =>
 			n := tointarg(argat(argv, 0), 0);
 			pad := " ";
@@ -54514,7 +54713,7 @@ alenv(v: JsRead->V): int
 	if(v.tag == JsRead->VINT || v.tag == JsRead->VREAL)
 		return alenv(mkobj(numproto));
 	if(v.tag == JsRead->VSTR)
-		return len v.s;
+		return u16len(v.s);
 	if(v.tag == JsRead->VFUNC || v.tag == VNATIVE){
 		x := numval(toprim(curg, currr, getprop(v, "length"),
 			"number"));
@@ -54559,7 +54758,7 @@ agetv(v: JsRead->V, i: int): JsRead->V
 	if(v.tag == JsRead->VINT || v.tag == JsRead->VREAL)
 		return agetv(mkobj(numproto), i);
 	if(v.tag == JsRead->VSTR)
-		return mkstr(v.s[i:i+1]);
+		return mkstr(u16char(v.s, i));
 	if(v.tag == JsRead->VOBJ){
 		if(v.o.nkind == OK_LIST){
 			lim := v.o.nelem;
@@ -55622,14 +55821,14 @@ collect_forin(v: JsRead->V, out: ref JsRead->Obj, depth: int)
 		return;
 	}
 	if(v.tag == JsRead->VSTR){
-		for(i = 0; i < len v.s; i++)
+		for(i = 0; i < u16len(v.s); i++)
 			listpush(out, mkstr(sys->sprint("%d", i)));
 		return;
 	}
 	if(v.tag == JsRead->VOBJ && v.o.nkind == OK_BOX &&
 	   v.o.pval.tag == JsRead->VSTR){
 		ss := v.o.pval.s;
-		for(i = 0; i < len ss; i++)
+		for(i = 0; i < u16len(ss); i++)
 			listpush(out, mkstr(sys->sprint("%d", i)));
 		for(i = 0; i < v.o.nprop; i++){
 			nm := v.o.props[i].name;
@@ -55786,7 +55985,7 @@ delprop(ov: JsRead->V, key: JsRead->V): int
 			if(kn == "length")
 				return 0;
 			bi0 := arrayname(kn);
-			if(bi0 >= 0 && bi0 < len o.pval.s)
+			if(bi0 >= 0 && bi0 < u16len(o.pval.s))
 				return 0;
 		}
 		n := 0;
@@ -56895,7 +57094,7 @@ hasprop(v: JsRead->V, name: string, depth: int): int
 		if(name == "length")
 			return 1;
 		i := arrayname(name);
-		return i >= 0 && i < len v.s;
+		return i >= 0 && i < u16len(v.s);
 	}
 	if(v.tag == JsRead->VFUNC || v.tag == VNATIVE){
 		if(name == "caller" || name == "arguments"){
@@ -57994,7 +58193,7 @@ ownenumerable(v: JsRead->V, kn: string): int
 		if(kn == "length")
 			return 0;
 		bi := arrayname(kn);
-		if(bi >= 0 && bi < len o.pval.s)
+		if(bi >= 0 && bi < u16len(o.pval.s))
 			return 1;
 		if(hasplain(o, kn))
 			return (pfget(o, kn) & P_NONENUM) == 0;
@@ -58188,7 +58387,8 @@ objkeysall(o: ref JsRead->Obj): ref JsRead->Obj
 	if(o.nkind == OK_BOX && o.pval.tag == JsRead->VSTR){
 		ks := newlist();
 		ilist2 := newlist();
-		for(i = 0; i < len o.pval.s; i++)
+		ulens := u16len(o.pval.s);
+		for(i = 0; i < ulens; i++)
 			listpush(ilist2, mkstr(sys->sprint("%d", i)));
 		slist2 := newlist();
 		for(i = 0; i < o.nprop; i++){
@@ -58196,8 +58396,8 @@ objkeysall(o: ref JsRead->Obj): ref JsRead->Obj
 			if(len nm >= 2 && nm[0:2] == "@@")
 				continue;
 			if(ownkeyidx(nm) != 0 &&
-			   !(len o.pval.s > 0 && nm < sys->sprint("%d",
-			     len o.pval.s)))
+			   !(ulens > 0 && nm < sys->sprint("%d",
+			     ulens)))
 				listpush(ilist2, mkstr(nm));
 			else
 				listpush(slist2, mkstr(nm));
