@@ -229,7 +229,7 @@ N_DATE_LOCALEDATE, N_DATE_LOCALETIME,
 N_DATE_TOSTRING,
 N_SAB_BYTELEN, N_AGEN_NEXT, N_AGEN_RETURN, N_AGEN_THROW, N_REG_INPUT_SET, N_TMPLOBJ,
 N_PRIVGET, N_PRIVSET, N_PRIVIN, N_PRIVTARGET, N_BIGLIT,
-N_GLXDEF, N_GLXSET, N_SCRCHECK, N_DYNSETVAR, N_IMPORTJOB: con iota;
+N_GLXDEF, N_GLXSET, N_SCRCHECK, N_DYNSETVAR, N_IMPORTJOB, N_MODCB: con iota;
 
 # Temporal instance classes (Obj.cls for OK_PLAIN instances)
 TD_NONE, TD_PDATE, TD_PTIME, TD_DATETIME, TD_DURATION, TD_INSTANT,
@@ -373,6 +373,11 @@ moddone: array of int;
 modreg: array of int;
 modlinked: array of int;
 modstar: array of int;
+modevalp: array of JsRead->V;
+modbodyp: array of JsRead->V;
+modback: array of int;
+modroot: array of int;
+modstack: list of int;
 modmods: array of ref JsRead->Mod;
 modn: int;
 syntspec: array of string;
@@ -3834,14 +3839,14 @@ importjob(g: ref G, rr: ref JsRead->R, recv: JsRead->V): JsRead->V
 {
 	st := recv.o;
 	pm := getplain(st, "p");
-	spv := getplain(st, "spec");
-	ovv := getplain(st, "attrs");
+	sv := getplain(st, "spec");
+	tv := getplain(st, "typ");
 	phv := getplain(st, "phase");
 	ph := 0;
 	if(phv.tag == JsRead->VINT)
 		ph = phv.b;
 	{
-		importinto(g, rr, spv, ovv, pm, ph);
+		importrun(g, rr, strval(sv), strval(tv), pm, ph);
 	} exception e {
 	"js: throw" =>
 		evj := throwval;
@@ -37835,6 +37840,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 	}
 	if(id == N_IMPORTJOB)
 		return importjob(g, rr, recv);
+	if(id == N_MODCB)
+		return modcb(g, rr, recv, argv);
 	if(id == N_THENJOB){
 		st := recv.o;
 		pj := getplain(st, "p");
@@ -54061,6 +54068,9 @@ registermodule(nm: string): int
 	modreg[nsi] = 0;
 	modlinked[nsi] = 0;
 	modstar[nsi] = 0;
+	modevalp[nsi].tag = JsRead->VUNDEF;
+	modbodyp[nsi].tag = JsRead->VUNDEF;
+	modroot[nsi] = 0;
 	m.env = nil;
 	modn++;
 	return nsi;
@@ -54575,6 +54585,318 @@ linkmodule(nsi: int)
 	linkstars(nsi);
 }
 
+inmodstack(di: int): int
+{
+	for(l := modstack; l != nil; l = tl l)
+		if(hd l == di)
+			return 1;
+	return 0;
+}
+
+markcycle(nsi: int, root: int)
+{
+	for(l := modstack; l != nil; l = tl l){
+		node := hd l;
+		if(node >= 0 && node < 64)
+			modroot[node] = root + 1;
+		if(node == root)
+			break;
+	}
+}
+
+modfinishok(nsi: int)
+{
+	if(nsi < 0 || nsi >= modn || moddone[nsi] != 0)
+		return;
+	modloading[nsi] = 0;
+	moddone[nsi] = 1;
+	p := modevalp[nsi];
+	if(p.tag == JsRead->VOBJ && p.o.nkind == OK_PROMISE)
+		resolvep(p, mkundef());
+}
+
+modfinishfail(nsi: int, errv: JsRead->V)
+{
+	if(nsi < 0 || nsi >= modn)
+		return;
+	if(moderr[nsi].tag == JsRead->VUNDEF)
+		moderr[nsi] = errv;
+	if(moddone[nsi] == 0){
+		modloading[nsi] = 0;
+		moddone[nsi] = 1;
+		p := modevalp[nsi];
+		if(p.tag == JsRead->VOBJ && p.o.nkind == OK_PROMISE)
+			rejectp(p, moderr[nsi]);
+	}
+}
+
+modexecute(g: ref G, rr: ref JsRead->R, nsi: int)
+{
+	if(nsi < 0 || nsi >= modn || moddone[nsi] != 0 ||
+	   modloading[nsi] != 1)
+		return;
+	modloading[nsi] = 2;
+	m := modmods[nsi];
+	env := getmodenv(nsi);
+	mv: JsRead->V;
+	mv.tag = JsRead->VFUNC;
+	mv.f = m.func;
+	mv.env = env;
+	bodyp: JsRead->V;
+	{
+		bodyp = callv(g, rr, mv, mkundef(), nil);
+	} exception e {
+	"js: throw" =>
+		ev := throwval;
+		throwval.tag = JsRead->VUNDEF;
+		modfinishfail(nsi, ev);
+		return;
+	"*" =>
+		modfinishfail(nsi,
+			mkerr(E_ERROR, "module evaluation failed"));
+		return;
+	}
+	modbodyp[nsi] = bodyp;
+	if(bodyp.tag == JsRead->VOBJ && bodyp.o.nkind == OK_PROMISE){
+		if(bodyp.o.pstate == 1)
+			modfinishok(nsi);
+		else if(bodyp.o.pstate == 2)
+			modfinishfail(nsi, bodyp.o.pval);
+		else{
+			bst := ref JsRead->Obj;
+			bst.nkind = OK_PLAIN;
+			setplain(bst, "k", mkint(1));
+			setplain(bst, "i", mkint(nsi));
+			bcb := bindfn(mknative(N_MODCB), mkobj(bst));
+			attach(bodyp, bcb, bcb, mkundef());
+		}
+	}else
+		modfinishok(nsi);
+}
+
+modcheckdeps(g: ref G, rr: ref JsRead->R, nsi: int, doinit: int): int
+{
+	m := modmods[nsi];
+	if(doinit != 0){
+		for(ri := 0; ri < len m.reqs; ri++){
+			typ := attrtype(m.reqs[ri].val);
+			if(typ == "text" || typ == "json" ||
+			   typ == "bytes")
+				continue;
+			nm := modbase(m.reqs[ri].name);
+			if(nm == "")
+				continue;
+			di := modindex(nm);
+			if(di < 0)
+				di = moddepdi(nsi, ri);
+			if(di < 0){
+				modfinishfail(nsi,
+					mkerr(E_TYPE,
+					"Cannot find module '" +
+					m.reqs[ri].name + "'"));
+				return 2;
+			}
+			if(di == nsi)
+				continue;
+			if(inmodstack(di) != 0){
+				modback[nsi * 64 + di] = 1;
+				markcycle(nsi, di);
+				continue;
+			}
+			if(moddone[di] == 0 && modloading[di] == 0)
+				evalmodule2(di);
+		}
+	}
+	for(ri2 := 0; ri2 < len m.reqs; ri2++){
+		typ2 := attrtype(m.reqs[ri2].val);
+		if(typ2 == "text" || typ2 == "json" || typ2 == "bytes")
+			continue;
+		di2 := modindex(modbase(m.reqs[ri2].name));
+		if(di2 < 0 || di2 == nsi)
+			continue;
+		if(modback[nsi * 64 + di2] != 0)
+			continue;
+		if(inmodstack(di2) != 0)
+			continue;
+		tgt := di2;
+		cr := modroot[di2];
+		if(cr > 0 && cr - 1 != nsi)
+			tgt = cr - 1;
+		p := modevalp[tgt];
+		if(p.tag == JsRead->VOBJ && p.o.nkind == OK_PROMISE){
+			if(p.o.pstate == 2){
+				modfinishfail(nsi, p.o.pval);
+				return 2;
+			}
+			if(p.o.pstate == 0)
+				return 0;
+		}else if(moderr[tgt].tag != JsRead->VUNDEF){
+			modfinishfail(nsi, moderr[tgt]);
+			return 2;
+		}
+	}
+	return 1;
+}
+
+modattachdeps(nsi: int)
+{
+	m := modmods[nsi];
+	ast := ref JsRead->Obj;
+	ast.nkind = OK_PLAIN;
+	setplain(ast, "k", mkint(0));
+	setplain(ast, "i", mkint(nsi));
+	acb := bindfn(mknative(N_MODCB), mkobj(ast));
+	for(ri := 0; ri < len m.reqs; ri++){
+		typ := attrtype(m.reqs[ri].val);
+		if(typ == "text" || typ == "json" || typ == "bytes")
+			continue;
+		di := modindex(modbase(m.reqs[ri].name));
+		if(di < 0 || di == nsi)
+			continue;
+		if(modback[nsi * 64 + di] != 0)
+			continue;
+		tgt := di;
+		cr := modroot[di];
+		if(cr > 0 && cr - 1 != nsi)
+			tgt = cr - 1;
+		p := modevalp[tgt];
+		if(p.tag == JsRead->VOBJ && p.o.nkind == OK_PROMISE &&
+		   p.o.pstate == 0)
+			attach(p, acb, acb, mkundef());
+	}
+}
+
+moddepdone(g: ref G, rr: ref JsRead->R, nsi: int)
+{
+	if(nsi < 0 || nsi >= modn || moddone[nsi] != 0 ||
+	   modloading[nsi] != 1)
+		return;
+	r := modcheckdeps(g, rr, nsi, 0);
+	if(r == 1)
+		modexecute(g, rr, nsi);
+}
+
+modcb(g: ref G, rr: ref JsRead->R, recv: JsRead->V,
+	argv: array of JsRead->V): JsRead->V
+{
+	st := recv.o;
+	kv := getplain(st, "k");
+	kind := 0;
+	if(kv.tag == JsRead->VINT)
+		kind = kv.b;
+	if(kind == 0){
+		iv := getplain(st, "i");
+		if(iv.tag == JsRead->VINT && iv.b >= 0 && iv.b < modn)
+			moddepdone(g, rr, iv.b);
+		return mkundef();
+	}
+	if(kind == 1){
+		iv2 := getplain(st, "i");
+		if(iv2.tag != JsRead->VINT || iv2.b < 0 || iv2.b >= modn)
+			return mkundef();
+		nsi := iv2.b;
+		if(moddone[nsi] != 0)
+			return mkundef();
+		bp := modbodyp[nsi];
+		if(bp.tag == JsRead->VOBJ && bp.o.nkind == OK_PROMISE){
+			if(bp.o.pstate == 2)
+				modfinishfail(nsi, bp.o.pval);
+			else if(bp.o.pstate == 1)
+				modfinishok(nsi);
+		}
+		return mkundef();
+	}
+	if(kind == 2){
+		pr := getplain(st, "p");
+		mp := getplain(st, "mp");
+		nsv := getplain(st, "ns");
+		if(mp.tag == JsRead->VOBJ && mp.o.nkind == OK_PROMISE &&
+		   mp.o.pstate == 2)
+			rejectp(pr, mp.o.pval);
+		else
+			fulfillp(pr, nsv);
+		return mkundef();
+	}
+	if(kind == 3){
+		pr := getplain(st, "p");
+		nsv := getplain(st, "ns");
+		idx := 0;
+		iv := getplain(st, "idx");
+		if(iv.tag == JsRead->VINT)
+			idx = iv.b;
+		if(idx < st.nelem){
+			setplain(st, "idx", mkint(idx + 1));
+			onf := bindfn(mknative(N_MODCB), recv);
+			rst := ref JsRead->Obj;
+			rst.nkind = OK_PLAIN;
+			setplain(rst, "k", mkint(4));
+			setplain(rst, "p", pr);
+			onr := bindfn(mknative(N_MODCB), mkobj(rst));
+			attach(st.elems[idx], onf, onr, mkundef());
+		}else
+			fulfillp(pr, nsv);
+		return mkundef();
+	}
+	if(kind == 4){
+		pr := getplain(st, "p");
+		rejectp(pr, argat(argv, 0));
+		return mkundef();
+	}
+	return mkundef();
+}
+
+deferwait(g: ref G, rr: ref JsRead->R, pr: JsRead->V,
+	  nsv: JsRead->V, elems: array of JsRead->V, n: int)
+{
+	if(n <= 0){
+		fulfillp(pr, nsv);
+		return;
+	}
+	st := ref JsRead->Obj;
+	st.nkind = OK_PLAIN;
+	st.elems = elems;
+	st.nelem = n;
+	setplain(st, "k", mkint(3));
+	setplain(st, "p", pr);
+	setplain(st, "ns", nsv);
+	setplain(st, "idx", mkint(1));
+	cb := bindfn(mknative(N_MODCB), mkobj(st));
+	rst := ref JsRead->Obj;
+	rst.nkind = OK_PLAIN;
+	setplain(rst, "k", mkint(4));
+	setplain(rst, "p", pr);
+	rcb := bindfn(mknative(N_MODCB), mkobj(rst));
+	attach(elems[0], cb, rcb, mkundef());
+}
+
+gathertla(i: int, seen: array of int): list of int
+{
+	if(i < 0 || i >= modn || seen[i] != 0)
+		return nil;
+	seen[i] = 1;
+	if(modmods[i].tla != 0)
+		return i :: nil;
+	out: list of int = nil;
+	m := modmods[i];
+	for(ri := 0; ri < len m.reqs; ri++){
+		typ := attrtype(m.reqs[ri].val);
+		if(typ == "text" || typ == "json" || typ == "bytes")
+			continue;
+		nm := modbase(m.reqs[ri].name);
+		if(nm == "")
+			continue;
+		di := modindex(nm);
+		if(di < 0)
+			di = moddepdi(i, ri);
+		if(di < 0)
+			continue;
+		sub := gathertla(di, seen);
+		for(sl := sub; sl != nil; sl = tl sl)
+			out = hd sl :: out;
+	}
+	return out;
+}
+
 evalmodule2(nsi: int)
 {
 	if(nsi < 0 || nsi >= modn || moddone[nsi] != 0 ||
@@ -54587,36 +54909,22 @@ evalmodule2(nsi: int)
 		raise "js: throw";
 	}
 	modloading[nsi] = 1;
-	m := modmods[nsi];
-	env := getmodenv(nsi);
-	for(ri := 0; ri < len m.reqs; ri++){
-		typ := attrtype(m.reqs[ri].val);
-		if(typ == "text" || typ == "json" || typ == "bytes")
-			continue;
-		nm := modbase(m.reqs[ri].name);
-		if(nm == "")
-			continue;
-		di := modindex(nm);
-		if(di >= 0 && di != nsi && moddone[di] == 0 &&
-		   modloading[di] == 0)
-			evalmodule2(di);
+	modevalp[nsi] = newpromise();
+	modstack = nsi :: modstack;
+	{
+		res := modcheckdeps(curg, currr, nsi, 1);
+		if(res == 0)
+			modattachdeps(nsi);
+		else if(res == 1)
+			modexecute(curg, currr, nsi);
+	} exception e {
+	* =>
+		if(modstack != nil)
+			modstack = tl modstack;
+		raise e;
 	}
-	mv: JsRead->V;
-	mv.tag = JsRead->VFUNC;
-	mv.f = m.func;
-	mv.env = env;
-	bodyp := callv(curg, currr, mv, mkundef(), nil);
-	if(bodyp.tag == JsRead->VOBJ &&
-	   bodyp.o.nkind == OK_PROMISE && bodyp.o.pstate == 2){
-		e := bodyp.o.pval;
-		bodyp.o.pstate = 1;
-		bodyp.o.pval = mkundef();
-		moderr[nsi] = e;
-		throwval = e;
-		raise "js: throw";
-	}
-	modloading[nsi] = 0;
-	moddone[nsi] = 1;
+	if(modstack != nil)
+		modstack = tl modstack;
 }
 
 # load and evaluate a module from the per-directory bytecode bundle
@@ -54916,12 +55224,15 @@ registerroot(m: ref JsRead->Mod): int
 	modspec[nsi] = nm;
 	modns[nsi] = mkobj(ns);
 	modmods[nsi] = m;
-	modloading[nsi] = 1;
+	modloading[nsi] = 0;
 	moddone[nsi] = 0;
 	moddefer[nsi] = 0;
 	modreg[nsi] = 0;
 	modlinked[nsi] = 0;
 	modstar[nsi] = 0;
+	modevalp[nsi].tag = JsRead->VUNDEF;
+	modbodyp[nsi].tag = JsRead->VUNDEF;
+	modroot[nsi] = 0;
 	m.env = nil;
 	modn++;
 	return nsi;
@@ -55026,6 +55337,23 @@ importinto(g: ref G, rr: ref JsRead->R, spv: JsRead->V,
 			}
 		}
 	}
+	ist := ref JsRead->Obj;
+	ist.nkind = OK_PLAIN;
+	setplain(ist, "p", pr);
+	setplain(ist, "spec", mkstr(spec));
+	setplain(ist, "typ", mkstr(typ));
+	setplain(ist, "phase", mkint(phase));
+	ibo := ref JsRead->Obj;
+	ibo.nkind = OK_BOUND;
+	ibo.pval = mknative(N_IMPORTJOB);
+	ibo.gfn = mkobj(ist);
+	ibo.off = -1;
+	enqueue(mkobj(ibo), mkundef(), mkundef(), 0);
+}
+
+importrun(g: ref G, rr: ref JsRead->R, spec: string, typ: string,
+	  pr: JsRead->V, phase: int)
+{
 	if(typ == "text" || typ == "json" || typ == "bytes"){
 		nsv := loadsynthetic(g, rr, modbase(spec), typ);
 		resolvep(pr, nsv);
@@ -55058,13 +55386,39 @@ importinto(g: ref G, rr: ref JsRead->R, spv: JsRead->V,
 			rejectp(pr, moderr[i]);
 			return;
 		}
-		if(modmods[i].tla != 0){
-			evalmodule(i);
-		}else{
-			moddefer[i] = 1;
-			deferprep(i);
+		linkmodule(i);
+		if(moderr[i].tag != JsRead->VUNDEF){
+			rejectp(pr, moderr[i]);
+			return;
 		}
-		fulfillp(pr, modns[i]);
+		if(modmods[i].tla != 0)
+			moddefer[i] = 0;
+		else
+			moddefer[i] = 1;
+		seen := array[len modspec] of int;
+		tlalist := gathertla(i, seen);
+		tprom := array[64] of JsRead->V;
+		tnp := 0;
+		for(lv := tlalist; lv != nil; lv = tl lv){
+			di := hd lv;
+			if(di < 0 || di >= modn)
+				continue;
+			if(moddone[di] == 0 && modloading[di] == 0)
+				evalmodule2(di);
+			mp := modevalp[di];
+			if(mp.tag == JsRead->VOBJ &&
+			   mp.o.nkind == OK_PROMISE){
+				if(mp.o.pstate == 2){
+					rejectp(pr, mp.o.pval);
+					return;
+				}
+				if(mp.o.pstate == 0 && tnp < len tprom){
+					tprom[tnp] = mp;
+					tnp++;
+				}
+			}
+		}
+		deferwait(g, rr, pr, modns[i], tprom, tnp);
 		return;
 	}
 	dep := loadmodule(spec);
@@ -55072,6 +55426,28 @@ importinto(g: ref G, rr: ref JsRead->R, spv: JsRead->V,
 		rejectp(pr, mkerr(E_TYPE,
 			"Cannot find module '" + spec + "'"));
 		return;
+	}
+	di := modindex(modbase(spec));
+	if(di >= 0){
+		mp := modevalp[di];
+		if(mp.tag == JsRead->VOBJ && mp.o.nkind == OK_PROMISE){
+			if(mp.o.pstate == 2){
+				rejectp(pr, mp.o.pval);
+				return;
+			}
+			if(mp.o.pstate == 0){
+				ist := ref JsRead->Obj;
+				ist.nkind = OK_PLAIN;
+				setplain(ist, "k", mkint(2));
+				setplain(ist, "p", pr);
+				setplain(ist, "mp", mp);
+				setplain(ist, "ns", dep);
+				icb := bindfn(mknative(N_MODCB),
+					mkobj(ist));
+				attach(mp, icb, icb, mkundef());
+				return;
+			}
+		}
 	}
 	resolvep(pr, dep);
 }
@@ -55090,19 +55466,6 @@ rootenv(m: ref JsRead->Mod): array of ref JsRead->Obj
 		e0 := moderr[rsi];
 		throwval = e0;
 		raise "js: throw";
-	}
-	rm := modmods[rsi];
-	for(ri := 0; ri < len rm.reqs; ri++){
-		typ := attrtype(rm.reqs[ri].val);
-		if(typ == "text" || typ == "json" || typ == "bytes")
-			continue;
-		nmr := modbase(rm.reqs[ri].name);
-		if(nmr == "")
-			continue;
-		di := modindex(nmr);
-		if(di >= 0 && di != rsi && moddone[di] == 0 &&
-		   modloading[di] == 0)
-			evalmodule2(di);
 	}
 	return getmodenv(rsi);
 }
@@ -65502,18 +65865,17 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				ph = 1;
 			else if(kind[op] == K_IMPORT_SOURCE)
 				ph = 2;
-			ist := ref JsRead->Obj;
-			ist.nkind = OK_PLAIN;
-			setplain(ist, "p", pr);
-			setplain(ist, "spec", spv);
-			setplain(ist, "attrs", ov2);
-			setplain(ist, "phase", mkint(ph));
-			ibo := ref JsRead->Obj;
-			ibo.nkind = OK_BOUND;
-			ibo.pval = mknative(N_IMPORTJOB);
-			ibo.gfn = mkobj(ist);
-			ibo.off = -1;
-			enqueue(mkobj(ibo), mkundef(), mkundef(), 0);
+			{
+				importinto(g, rr, spv, ov2, pr, ph);
+			} exception e {
+			"js: throw" =>
+				rejectp(pr, throwval);
+				throwval.tag = JsRead->VUNDEF;
+			"*" =>
+				rejectp(pr,
+				  mkerr(E_ERROR,
+				    "module evaluation failed"));
+			}
 			pushv(fr, pr);
 		K_DEFINE_METHOD_COMPUTED =>
 			fl2 := int fr.f.code[fr.pc];
@@ -66440,6 +66802,11 @@ init(nil: ref Draw->Context, argv: list of string)
 	modreg = array[64] of int;
 	modlinked = array[64] of int;
 	modstar = array[64] of int;
+	modevalp = array[64] of JsRead->V;
+	modbodyp = array[64] of JsRead->V;
+	modback = array[4096] of int;
+	modroot = array[64] of int;
+	modstack = nil;
 	modmods = array[64] of ref JsRead->Mod;
 	modn = 0;
 	amblist = nil;
@@ -68520,19 +68887,12 @@ if(root.tag != JsRead->VFUNC){
 		if(rootm != nil){
 			rsi := registerroot(rootm);
 			re := rootenv(rootm);
-			v = run(g, rr, root.f, nil, mkundef(), re);
-			if(v.tag == JsRead->VOBJ &&
-			   v.o.nkind == OK_PROMISE && v.o.pstate == 2){
-				re0 := v.o.pval;
-				v.o.pstate = 1;
-				v.o.pval = mkundef();
-				throwval = re0;
-				raise "js: throw";
-			}
-			if(rsi >= 0){
-				modloading[rsi] = 0;
-				moddone[rsi] = 1;
-			}
+			v = mkundef();
+			if(rsi >= 0)
+				evalmodule2(rsi);
+			else
+				v = run(g, rr, root.f, nil,
+					mkundef(), re);
 		}else
 			v = run(g, rr, root.f, nil, mkobj(gobjref()), nil);		if(!quiet && (v.tag == JsRead->VINT || v.tag == JsRead->VREAL ||
 		   v.tag == JsRead->VSTR || v.tag == JsRead->VBOOL))
@@ -68556,6 +68916,13 @@ if(root.tag != JsRead->VFUNC){
 					rejectp(t.p, t.v);
 				else
 					resolvep(t.p, t.v);
+			}
+		}
+		if(rootm != nil){
+			rse := modindex(modbase(rootm.name));
+			if(rse >= 0 && moderr[rse].tag != JsRead->VUNDEF){
+				throwval = moderr[rse];
+				raise "js: throw";
 			}
 		}
 	} exception e {
