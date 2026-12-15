@@ -24464,6 +24464,12 @@ rxendcap: int;
 rxcacheok: int;
 rxcachepf: int;
 rxcachepat: string;
+rxcolpos: array of int;
+rxcolcaps: array of int;
+rxcoln: int;
+rxcolcap: int;
+rxcolbase: int;
+rxcolng: int;
 
 # get RegExp.prototype.flags by reading the individual flag properties
 regflagsstr(rv: JsRead->V): string
@@ -27253,6 +27259,172 @@ rxrefeq(text: string, p1: int, p2: int, ln: int, ci: int, uni: int): int
 	return 1;
 }
 
+rxneeddfs(body: string): int
+{
+	for(i := 0; i < len body; i++){
+		c := int body[i];
+		if(c == '\\'){
+			i++;
+			continue;
+		}
+		if(c == '*' || c == '+' || c == '?' || c == '{' ||
+		   c == '|')
+			return 1;
+	}
+	return 0;
+}
+
+rxcollectbody(text: string, pos: int, saveN8: int, saveL8: int,
+	saveN8g: int, bs8m: int, alts8: array of string,
+	nalt8: int, abase8: array of int, nogrp8: int,
+	aflags: int): (array of int, array of int, int)
+{
+	ng := saveN8g - bs8m;
+	if(ng < 0)
+		ng = 0;
+	if(ng > RX_CAPS)
+		ng = RX_CAPS;
+	oldp := rxcolpos;
+	oldc := rxcolcaps;
+	oldn := rxcoln;
+	oldcap := rxcolcap;
+	oldb := rxcolbase;
+	oldng := rxcolng;
+	rxcolpos = array[64] of int;
+	rxcolcaps = array[64 * ng * 2 + 2] of int;
+	rxcoln = 0;
+	rxcolcap = 64;
+	rxcolbase = bs8m;
+	rxcolng = ng;
+	sv := array[ng * 2 + 1] of int;
+	for(sz0 := 0; sz0 < ng; sz0++){
+		sv[sz0 * 2] = rxsave[bs8m + sz0];
+		sv[sz0 * 2 + 1] = rxend[bs8m + sz0];
+	}
+	orf0 := rxflags;
+	for(ai8 := 0; ai8 < nalt8; ai8++){
+		for(sz0 = 0; sz0 < ng; sz0++){
+			rxsave[bs8m + sz0] = -1;
+			rxend[bs8m + sz0] = -1;
+		}
+		rxn = saveN8;
+		gouter := rxnogroup;
+		rxnogroup = nogrp8;
+		rxng = abase8[ai8];
+		rxflags = aflags;
+		rxparse_seq(alts8[ai8]);
+		rxflags = orf0;
+		rxng = saveN8g;
+		rxnogroup = gouter;
+		aen8 := rxn;
+		rxkind[aen8] = 17;
+		rxn = aen8 + 1;
+		rxlimit = aen8 + 1;
+		rxmatchat(text, pos, saveN8);
+		rxn = saveN8;
+	}
+	for(sz0 = 0; sz0 < ng; sz0++){
+		rxsave[bs8m + sz0] = sv[sz0 * 2];
+		rxend[bs8m + sz0] = sv[sz0 * 2 + 1];
+	}
+	rxlimit = saveL8;
+	rxn = saveN8;
+	rxng = saveN8g;
+	rp := rxcolpos;
+	rc := rxcolcaps;
+	rn := rxcoln;
+	rxcolpos = oldp;
+	rxcolcaps = oldc;
+	rxcoln = oldn;
+	rxcolcap = oldcap;
+	rxcolbase = oldb;
+	rxcolng = oldng;
+	return (rp, rc, rn);
+}
+
+rxrepdfs(text: string, pos: int, count: int, cont: int,
+	mn: int, mx: int, lazy: int, bs8m: int,
+	saveN8: int, saveL8: int, saveN8g: int,
+	alts8: array of string, nalt8: int,
+	abase8: array of int, nogrp8: int,
+	aflags: int): int
+{
+	ng := saveN8g - bs8m;
+	if(ng < 0)
+		ng = 0;
+	if(ng > RX_CAPS)
+		ng = RX_CAPS;
+	st := array[ng * 2 + 1] of int;
+	for(zi := 0; zi < ng; zi++){
+		st[zi * 2] = rxsave[bs8m + zi];
+		st[zi * 2 + 1] = rxend[bs8m + zi];
+	}
+	if(lazy != 0 && count >= mn){
+		rxn = saveN8;
+		rxlimit = saveL8;
+		r := rxmatchat(text, pos, cont);
+		if(r >= 0)
+			return r;
+		for(zi = 0; zi < ng; zi++){
+			rxsave[bs8m + zi] = st[zi * 2];
+			rxend[bs8m + zi] = st[zi * 2 + 1];
+		}
+	}
+	if(count < mx){
+		(cpos, ccaps, ccnt) := rxcollectbody(text, pos,
+			saveN8, saveL8, saveN8g, bs8m, alts8, nalt8,
+			abase8, nogrp8, aflags);
+		for(oi := 0; oi < ccnt; oi++){
+			npos := cpos[oi];
+			for(zi = 0; zi < ng; zi++){
+				rxsave[bs8m + zi] =
+					ccaps[oi * ng * 2 + zi * 2];
+				rxend[bs8m + zi] =
+					ccaps[oi * ng * 2 + zi * 2 + 1];
+			}
+			if(npos == pos){
+				if(count < mn){
+					r2 := rxrepdfs(text, npos,
+						count + 1, cont, mn, mx,
+						lazy, bs8m, saveN8,
+						saveL8, saveN8g, alts8,
+						nalt8, abase8, nogrp8,
+						aflags);
+					if(r2 >= 0)
+						return r2;
+				}
+			}else{
+				r2b := rxrepdfs(text, npos, count + 1,
+					cont, mn, mx, lazy, bs8m,
+					saveN8, saveL8, saveN8g, alts8,
+					nalt8, abase8, nogrp8, aflags);
+				if(r2b >= 0)
+					return r2b;
+			}
+			for(zi = 0; zi < ng; zi++){
+				rxsave[bs8m + zi] = st[zi * 2];
+				rxend[bs8m + zi] = st[zi * 2 + 1];
+			}
+		}
+		for(zi = 0; zi < ng; zi++){
+			rxsave[bs8m + zi] = st[zi * 2];
+			rxend[bs8m + zi] = st[zi * 2 + 1];
+		}
+	}
+	if(lazy == 0 && count >= mn){
+		rxn = saveN8;
+		rxlimit = saveL8;
+		r4 := rxmatchat(text, pos, cont);
+		if(r4 >= 0)
+			return r4;
+	}
+	for(zi = 0; zi < ng; zi++){
+		rxsave[bs8m + zi] = st[zi * 2];
+		rxend[bs8m + zi] = st[zi * 2 + 1];
+	}
+	return -1;
+}
+
 rxmatchat(text: string, pos: int, ai: int): int
 {
 	if(ai >= rxlimit){
@@ -27265,6 +27437,19 @@ rxmatchat(text: string, pos: int, ai: int): int
 	k := rxkind[ai];
 	mn := rxmin[ai];
 	mx := rxmax[ai];
+	if(k == 17){
+		if(rxcoln < rxcolcap){
+			rxcolpos[rxcoln] = pos;
+			for(zi := 0; zi < rxcolng; zi++){
+				rxcolcaps[rxcoln * rxcolng * 2 + zi * 2] =
+					rxsave[rxcolbase + zi];
+				rxcolcaps[rxcoln * rxcolng * 2 + zi * 2 + 1] =
+					rxend[rxcolbase + zi];
+			}
+			rxcoln++;
+		}
+		return -1;
+	}
 	if(k == 16){
 		cont9 := rxoff[ai];
 		contl9 := rxcnt[ai];
@@ -27531,6 +27716,16 @@ rxmatchat(text: string, pos: int, ai: int): int
 				rxend[zz4] = be9[zz4];
 			}
 			return -1;
+		}
+		if(rxneeddfs(body8) != 0){
+			rdf := rxrepdfs(text, pos, 0, ai + 1, mn, mx,
+				rxlazy[ai], bs8m, saveN8, saveL8,
+				saveN8g, alts8, nalt8, abase8, nogrp8,
+				rxaflags[ai]);
+			rxlimit = saveL8;
+			rxn = saveN8;
+			rxng = saveN8g;
+			return rdf;
 		}
 		cap8 := len text - pos + 1;
 		if(cap8 < 0)
@@ -51608,6 +51803,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(fast){
 			so := ref JsRead->Obj;
 			so.nkind = OK_REGEX;
+			so.proto = recv.o.proto;
 			so.boxed = recv.o.boxed;
 			so.off = recv.o.off;
 			snapv = mkobj(so);
@@ -51615,10 +51811,13 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(lv.tag != JsRead->VUNDEF)
 			lim = touint32arg(lv);
 		if(fast){
-			res9 := rxsplit(sx, snapv);
-			if(res9.nelem > lim)
-				res9.nelem = lim;
-			return mkobj(res9);
+			if(rxfastok(recv) != 0){
+				res9 := rxsplit(sx, snapv);
+				if(res9.nelem > lim)
+					res9.nelem = lim;
+				return mkobj(res9);
+			}
+			return mkobj(rxsplitg(g, rr, snapv, sx, lim));
 		}
 		return mkobj(rxsplitg(g, rr, recv, sx, lim));
 	}
@@ -53526,6 +53725,14 @@ evalmodule(nsi: int)
 			raise "js: throw";
 		}
 		di2 := modindex(modbase(depname));
+		if(imp.name != "*" && di2 == nsi &&
+		   exportidx(m, imp.name) < 0){
+			ne := mkerr(E_SYNTAX,
+				"export '" + imp.name + "' not found");
+			moderr[nsi] = ne;
+			throwval = ne;
+			raise "js: throw";
+		}
 		if(di2 >= 0 && moddone[di2] != 0 &&
 		   !hasplain(dep.o, imp.name)){
 			ne := mkerr(E_SYNTAX,
@@ -53936,6 +54143,15 @@ rootenv(m: ref JsRead->Mod): array of ref JsRead->Obj
 			raise "js: throw";
 		}
 		di2 := modindex(modbase(depname));
+		if(imp.name != "*" && di2 >= 0 &&
+		   di2 == modindex(modbase(m.name)) &&
+		   exportidx(m, imp.name) < 0){
+			ne := mkerr(E_SYNTAX,
+				"export '" + imp.name + "' not found");
+			moderr[modn - 1] = ne;
+			throwval = ne;
+			raise "js: throw";
+		}
 		if(di2 >= 0 && moddone[di2] != 0 &&
 		   !hasplain(dep.o, imp.name)){
 			ne := mkerr(E_SYNTAX,
