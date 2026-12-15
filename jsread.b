@@ -562,6 +562,7 @@ getmodule(r: ref R): ref Mod
 		m.imports[i].vidx = leb(r);
 		m.imports[i].isstar = u8(r);
 		m.imports[i].isdefer = u8(r);
+		m.imports[i].issource = u8(r);
 		m.imports[i].name = getatom(r);
 		m.imports[i].req = leb(r);
 	}

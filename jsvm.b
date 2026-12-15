@@ -54422,6 +54422,13 @@ linkresolve(nsi: int)
 	}
 	for(ii := 0; ii < m.nimport; ii++){
 		imp := m.imports[ii];
+		if(imp.issource != 0){
+			esrc := mkerr(E_SYNTAX,
+				"source phase import is not available");
+			moderr[nsi] = esrc;
+			throwval = esrc;
+			raise "js: throw";
+		}
 		if(imp.vidx < 0 || imp.vidx >= len env)
 			continue;
 		depname := "";

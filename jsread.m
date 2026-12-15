@@ -51,6 +51,7 @@ Import: adt {
 	vidx:	int;
 	isstar:	int;
 	isdefer:int;
+	issource:int;
 	name:	string;
 	req:	int;
 };
