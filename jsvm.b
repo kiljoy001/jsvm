@@ -228,7 +228,8 @@ N_PROMISE_ALLSETTLEDKEYED,
 N_DATE_LOCALEDATE, N_DATE_LOCALETIME,
 N_DATE_TOSTRING,
 N_SAB_BYTELEN, N_AGEN_NEXT, N_AGEN_RETURN, N_AGEN_THROW, N_REG_INPUT_SET, N_TMPLOBJ,
-N_PRIVGET, N_PRIVSET, N_PRIVIN, N_PRIVTARGET, N_BIGLIT: con iota;
+N_PRIVGET, N_PRIVSET, N_PRIVIN, N_PRIVTARGET, N_BIGLIT,
+N_GLXDEF, N_GLXSET, N_SCRCHECK: con iota;
 
 # Temporal instance classes (Obj.cls for OK_PLAIN instances)
 TD_NONE, TD_PDATE, TD_PTIME, TD_DATETIME, TD_DURATION, TD_INSTANT,
@@ -358,6 +359,8 @@ curgobj: ref JsRead->Obj;
 lastfield: string;
 forinseen: array of string;
 curg: ref G;
+glx: ref G;
+scriptevalmode: int;
 currr: ref JsRead->R;
 atomwaiters: list of ref JsRead->Obj;
 moddir: string;
@@ -47436,11 +47439,41 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				return ov;
 			}
 			if(id == N_OBJ_ISEXT)
-				return mkbool(1);
+				return mkbool(curgobj == nil ||
+					curgobj.frozen == 0);
 			if(id == N_OBJ_ISFROZEN || id == N_OBJ_ISSEALED)
 				return mkbool(0);
 			if(id == N_OBJ_FREEZE || id == N_OBJ_SEAL ||
-			   id == N_OBJ_PREVENT || id == N_OBJ_ASSIGN)
+			   id == N_OBJ_PREVENT){
+				if(curgobj != nil){
+					st := 3;
+					if(id == N_OBJ_FREEZE)
+						st = 1;
+					else if(id == N_OBJ_SEAL)
+						st = 2;
+					if(curgobj.frozen == 0 ||
+					   st < curgobj.frozen){
+						curgobj.frozen = st;
+						if(st == 1 || st == 2)
+							for(kp := 0;
+							    kp < curgobj.nprop;
+							    kp++)
+								curgobj.props[kp].flags =
+									curgobj.props[kp].flags |
+									P_NONCONF;
+						if(st == 1){
+							for(kp2 := 0;
+							    kp2 < curgobj.nprop;
+							    kp2++)
+								curgobj.props[kp2].flags =
+									curgobj.props[kp2].flags |
+									P_NONWRITE;
+						}
+					}
+				}
+				return ov;
+			}
+			if(id == N_OBJ_ASSIGN)
 				return ov;
 		}
 		if(ov.tag != JsRead->VOBJ){
@@ -48790,6 +48823,13 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				setplain(vf.dynenv, nm, mkundef());
 			return mkundef();
 		}
+		if(scriptevalmode != 0){
+			global_check_var(nm, 0);
+			global_def_var(nm);
+			return mkundef();
+		}
+		if(lxfind(nm) >= 0)
+			errthrow(E_SYNTAX, "redeclaration of " + nm);
 		gi0 := find(g, nm);
 		if(gi0 >= 0){
 			if(g.lexw != nil && gi0 < len g.lexw &&
@@ -48798,6 +48838,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					"redeclaration of " + nm);
 			return mkundef();
 		}
+		if(curgobj != nil && curgobj.frozen != 0 &&
+		   !hasplain(curgobj, nm))
+			typethrow("Cannot define global variable");
 		setg(g, nm, mkundef());
 		na := array[len annexgnames + 1] of string;
 		for(k := 0; k < len annexgnames; k++)
@@ -48814,8 +48857,13 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		nm := "";
 		if(argv != nil && len argv >= 1)
 			nm = propekey(argv[0]);
+		if(lxfind(nm) >= 0)
+			errthrow(E_SYNTAX, "redeclaration of " + nm);
 		if(find(g, nm) >= 0 &&
 		   (nm == "NaN" || nm == "Infinity" || nm == "undefined"))
+			typethrow("Cannot define global function");
+		if(curgobj != nil && curgobj.frozen != 0 &&
+		   !hasplain(curgobj, nm) && find(g, nm) < 0)
 			typethrow("Cannot define global function");
 		if(curgobj != nil && hasplain(curgobj, nm)){
 			flg := pfget(curgobj, nm);
@@ -48851,6 +48899,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		gi := find(g, nm);
 		if(gi >= 0)
 			return g.vals[gi];
+		lxi := lxfind(nm);
+		if(lxi >= 0)
+			return glx.vals[lxi];
 		return mkundef();
 	}
 	if(id == N_DYNGET){
@@ -48874,6 +48925,13 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		}
 		gi := find(g, nm);
 		if(gi < 0){
+			lxi := lxfind(nm);
+			if(lxi >= 0){
+				if(isuninit(glx.vals[lxi]))
+					errthrow(E_REF,
+					  "cannot access lexical declaration before initialization");
+				return glx.vals[lxi];
+			}
 			if(curgobj != nil &&
 			   hasprop(mkobj(curgobj), nm, 0))
 				return gobj_get(nm);
@@ -48893,6 +48951,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(curfr != nil && curfr.f != nil &&
 		   (curfr.f.jsmode & 1) != 0)
 			dstric = 1;
+		if(id == N_DYNGFN && scriptevalmode != 0){
+			global_def_func(nm, v);
+			return v;
+		}
 		base2 := dynbase();
 		wo2 := dynwithobj(base2, nm);
 		if(wo2.tag != JsRead->VUNDEF){
@@ -48924,14 +48986,26 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		else if(lk == 3)
 			vrefset(lf, li, v);
 		else{
-			if(id != N_DYNGFN && curgobj != nil &&
+			lxi := -1;
+			if(id != N_DYNGFN)
+				lxi = lxfind(nm);
+			if(lxi >= 0){
+				if(isuninit(glx.vals[lxi]))
+					errthrow(E_REF,
+					  "cannot access lexical declaration before initialization");
+				if(id == N_DYNSET && glx.lexw != nil &&
+				   lxi < len glx.lexw &&
+				   glx.lexw[lxi] == 2)
+					typethrow("assignment to constant variable");
+				glx.vals[lxi] = v;
+			}else if(id != N_DYNGFN && curgobj != nil &&
 			   hasprop(mkobj(curgobj), nm, 0)){
 				setok = 1;
 				setprop(mkobj(curgobj), nm, v);
 				if(setok == 0 && dstric != 0)
 					typethrow("attempt to set a readonly property");
 			}else if(id == N_DYNSET && dstric != 0 &&
-			   find(g, nm) < 0){
+			   find(g, nm) < 0 && lxfind(nm) < 0){
 				throwval = mkerr(E_REF, nm + " is not defined");
 				raise "js: throw";
 			}else{
@@ -50063,8 +50137,58 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		return mkundef();
 	}
 	if(id == N_EVALSCRIPT){
-		return native(N_EVAL, g, rr, mkundef(),
-			array[1] of {* => argat(argv, 0)});
+		if(argv == nil || len argv < 1)
+			return mkundef();
+		if(argv[0].tag != JsRead->VSTR)
+			return argv[0];
+		oldse := scriptevalmode;
+		scriptevalmode = 1;
+		{
+			rv := doeval(g, rr, argv[0].s, 2, mkundef());
+			scriptevalmode = oldse;
+			return rv;
+		} exception e {
+		"*" =>
+			scriptevalmode = oldse;
+			raise e;
+		}
+	}
+	if(id == N_GLXDEF){
+		nm := propekey(argat(argv, 0));
+		linen := 0;
+		if(argv != nil && len argv >= 2)
+			linen = tointarg(argv[1], 0);
+		global_check_lex(nm);
+		if(lxfind(nm) < 0){
+			setg(glx, nm, mkobj(uninitv));
+			gi := find(glx, nm);
+			if(gi >= 0 && glx.lexw != nil &&
+			   gi < len glx.lexw){
+				if(linen != 0){
+					glx.lexw[gi] = 1;
+				}else{
+					glx.lexw[gi] = 2;
+				}
+			}
+		}
+		return mkundef();
+	}
+	if(id == N_GLXSET){
+		nm := propekey(argat(argv, 0));
+		gi := lxfind(nm);
+		if(gi < 0)
+			typethrow("lexical binding does not exist");
+		glx.vals[gi] = argat(argv, 1);
+		return mkundef();
+	}
+	if(id == N_SCRCHECK){
+		nm := propekey(argat(argv, 0));
+		kind := tointarg(argat(argv, 1), 0);
+		if(kind >= 2)
+			global_check_lex(nm);
+		else
+			global_check_var(nm, kind == 1);
+		return mkundef();
 	}
 	if(id == N_CREATEREALM){
 		ro := ref JsRead->Obj;
@@ -52645,6 +52769,113 @@ setg(g: ref G, name: string, v: JsRead->V)
 	gggen++;
 }
 
+lxfind(name: string): int
+{
+	if(glx == nil)
+		return -1;
+	return find(glx, name);
+}
+
+gobjownflags(nm: string): int
+{
+	if(curgobj != nil && hasplain(curgobj, nm))
+		return pfget(curgobj, nm);
+	i := find(curg, nm);
+	if(i < 0)
+		return -1;
+	if(i < gbase){
+		if(nm == "NaN" || nm == "Infinity" ||
+		   nm == "undefined")
+			return P_NONWRITE | P_NONCONF | P_NONENUM;
+		return P_NONENUM;
+	}
+	cf := 0;
+	for(k := 0; k < len annexgnames; k++)
+		if(annexgnames[k] == nm)
+			cf = 1;
+	if(curgobj != nil && hasplain(curgobj, "@@imp:" + nm))
+		cf = 1;
+	if(cf == 0)
+		return P_NONCONF;
+	return 0;
+}
+
+global_check_lex(nm: string)
+{
+	if(lxfind(nm) >= 0)
+		errthrow(E_SYNTAX, "redeclaration of " + nm);
+	if(curgobj != nil && hasplain(curgobj, nm) &&
+	   (pfget(curgobj, nm) & P_NONCONF) != 0)
+		errthrow(E_SYNTAX, "redeclaration of " + nm);
+	gi := find(curg, nm);
+	if(gi >= 0){
+		if(gi < gbase){
+			if(nm == "NaN" || nm == "Infinity" ||
+			   nm == "undefined")
+				errthrow(E_SYNTAX,
+					"redeclaration of " + nm);
+		}else{
+			fl := gobjownflags(nm);
+			if(fl >= 0 && (fl & P_NONCONF) != 0)
+				errthrow(E_SYNTAX,
+					"redeclaration of " + nm);
+		}
+	}
+}
+
+global_check_var(nm: string, isfunc: int)
+{
+	if(lxfind(nm) >= 0)
+		errthrow(E_SYNTAX, "redeclaration of " + nm);
+	hasown := (curgobj != nil && hasplain(curgobj, nm)) ||
+		find(curg, nm) >= 0;
+	if(!hasown){
+		if(curgobj != nil && curgobj.frozen != 0)
+			typethrow("Cannot define global variable");
+		return;
+	}
+	if(isfunc != 0){
+		if(curgobj != nil && hasplain(curgobj, nm)){
+			fl := pfget(curgobj, nm);
+			raw := getplain(curgobj, nm);
+			isacc := raw.tag == JsRead->VOBJ &&
+				raw.o.nkind == OK_ACCESSOR;
+			if((fl & P_NONCONF) != 0 &&
+			   (isacc || (fl & (P_NONWRITE | P_NONENUM)) != 0))
+				typethrow("Cannot define global function");
+		}else{
+			gi := find(curg, nm);
+			if(gi >= 0 && gi < gbase &&
+			   (nm == "NaN" || nm == "Infinity" ||
+			    nm == "undefined"))
+				typethrow("Cannot define global function");
+		}
+	}
+}
+
+global_def_var(nm: string)
+{
+	if(curgobj != nil && hasplain(curgobj, nm))
+		return;
+	if(find(curg, nm) >= 0)
+		return;
+	setg(curg, nm, mkundef());
+}
+
+global_def_func(nm: string, val: JsRead->V)
+{
+	setg(curg, nm, val);
+	if(curgobj != nil && hasplain(curgobj, nm)){
+		fl := pfget(curgobj, nm);
+		setplain(curgobj, nm, val);
+		if((fl & P_NONCONF) == 0){
+			pfset(curgobj, nm, P_NONENUM, 0);
+			pfset(curgobj, nm, P_NONWRITE, 0);
+			pfset(curgobj, nm, P_NONCONF, 1);
+		}
+	}
+}
+
 # assignment to a global binding: a const lexical binding is not writable
 gsetchk(g: ref G, name: string, v: JsRead->V)
 {
@@ -53890,7 +54121,16 @@ refset(g: ref G, fr: ref Frame, rv: JsRead->V, val: JsRead->V)
 		return;
 	if(rv.o.refkind == 0){
 		nmr := rv.o.boxed;
-		if(find(g, nmr) < 0){
+		lxi := lxfind(nmr);
+		if(lxi >= 0){
+			if(isuninit(glx.vals[lxi]))
+				errthrow(E_REF,
+				  "cannot access lexical declaration before initialization");
+			if(glx.lexw != nil && lxi < len glx.lexw &&
+			   glx.lexw[lxi] == 2)
+				typethrow("assignment to constant variable");
+			glx.vals[lxi] = val;
+		}else if(find(g, nmr) < 0){
 			if(curstrict != 0 ||
 			   (fr.f.jsmode & 1) != 0)
 				errthrow(E_REF, nmr + " is not defined");
@@ -53920,6 +54160,13 @@ refget(g: ref G, fr: ref Frame, rv: JsRead->V): JsRead->V
 		return mkundef();
 	if(rv.o.refkind == 0){
 		nmr := rv.o.boxed;
+		lxi := lxfind(nmr);
+		if(lxi >= 0){
+			if(isuninit(glx.vals[lxi]))
+				errthrow(E_REF,
+				  "cannot access lexical declaration before initialization");
+			return glx.vals[lxi];
+		}
 		gi := find(g, nmr);
 		if(gi >= 0){
 			if(isuninit(g.vals[gi]))
@@ -59981,30 +60228,45 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			nm := resolveatom(rr, op32(fr.f.code, fr.pc));
 			fl := int fr.f.code[fr.pc + 4];
 			fr.pc += 5;
-			if(find(g, nm) < 0){
-				if(fl != 0)
-					setg(g, nm, mkobj(uninitv));
-				else
-					setg(g, nm, mkundef());
-				gv2 := find(g, nm);
-				if(gv2 >= 0 && g.lexw != nil &&
-				   gv2 < len g.lexw){
-					g.lexw[gv2] = 0;
-					if((fl & 128) != 0)
-						g.lexw[gv2] = 2;
-					if((fl & 2) != 0)
-						g.lexw[gv2] = 1;
+			if((fl & 128) != 0){
+				if(lxfind(nm) < 0){
+					setg(glx, nm, mkobj(uninitv));
+					gi2 := find(glx, nm);
+					if(gi2 >= 0 && glx.lexw != nil &&
+					   gi2 < len glx.lexw){
+						if((fl & 2) != 0){
+							glx.lexw[gi2] = 1;
+						}else{
+							glx.lexw[gi2] = 2;
+						}
+					}
 				}
-			}
+			}else
+				global_def_var(nm);
 		K_CHECK_DEFINE_VAR =>
+			nm := resolveatom(rr, op32(fr.f.code, fr.pc));
+			fl := int fr.f.code[fr.pc + 4];
 			fr.pc += 5;
+			if((fl & 128) != 0)
+				global_check_lex(nm);
+			else
+				global_check_var(nm, (fl & 64) != 0);
 		K_DEFINE_FUNC =>
 			nm := resolveatom(rr, op32(fr.f.code, fr.pc));
 			fr.pc += 5;
-			setg(g, nm, popv(fr));
+			global_def_func(nm, popv(fr));
 		K_GET_VAR =>
 			a := op32(fr.f.code, fr.pc);
 			fr.pc += 4;
+			lxi := -1;
+			if(glx != nil && glx.n > 0)
+				lxi = find(glx, resolveatom(rr, a));
+			if(lxi >= 0){
+				if(isuninit(glx.vals[lxi]))
+					errthrow(E_REF,
+					  "cannot access lexical declaration before initialization");
+				pushv(fr, glx.vals[lxi]);
+			}else{
 			gi := -1;
 			if(a >= 0 && a < GCMAX && gcagen[a] == gggen)
 				gi = gcaslot[a];
@@ -60041,11 +60303,26 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 					pushv(fr, g.vals[gi]);
 				}
 			}
+			}
 		K_PUT_VAR or K_PUT_VAR_INIT =>
 			a := op32(fr.f.code, fr.pc);
 			fr.pc += 4;
 			nv := popv(fr);
 			chk := kind[op] == K_PUT_VAR;
+			lxi := -1;
+			if(glx != nil && glx.n > 0)
+				lxi = find(glx, resolveatom(rr, a));
+			if(lxi >= 0){
+				if(chk && isuninit(glx.vals[lxi]))
+					errthrow(E_REF,
+					  "cannot access lexical declaration before initialization");
+				if(chk && glx.lexw != nil &&
+				   lxi < len glx.lexw &&
+				   glx.lexw[lxi] == 2)
+					typethrow("assignment to constant variable");
+				glx.vals[lxi] = nv;
+				continue;
+			}
 			gi := -1;
 			if(a >= 0 && a < GCMAX && gcagen[a] == gggen)
 				gi = gcaslot[a];
@@ -60550,6 +60827,10 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 		K_DELETE_VAR =>
 			nm := resolveatom(rr, op32(fr.f.code, fr.pc));
 			fr.pc += 4;
+			if(lxfind(nm) >= 0){
+				pushv(fr, mkbool(0));
+				continue;
+			}
 			okd := 1;
 			gid := find(g, nm);
 			if(gid >= 0){
@@ -60580,7 +60861,10 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			nm := resolveatom(rr, op32(fr.f.code, fr.pc));
 			fr.pc += 4;
 			guv: JsRead->V;
-			if(find(g, nm) >= 0)
+			lxi := lxfind(nm);
+			if(lxi >= 0)
+				guv = glx.vals[lxi];
+			else if(find(g, nm) >= 0)
 				guv = getg(g, nm);
 			else if(curfr != nil && curfr.dynenv != nil &&
 			   hasplain(curfr.dynenv, nm))
@@ -60986,7 +61270,7 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 		K_CHECK_VAR =>
 			nm := resolveatom(rr, op32(fr.f.code, fr.pc));
 			fr.pc += 4;
-			chk := find(g, nm) >= 0;
+			chk := find(g, nm) >= 0 || lxfind(nm) >= 0;
 			if(chk == 0 && curgobj != nil &&
 			   hasprop(mkobj(curgobj), nm, 0))
 				chk = 1;
@@ -61374,6 +61658,10 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			if(find(g, nm) >= 0 && isuninit(getg(g, nm)))
 				errthrow(E_REF,
 				  "cannot access lexical declaration before initialization");
+			lxi := lxfind(nm);
+			if(lxi >= 0 && isuninit(glx.vals[lxi]))
+				errthrow(E_REF,
+				  "cannot access lexical declaration before initialization");
 			pushv(fr, mkref(nm, 0, 0));
 			pushv(fr, mkundef());
 		K_MAKE_LOC_REF or K_MAKE_ARG_REF =>
@@ -61438,11 +61726,23 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				refset(g, fr, base, val);
 			else if(base.tag == JsRead->VUNDEF){
 				nm := strval(nmv);
-				if(find(g, nm) < 0){
-					throwval = mkerr(E_REF, nm + " is not defined");
-					raise "js: throw";
+				lxi := lxfind(nm);
+				if(lxi >= 0){
+					if(isuninit(glx.vals[lxi]))
+						errthrow(E_REF,
+						  "cannot access lexical declaration before initialization");
+					if(glx.lexw != nil &&
+					   lxi < len glx.lexw &&
+					   glx.lexw[lxi] == 2)
+						typethrow("assignment to constant variable");
+					glx.vals[lxi] = val;
+				}else{
+					if(find(g, nm) < 0){
+						throwval = mkerr(E_REF, nm + " is not defined");
+						raise "js: throw";
+					}
+					setg(g, nm, val);
 				}
-				setg(g, nm, val);
 			}else
 				setprop(base, strval(nmv), val);
 		K_ROT3L =>
@@ -63010,6 +63310,13 @@ if(root.tag != JsRead->VFUNC){
 		g.hslot[hzi] = -1;
 	g.lexw = array[64] of int;
 	curg = g;
+	glx = ref G;
+	glx.names = array[64] of string;
+	glx.vals = array[64] of JsRead->V;
+	glx.hslot = array[8192] of int;
+	for(hzi2 := 0; hzi2 < 8192; hzi2++)
+		glx.hslot[hzi2] = -1;
+	glx.lexw = array[64] of int;
 	setg(g, "setTimeout", mknative(N_TIMER));
 	setg(g, "print", mknative(N_PRINT));
 	setg(g, "String", mknative(N_STRING));
@@ -64746,6 +65053,9 @@ if(root.tag != JsRead->VFUNC){
 	setg(g, "__dynvar", mknative(N_DYNVAR));
 	setg(g, "__dyntypeof", mknative(N_DYNTYPEOF));
 	setg(g, "__gfnchk", mknative(N_GFNCHK));
+	setg(g, "__glxdef", mknative(N_GLXDEF));
+	setg(g, "__glxset", mknative(N_GLXSET));
+	setg(g, "__scrcheck", mknative(N_SCRCHECK));
 	setg(g, " <tmpl>", mknative(N_TMPLOBJ));
 	setg(g, " <big>", mknative(N_BIGLIT));
 	setg(g, "__privget", mknative(N_PRIVGET));

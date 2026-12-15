@@ -52,6 +52,7 @@ Node: adt {
 	paren:	int;
 	opt:	int;
 	src:	string;
+	gl:	int;
 };
 
 F_GEN: con 16r1000;
@@ -1905,6 +1906,8 @@ parseFor(): ref Node
 			n.b = parseExpr();
 			expectp(")");
 			n.d = rejectFuncStmt(parseStatement());
+			if(perr == "" && n.d == nil)
+				perr = "SyntaxError: expected statement";
 			n.s = op;
 			n.k = NK_FORIN;
 			return n;
@@ -1925,6 +1928,8 @@ parseFor(): ref Node
 			n.b = parseExpr();
 			expectp(")");
 			n.d = rejectFuncStmt(parseStatement());
+			if(perr == "" && n.d == nil)
+				perr = "SyntaxError: expected statement";
 			n.a = e;
 			n.s = op;
 			n.k = NK_FORIN;
@@ -1940,6 +1945,8 @@ parseFor(): ref Node
 		n.c = parseExpr();
 	expectp(")");
 	n.d = rejectFuncStmt(parseStatement());
+	if(perr == "" && n.d == nil)
+		perr = "SyntaxError: expected statement";
 	return n;
 }
 
@@ -2985,6 +2992,7 @@ CC: adt {
 	pendlabels:	array of string;
 	npendlabels:	int;
 	derivedctor:	int;
+	scripteval:	int;
 };
 
 ccnew(parent: ref CC): ref CC
@@ -3025,6 +3033,7 @@ ccnew(parent: ref CC): ref CC
 	c.pendlabels = nil;
 	c.npendlabels = 0;
 	c.derivedctor = 0;
+	c.scripteval = 0;
 	return c;
 }
 
@@ -3251,7 +3260,8 @@ resolve(c: ref CC, name: string): (int, int)
 		if(c.vars[i] == name){
 			# top-level var/function bindings of a non-strict eval
 			# live in the caller/global variable environment
-			if(c.iseval != 0 && c.strict == 0 &&
+			if(c.iseval != 0 &&
+			   (c.strict == 0 || c.scripteval != 0) &&
 			   islex(c, name) == 0 && name != "this" &&
 			   genhidden(name) == 0)
 				continue;
@@ -3332,7 +3342,9 @@ collectDecls(c: ref CC, n: ref Node)
 	if(n == nil) return;
 	case n.k {
 	NK_VAR =>
-		for(i := 0; i < n.n; i++)
+		if(n.gl != 0){
+			;
+		}else for(i := 0; i < n.n; i++)
 			if(n.kids[i] != nil){
 				if(n.kids[i].a != nil &&
 				   (n.kids[i].a.k == NK_ARRAY ||
@@ -3351,8 +3363,10 @@ collectDecls(c: ref CC, n: ref Node)
 	NK_FUNCDECL =>
 		addvar(c, n.s);
 	NK_CLASSDECL =>
-		addvar(c, n.s);
-		marklex(c, n.s);
+		if(n.gl == 0){
+			addvar(c, n.s);
+			marklex(c, n.s);
+		}
 	NK_BLOCK or NK_PROGRAM =>
 		for(i := 0; i < n.n; i++)
 			collectDecls(c, n.kids[i]);
@@ -4456,6 +4470,97 @@ emitdynfunc(c: ref CC, name: string)
 	emitop(c, "drop");
 }
 
+scriptMark(n: ref Node)
+{
+	if(n == nil || n.k != NK_PROGRAM)
+		return;
+	for(i := 0; i < n.n; i++){
+		k := n.kids[i];
+		if(k == nil)
+			continue;
+		if(k.k == NK_VAR && (k.s == "let" || k.s == "const"))
+			k.gl = 1;
+		else if(k.k == NK_CLASSDECL)
+			k.gl = 1;
+	}
+}
+
+scriptAddDecl(nm: string, kind: int, names: array of string,
+              kinds: array of int, nn: int): (array of string, array of int, int)
+{
+	na := array[nn + 1] of string;
+	nk := array[nn + 1] of int;
+	for(i := 0; i < nn; i++){
+		na[i] = names[i];
+		nk[i] = kinds[i];
+	}
+	na[nn] = nm;
+	nk[nn] = kind;
+	return (na, nk, nn + 1);
+}
+
+emitScriptPrelude(c: ref CC, prog: ref Node)
+{
+	names: array of string = nil;
+	kinds: array of int = nil;
+	nn := 0;
+	for(i := 0; i < prog.n; i++){
+		st := prog.kids[i];
+		if(st == nil)
+			continue;
+		if(st.k == NK_VAR){
+			kind := 0;
+			if(st.s == "let")
+				kind = 2;
+			else if(st.s == "const")
+				kind = 3;
+			for(j := 0; j < st.n; j++){
+				d := st.kids[j];
+				if(d == nil)
+					continue;
+				if(d.a != nil &&
+				   (d.a.k == NK_ARRAY || d.a.k == NK_OBJECT)){
+					pn := patAllNames(nil, d.a);
+					for(pi := 0; pi < len pn; pi++)
+						(names, kinds, nn) =
+							scriptAddDecl(pn[pi],
+							    kind, names,
+							    kinds, nn);
+				}else if(d.s != "")
+					(names, kinds, nn) =
+						scriptAddDecl(d.s, kind,
+						    names, kinds, nn);
+			}
+		}else if(st.k == NK_FUNCDECL && st.s != "")
+			(names, kinds, nn) = scriptAddDecl(st.s, 1,
+				names, kinds, nn);
+		else if(st.k == NK_CLASSDECL && st.s != "")
+			(names, kinds, nn) = scriptAddDecl(st.s, 2,
+				names, kinds, nn);
+	}
+	for(i2 := 0; i2 < nn; i2++){
+		emitopatom(c, "get_var", atomid(rc, "__scrcheck"));
+		pushstr(c, names[i2]);
+		emitop(c, "push_i32");
+		emit32(c, kinds[i2]);
+		emitop(c, "call2");
+		emitop(c, "drop");
+	}
+	for(i3 := 0; i3 < nn; i3++){
+		if(kinds[i3] < 2)
+			continue;
+		emitopatom(c, "get_var", atomid(rc, "__glxdef"));
+		pushstr(c, names[i3]);
+		emitop(c, "push_i32");
+		if(kinds[i3] == 2)
+			emit32(c, 1);
+		else
+			emit32(c, 0);
+		emitop(c, "call2");
+		emitop(c, "drop");
+	}
+}
+
 genStmts(c: ref CC, n: ref Node)
 {
 	if(n == nil) return;
@@ -4493,7 +4598,26 @@ gen(c: ref CC, n: ref Node)
 	NK_EMPTY =>
 		;
 	NK_VAR =>
-		for(i := 0; i < n.n; i++){
+		if(n.gl != 0){
+			for(i := 0; i < n.n; i++){
+				d := n.kids[i];
+				if(d.a != nil &&
+				   (d.a.k == NK_ARRAY || d.a.k == NK_OBJECT))
+					continue;
+				if(d.b != nil)
+					genExpr(c, d.b);
+				else
+					emitop(c, "undefined");
+				tp0 := newtemp(c);
+				putloc(c, tp0);
+				emitopatom(c, "get_var",
+					atomid(rc, "__glxset"));
+				pushstr(c, d.s);
+				getloc(c, tp0);
+				emitop(c, "call2");
+				emitop(c, "drop");
+			}
+		}else for(i := 0; i < n.n; i++){
 			d := n.kids[i];
 			if(d.a != nil &&
 			   (d.a.k == NK_ARRAY || d.a.k == NK_OBJECT)){
@@ -4503,7 +4627,7 @@ gen(c: ref CC, n: ref Node)
 				tp0 := newtemp(c);
 				putloc(c, tp0);
 				genBind(c, d.a, tp0);
-				if(n.s == "var")
+				if(n.s == "var" && c.scripteval == 0)
 					emitPatDyn(c, d.a);
 				continue;
 			}
@@ -4511,7 +4635,7 @@ gen(c: ref CC, n: ref Node)
 				genExpr(c, d.b);
 				infername(c, d.b, d.s);
 				storeName(c, d.s, 0);
-				if(n.s == "var")
+				if(n.s == "var" && c.scripteval == 0)
 					emitdynset(c, d.s);
 			}else if(n.s != "var"){
 				emitop(c, "undefined");
@@ -4523,7 +4647,8 @@ gen(c: ref CC, n: ref Node)
 		cp := addcp(c, fv);
 		emitop(c, "fclosure");
 		emit32(c, cp);
-		if(c.iseval != 0 && c.strict == 0 &&
+		if(c.iseval != 0 &&
+		   (c.strict == 0 || c.scripteval != 0) &&
 		   c.blockdepth == 0 && n.iv == 0){
 			tt := newtemp(c);
 			putloc(c, tt);
@@ -4551,8 +4676,20 @@ gen(c: ref CC, n: ref Node)
 				emitdynfunc(c, n.s);
 		}
 	NK_CLASSDECL =>
-		genExpr(c, n.a);
-		storeName(c, n.s, 0);
+		if(n.gl != 0){
+			genExpr(c, n.a);
+			tt := newtemp(c);
+			putloc(c, tt);
+			emitopatom(c, "get_var",
+				atomid(rc, "__glxset"));
+			pushstr(c, n.s);
+			getloc(c, tt);
+			emitop(c, "call2");
+			emitop(c, "drop");
+		}else{
+			genExpr(c, n.a);
+			storeName(c, n.s, 0);
+		}
 	NK_IF =>
 		cptreset(c);
 		genExpr(c, n.a);
@@ -7430,7 +7567,11 @@ compile(r: ref JsRead->R, src: string, mode: int,
 		return (nil, verr);
 	c := ccnew(nil);
 	c.strict = st;
-	c.direct = mode;
+	c.direct = 0;
+	if(mode == 1)
+		c.direct = 1;
+	if(mode == 2)
+		c.scripteval = 1;
 	c.iseval = 1;
 	if((evallow & 16r200) != 0)
 		c.allowargs = 1;
@@ -7439,8 +7580,12 @@ compile(r: ref JsRead->R, src: string, mode: int,
 		annexPrepare(prog);
 		forceRename = 0;
 	}
+	if(c.scripteval != 0)
+		scriptMark(prog);
 	blockRename(prog);
 	collectDecls(c, prog);
+	if(c.scripteval != 0)
+		emitScriptPrelude(c, prog);
 	if(st == 0){
 		# global function bindings are all-or-nothing: fail before
 		# defining any of them if one is not configurable
@@ -7454,7 +7599,7 @@ compile(r: ref JsRead->R, src: string, mode: int,
 			emitop(c, "drop");
 		}
 	}
-	if(st == 0){
+	if(st == 0 || c.scripteval != 0){
 		for(vi := 0; vi < c.nvar; vi++){
 			vn := c.vars[vi];
 			if(islex(c, vn) || genhidden(vn) != 0 ||
