@@ -1,34 +1,32 @@
 #!/bin/sh
-# Build the QuickJS front end and the Limbo bytecode reader.
+# Build the standalone jsvm Limbo modules.
 #
-#	build.sh		qjsbc, qjsfix, jsmeta.dis, jsdump.dis
+#	build.sh		jsmeta, jsread, jscomp, jsdump, jsbc, jsvm
 #
-# The oracle tools are separate, because they need extra defines:
-#	qjsrd	-DDUMP_READ_OBJECT	qjsrd.c
-#	qjstab	-DDUMP_BYTECODE		qjstab.c	(opcode table)
-#	qjsdis	-DDUMP_BYTECODE		qjsbc.c		(reference disassembly)
+# Environment:
+#   LIMBO   Inferno/Purgatorio limbo compiler (default: limbo in PATH)
+#   MODULE  module include directory (default: module beside LIMBO)
+#   DEST    output directory for .dis modules (default: ${TMPDIR:-/tmp}/jsvm/dis)
 set -e
 cd "$(dirname "$0")"
 
-Q=${QUICKJS:-/home/scott/Repo/quickjs-2025-09-13}
-LIMBO=${LIMBO:-/home/scott/Repo/limbo-caldav/.ref/infernode-bin/limbo}
-MODULE=${MODULE:-/home/scott/Repo/limbo-caldav/.ref/infernode-bin/module}
-DEST=${DEST:-/tmp/opencode/infernode-run/dis}
+LIMBO=${LIMBO:-limbo}
+case "$LIMBO" in
+/*) ;;
+*) LIMBO=$(command -v "$LIMBO" 2>/dev/null || true) ;;
+esac
+if [ -z "$LIMBO" ] || [ ! -x "$LIMBO" ]; then
+	echo "build.sh: set LIMBO to the Inferno/Purgatorio limbo compiler" >&2
+	exit 1
+fi
+MODULE=${MODULE:-"$(dirname "$LIMBO")/module"}
+if [ ! -d "$MODULE" ]; then
+	echo "build.sh: set MODULE to the Inferno/Purgatorio module directory" >&2
+	exit 1
+fi
+DEST=${DEST:-"${TMPDIR:-/tmp}/jsvm/dis"}
+mkdir -p "$DEST"
 
-CC=${CC:-gcc}
-CFLAGS="-O1 -DCONFIG_VERSION=\"2025-09-13\" -I$Q"
-LIBS="$Q/quickjs.c $Q/cutils.c $Q/libregexp.c $Q/libunicode.c $Q/dtoa.c -lm -lpthread"
-
-$CC $CFLAGS -o qjsbc qjsbc.c $LIBS
-$CC $CFLAGS -o qjsfix qjsfix.c $LIBS
-
-# the opcode table comes from QuickJS's own description table
-# (qjstab includes quickjs.c, so it links only the support files)
-$CC $CFLAGS -DDUMP_BYTECODE=1 -o qjstab qjstab.c \
-	$Q/cutils.c $Q/libregexp.c $Q/libunicode.c $Q/dtoa.c -lm -lpthread
-./qjstab > ops.txt
-
-python3 genmeta.py jsmeta.b
 $LIMBO -I "$MODULE" -I . -o "$DEST/jsmeta.dis" jsmeta.b
 $LIMBO -I "$MODULE" -I . -o "$DEST/jsread.dis" jsread.b
 $LIMBO -I "$MODULE" -I . -o "$DEST/jscomp.dis" jscomp.b
@@ -47,4 +45,4 @@ elif [ -d "$RUN/lib" ] && [ ! -f "$RUN/lib/tzdata" ]; then
 	echo "build.sh: no /usr/share/zoneinfo; named time zones will fall back to UTC"
 fi
 
-echo "built qjsbc qjsfix and $DEST/{jsmeta,jsread,jscomp,jsdump,jsvm}.dis"
+echo "built $DEST/{jsmeta,jsread,jscomp,jsdump,jsbc,jsvm}.dis"

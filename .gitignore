@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+*.pyo
+qjsbc
+qjsfix
+qjstab
+*.bc
+*.out

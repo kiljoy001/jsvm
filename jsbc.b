@@ -82,8 +82,6 @@ init(nil: ref Draw->Context, argv: list of string)
 			ismod = 1;
 		argv = tl argv;
 	}
-	if(ismod != 0)
-		die("module compilation is not implemented yet");
 	(data, err) := readfile(inpath);
 	if(err != "")
 		die(inpath + ": " + err);
@@ -96,15 +94,26 @@ init(nil: ref Draw->Context, argv: list of string)
 	rr.objs = array[0] of ref JsRead->Obj;
 	rr.nobj = 0;
 	rr.bad = "";
-	(f, cerr) := jc->compile(rr, src, 2, nil);
-	if(cerr != ""){
-		if(len cerr < 12 || cerr[0:12] != "SyntaxError:")
-			cerr = "SyntaxError: " + cerr;
-		die(cerr);
-	}
 	root: JsRead->V;
-	root.tag = JsRead->VFUNC;
-	root.f = f;
+	if(ismod != 0){
+		(m, cerr) := jc->compilemodule(rr, src, inpath);
+		if(cerr != ""){
+			if(len cerr < 12 || cerr[0:12] != "SyntaxError:")
+				cerr = "SyntaxError: " + cerr;
+			die(cerr);
+		}
+		root.tag = JsRead->VMOD;
+		root.m = m;
+	}else{
+		(f, cerr) := jc->compile(rr, src, 2, nil);
+		if(cerr != ""){
+			if(len cerr < 12 || cerr[0:12] != "SyntaxError:")
+				cerr = "SyntaxError: " + cerr;
+			die(cerr);
+		}
+		root.tag = JsRead->VFUNC;
+		root.f = f;
+	}
 	blob := jsread->write(rr, root);
 	werr := writefile(outpath, blob);
 	if(werr != "")

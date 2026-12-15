@@ -137,6 +137,7 @@ Func: adt {
 	nprop:	int;
 	rr:	ref R;		# atom/object table this code was decoded from
 	evalcap: int;		# captured dynamic eval caller frame id
+	sitegen: int;		# template cache parse-unit identity
 	wid:	int;		# weak collection key identity
 };
 

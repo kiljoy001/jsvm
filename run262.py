@@ -5,6 +5,10 @@ run262 - run test262 through qjsbc + jsvm.
     run262.py [test262-root] [--full] [--dirs a,b] [--limit N]
               [--jobs N] [--timeout S] [--verbose] [--slow S] [--json PATH]
 
+Environment: TEST262_ROOT or the first argument, JSVM_EMU_ROOT (an Inferno
+root containing emu, dis/sh.dis and the jsvm modules), JSVM_WORK for scratch
+files, and QJSBC to use a QuickJS-based compiler instead of jsvm's jsbc.dis.
+
 Each test read its frontmatter, gets `harness/assert.js` plus the
 requested `harness/` includes, is compiled with qjsbc, and is run under
 jsvm in emu.
@@ -31,6 +35,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -38,12 +43,84 @@ import threading
 import time
 from collections import Counter
 
-ROOT = "/home/scott/Repo/test262"
-EMU_ROOT = "/tmp/opencode/infernode-run"
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.environ.get("TEST262_ROOT") or os.path.normpath(
+    os.path.join(HERE, "..", "test262"))
+EMU_ROOT = os.environ.get("JSVM_EMU_ROOT", "/tmp/opencode/infernode-run")
 EMU = EMU_ROOT + "/emu"
-JS = "/home/scott/Repo/harvey-wasm/wasm/dom/js"
-QJSBC = os.environ.get("QJSBC", JS + "/qjsbc")
-WORK = "/tmp/opencode"
+QJSBC = os.environ.get("QJSBC", "")
+WORK = os.environ.get("JSVM_WORK", "/tmp/opencode")
+_wrcounter = 0
+_wrlock = threading.Lock()
+
+
+def _map_emu_path(path, scratch):
+    ap = os.path.abspath(path)
+    root = os.path.abspath(EMU_ROOT)
+    if ap.startswith(root + os.sep):
+        return "/" + ap[len(root) + 1:], False, None
+    base = os.path.basename(ap)
+    d = os.path.join(scratch, "in")
+    os.makedirs(d, exist_ok=True)
+    dst = os.path.join(d, base)
+    shutil.copyfile(ap, dst)
+    return "/" + os.path.relpath(dst, root), True, dst
+
+
+def compile_jsbc(js_path, bc_path, is_module, timeout):
+    """Compile a source file with the in-tree Limbo compiler.
+
+    Returns (returncode, stdout, stderr) like subprocess.run.
+    """
+    if QJSBC:
+        cmd = [QJSBC, js_path, bc_path]
+        if is_module:
+            cmd.append("-m")
+        return subprocess.run(cmd, capture_output=True, text=True,
+                              timeout=timeout)
+    global _wrcounter
+    with _wrlock:
+        _wrcounter += 1
+        ctr = _wrcounter
+    scratch = os.path.join(EMU_ROOT, "tmp", "wr.%d.%d" % (os.getpid(), ctr))
+    os.makedirs(scratch, exist_ok=True)
+    try:
+        gin, _, _f = _map_emu_path(js_path, scratch)
+        ap = os.path.abspath(bc_path)
+        root = os.path.abspath(EMU_ROOT)
+        if ap.startswith(root + os.sep):
+            gout = "/" + ap[len(root) + 1:]
+            external = False
+        else:
+            gout = "/" + os.path.relpath(
+                os.path.join(scratch, "out.bc"), root)
+            external = True
+        runargs = "/dis/jsbc.dis %s %s" % (gin, gout)
+        if is_module:
+            runargs += " -m"
+        emu = os.path.join(EMU_ROOT, "emu")
+        cr = subprocess.run(
+            [emu, "-r", EMU_ROOT, "/dis/sh.dis", "-c", runargs],
+            capture_output=True, text=True, timeout=timeout)
+        allout = (cr.stdout or "") + "\n" + (cr.stderr or "")
+        ok = "bytes of bytecode" in allout
+        outfile = os.path.join(EMU_ROOT, gout.lstrip("/"))
+        if external and os.path.exists(outfile):
+            shutil.copyfile(outfile, bc_path)
+        if ok:
+            lines = [ln for ln in allout.splitlines()
+                     if ln.strip() and not ln.startswith("fs: fsqid:")]
+            return subprocess.CompletedProcess(
+                cr.args, 0, "\n".join(lines) + "\n", "")
+        lines = [ln for ln in allout.splitlines()
+                 if ln.strip() and not ln.startswith("fs: fsqid:")]
+        return subprocess.CompletedProcess(
+            cr.args, 1, "", "\n".join(lines) + "\n")
+    finally:
+        try:
+            shutil.rmtree(scratch)
+        except Exception:
+            pass
 
 CORE_DIRS = [
     "test/language/literals",
@@ -155,7 +232,8 @@ def module_bundle(path, opts):
     with _modlock:
         if d in _moddone:
             return _moddone[d]
-        h = hashlib.sha1((d + str(os.path.getmtime(QJSBC)) +
+        stamp = QJSBC or os.path.join(EMU_ROOT, "dis", "jscomp.dis")
+        h = hashlib.sha1((d + str(os.path.getmtime(stamp)) +
                           str(os.path.getmtime(__file__))).encode()).hexdigest()[:12]
         out = os.path.join(EMU_ROOT, "mods", h)
         try:
@@ -202,9 +280,8 @@ def module_bundle(path, opts):
                     except Exception:
                         cs = src
                 try:
-                    cr = subprocess.run([QJSBC, cs, dst, "-m"],
-                                        capture_output=True, text=True,
-                                        timeout=opts["compile_timeout"])
+                    cr = compile_jsbc(cs, dst, True,
+                                      opts["compile_timeout"])
                     ep = dst + ".err"
                     if cr.returncode != 0:
                         with open(ep, "w", encoding="utf-8") as ef:
@@ -342,9 +419,7 @@ def run_one(path, opts):
         dst = os.path.join(EMU_ROOT, "mods", modh,
                            os.path.basename(path) + ".bc")
         try:
-            cr = subprocess.run([QJSBC, js, dst, "-m"],
-                                capture_output=True, text=True,
-                                timeout=opts["compile_timeout"])
+            cr = compile_jsbc(js, dst, True, opts["compile_timeout"])
             ep = dst + ".err"
             if cr.returncode != 0:
                 with open(ep, "w", encoding="utf-8") as ef:
@@ -354,12 +429,8 @@ def run_one(path, opts):
         except Exception:
             pass
 
-    cmd = [QJSBC, js, bc]
-    if is_module:
-        cmd.append("-m")
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True,
-                           timeout=opts["compile_timeout"])
+        r = compile_jsbc(js, bc, is_module, opts["compile_timeout"])
     except subprocess.TimeoutExpired:
         return ("error", "compiler timeout", time.time() - t0, rel)
     except Exception as e:
@@ -494,8 +565,10 @@ def main():
             json_path = args[i]
         i += 1
 
-    if not os.path.exists(QJSBC):
+    if QJSBC and not os.path.exists(QJSBC):
         sys.exit("missing qjsbc; run ./build.sh")
+    if not QJSBC and not os.path.exists(EMU_ROOT + "/dis/jsbc.dis"):
+        sys.exit("missing jsbc.dis; run ./build.sh")
     if not os.path.exists(EMU_ROOT + "/dis/jsvm.dis"):
         sys.exit("missing jsvm.dis; run ./build.sh")
 

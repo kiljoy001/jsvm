@@ -34,6 +34,10 @@ TDATE:		con 17;
 TOBJVALUE:	con 18;
 TREF:		con 19;
 
+# unique parse-unit identity handed to template cache keys
+readgenctr: int;
+curreadgen: int;
+
 # value tags in the reader
 
 loadmeta(): int
@@ -244,7 +248,14 @@ getfunc(r: ref R): ref Func
 	f := ref Func;
 	f.rr = r;
 	f.evalcap = 0;
-	f.flags = u16(r) | (1 << 15);
+	f.sitegen = curreadgen;
+	f.props = array[0] of Prop;
+	f.nprop = 0;
+	f.flags = u16(r);
+	if((f.flags & (1 << 13)) != 0)
+		f.flags = f.flags & ~(1 << 13);
+	else
+		f.flags = f.flags | (1 << 15);
 	f.jsmode = u8(r);
 	f.name = getatom(r);
 	f.nargs = leb(r);
@@ -292,6 +303,20 @@ getfunc(r: ref R): ref Func
 	f.cp = array[f.ncpool] of V;
 	for(i = 0; i < f.ncpool; i++)
 		f.cp[i] = getval(r);
+	if((f.flags & (1 << 14)) != 0){
+		np0 := leb(r);
+		if(np0 < 0 || np0 > 4096){
+			fail(r, "bad prop count");
+			return f;
+		}
+		f.props = array[np0] of Prop;
+		for(i = 0; i < np0; i++){
+			nm0 := getatom(r);
+			pv0 := getval(r);
+			f.props[i] = Prop(nm0, pv0, 0);
+		}
+		f.nprop = np0;
+	}
 	return f;
 }
 
@@ -819,19 +844,49 @@ wb_collectfunc(r: ref R, f: ref Func)
 		wb_ensureatom(r, f.closures[i].name);
 	for(i = 0; i < len f.cp; i++)
 		wb_collectval(r, f.cp[i]);
+	for(pci := 0; pci < len f.props; pci++){
+		wb_ensureatom(r, f.props[pci].name);
+		wb_collectval(r, f.props[pci].val);
+	}
 }
 
 wb_collectval(r: ref R, v: V)
 {
+	i: int;
 	if(v.tag == VFUNC)
 		wb_collectfunc(r, v.f);
-	else if(v.tag == VOBJ && v.o != nil)
-		for(i := 0; i < len v.o.props; i++)
-			wb_collectval(r, v.o.props[i].val);
+	else if(v.tag == VMOD && v.m != nil){
+		m := v.m;
+		wb_ensureatom(r, m.name);
+		for(i = 0; i < len m.reqs; i++){
+			wb_ensureatom(r, m.reqs[i].name);
+			wb_collectval(r, m.reqs[i].val);
+		}
+		for(i = 0; i < m.nexport; i++){
+			ex := m.exports[i];
+			wb_ensureatom(r, ex.name);
+			if(ex.kind != 0)
+				wb_ensureatom(r, ex.local);
+		}
+		for(i = 0; i < m.nimport; i++)
+			wb_ensureatom(r, m.imports[i].name);
+		if(m.func != nil)
+			wb_collectfunc(r, m.func);
+	}else if(v.tag == VOBJ && v.o != nil){
+		o := v.o;
+		for(i = 0; i < len o.props; i++){
+			wb_ensureatom(r, o.props[i].name);
+			wb_collectval(r, o.props[i].val);
+		}
+		for(i = 0; i < len o.elems; i++)
+			wb_collectval(r, o.elems[i]);
+	}
 }
 
 wb_val(r: ref R, v: V)
 {
+	i: int;
+	raw, bv, dv, uv: V;
 	case v.tag {
 	VUNDEF =>
 		wb_u8(TUNDEF);
@@ -859,14 +914,131 @@ wb_val(r: ref R, v: V)
 	VFUNC =>
 		wb_u8(TFUNC);
 		wb_func(r, v.f);
+	VOBJ =>
+		if(v.o == nil)
+			wb_u8(TUNDEF);
+		else if(v.o.cls == 1 || v.o.cls == 2){
+			if(v.o.cls == 1)
+				wb_u8(TARRAY);
+			else
+				wb_u8(TTEMPLATE);
+			wb_leb(big v.o.nelem);
+			for(i = 0; i < v.o.nelem; i++)
+				wb_val(r, v.o.elems[i]);
+			if(v.o.cls == 2){
+				raw.tag = VUNDEF;
+				for(i = 0; i < v.o.nprop; i++)
+					if(v.o.props[i].name == "raw")
+						raw = v.o.props[i].val;
+				wb_val(r, raw);
+			}
+		}else if(v.o.cls == 3 || v.o.cls == 5){
+			if(v.o.cls == 3)
+				wb_u8(TBUFFER);
+			else
+				wb_u8(TSAB);
+			n := 0;
+			if(v.o.buf != nil)
+				n = len v.o.buf.bytes;
+			wb_leb(big n);
+			for(i = 0; i < n; i++)
+				wb_u8(int v.o.buf.bytes[i]);
+		}else if(v.o.cls == 4){
+			wb_u8(TTYPED);
+			wb_u8(v.o.etype);
+			wb_leb(big v.o.nelem);
+			wb_leb(big v.o.off);
+			bv.tag = VUNDEF;
+			if(v.o.buf != nil){
+				bo := ref Obj;
+				bo.cls = 3;
+				bo.buf = v.o.buf;
+				bv.tag = VOBJ;
+				bv.o = bo;
+			}
+			wb_val(r, bv);
+		}else if(v.o.cls == 6){
+			wb_u8(TDATE);
+			dv.tag = VREAL;
+			dv.r = v.o.dval;
+			wb_val(r, dv);
+		}else{
+			wb_u8(TOBJECT);
+			wb_leb(big v.o.nprop);
+			for(i = 0; i < v.o.nprop; i++){
+				wb_atom(wb_ensureatom(r,
+					v.o.props[i].name));
+				wb_val(r, v.o.props[i].val);
+			}
+		}
+	VMOD =>
+		wb_u8(TMODULE);
+		wb_mod(r, v.m);
 	* =>
 		wb_u8(TUNDEF);
 	}
 }
 
+wb_mod(r: ref R, m: ref Mod)
+{
+	i: int;
+	uv, fv: V;
+	if(m == nil){
+		wb_atom(wb_ensureatom(r, ""));
+		wb_leb(big 0);
+		wb_leb(big 0);
+		wb_leb(big 0);
+		wb_leb(big 0);
+		wb_u8(0);
+		uv.tag = VUNDEF;
+		wb_val(r, uv);
+		return;
+	}
+	wb_atom(wb_ensureatom(r, m.name));
+	wb_leb(big len m.reqs);
+	for(i = 0; i < len m.reqs; i++){
+		wb_atom(wb_ensureatom(r, m.reqs[i].name));
+		wb_val(r, m.reqs[i].val);
+	}
+	wb_leb(big m.nexport);
+	for(i = 0; i < m.nexport; i++){
+		ex := m.exports[i];
+		if(ex.kind == 0){
+			wb_u8(0);
+			wb_leb(big ex.vidx);
+			wb_atom(wb_ensureatom(r, ex.name));
+		}else{
+			wb_u8(1);
+			wb_leb(big ex.req);
+			wb_atom(wb_ensureatom(r, ex.local));
+			wb_atom(wb_ensureatom(r, ex.name));
+		}
+	}
+	wb_leb(big m.nstar);
+	for(i = 0; i < m.nstar; i++)
+		wb_leb(big m.stars[i]);
+	wb_leb(big m.nimport);
+	for(i = 0; i < m.nimport; i++){
+		im := m.imports[i];
+		wb_leb(big im.vidx);
+		wb_u8(im.isstar & 255);
+		wb_u8(im.isdefer & 255);
+		wb_u8(im.issource & 255);
+		wb_atom(wb_ensureatom(r, im.name));
+		wb_leb(big im.req);
+	}
+	wb_u8(m.tla & 255);
+	fv.tag = VUNDEF;
+	if(m.func != nil){
+		fv.tag = VFUNC;
+		fv.f = m.func;
+	}
+	wb_val(r, fv);
+}
+
 wb_func(r: ref R, f: ref Func)
 {
-	flags := f.flags;
+	flags := f.flags | (1 << 14) | (1 << 13);
 	if(f.source != "")
 		flags = flags | (1 << 10);
 	wb_u16(flags & 16rFFFF);
@@ -903,6 +1075,13 @@ wb_func(r: ref R, f: ref Func)
 	}
 	for(i = 0; i < len f.cp; i++)
 		wb_val(r, f.cp[i]);
+	if((flags & (1 << 14)) != 0){
+		wb_leb(big len f.props);
+		for(i = 0; i < len f.props; i++){
+			wb_atom(wb_ensureatom(r, f.props[i].name));
+			wb_val(r, f.props[i].val);
+		}
+	}
 }
 
 write(r: ref R, root: V): array of byte
@@ -921,6 +1100,8 @@ write(r: ref R, root: V): array of byte
 
 read(data: array of byte): (ref R, string)
 {
+	readgenctr++;
+	curreadgen = readgenctr;
 	r := ref R;
 	r.d = data;
 	r.p = 0;

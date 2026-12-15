@@ -196,7 +196,7 @@ N_DV_GETB8, N_DV_SETB8, N_DV_GETB16, N_DV_SETB16, N_DV_GETB32, N_DV_SETB32,
 N_DV_GETB64, N_DV_SETB64, N_DV_GETF16, N_DV_SETF16,
 N_DV_GETBI64, N_DV_SETBI64, N_DV_GETBU64, N_DV_SETBU64,
 N_DV_GETBUFV, N_DV_GETBYTELENV, N_DV_GETBYTEOFFV,
-N_DIRECTEVAL, N_DYNGET, N_DYNSET, N_DYNDEF, N_DYNGFN, N_FUNC_HASINSTANCE,
+N_DIRECTEVAL, N_DYNGET, N_DYNSET, N_DYNREF, N_DYNDEF, N_DYNGFN, N_FUNC_HASINSTANCE,
 N_PATREST, N_DYNVAR, N_DYNTYPEOF, N_GFNCHK, N_ITER_DISPOSE,
 N_HTMLDDA,
 N_PROPCOUNT, N_OBJ_DEFGETTER, N_OBJ_DEFSETTER, N_OBJ_LOOKGETTER,
@@ -234,7 +234,8 @@ N_USING_NEW, N_USING_ADD, N_USING_DISPOSE, N_USING_DISPOSE_ERR,
 N_USING_STEP, N_USING_STEPERR,
 N_AGENT_START, N_AGENT_BROADCAST, N_AGENT_RECEIVE, N_AGENT_REPORT,
 N_AGENT_GETREPORT, N_AGENT_LEAVING, N_AGENT_SLEEP, N_AGENT_MONOTONIC,
-N_SHADOW_CTOR, N_SHADOW_EVALUATE, N_SHADOW_IMPORTVALUE: con iota;
+N_SHADOW_CTOR, N_SHADOW_EVALUATE, N_SHADOW_IMPORTVALUE,
+N_DIRECTEVALA, N_CTORAPPLY, N_ISEVAL: con iota;
 
 # Temporal instance classes (Obj.cls for OK_PLAIN instances)
 TD_NONE, TD_PDATE, TD_PTIME, TD_DATETIME, TD_DURATION, TD_INSTANT,
@@ -401,6 +402,15 @@ Realm: adt {
 	adsproto: ref JsRead->Obj;
 };
 
+TmplEnt: adt {
+	gen:	int;
+	realm:	ref Realm;
+	site:	int;
+	val:	JsRead->V;
+};
+
+tmplents: list of ref TmplEnt;
+
 ECtx: adt {
 	realm:		ref Realm;
 	curg:		ref G;
@@ -464,6 +474,7 @@ curstrict: int;
 setok: int;
 defok: int;
 uninitv: ref JsRead->Obj;
+tdzobj: ref JsRead->Obj;
 symdispose: JsRead->V;
 symadispose: JsRead->V;
 dsproto: ref JsRead->Obj;
@@ -526,7 +537,7 @@ modroot: array of int;
 modstack: list of int;
 modmods: array of ref JsRead->Mod;
 modn: int;
-metaspec: array of string;
+metaspec: array of ref JsRead->R;
 metaval: array of JsRead->V;
 metan: int;
 syntspec: array of string;
@@ -4054,7 +4065,8 @@ mkcombfn(id: int, S: ref JsRead->Obj, idx: int): JsRead->V
 # TDZ sentinel test
 isuninit(v: JsRead->V): int
 {
-	return v.tag == JsRead->VOBJ && v.o == uninitv;
+	return v.tag == JsRead->VOBJ &&
+		(v.o == uninitv || (tdzobj != nil && v.o == tdzobj));
 }
 
 # fresh `this` for a super() call: prototype comes from new.target
@@ -25471,6 +25483,7 @@ atomcache: array of string;
 atomowner: array of ref JsRead->R;
 gcaslot: array of int;
 gcagen: array of int;
+gcaowner: array of ref JsRead->R;
 gggen: int;
 rxpbytes: array of byte;	# /lib/regexprops contents
 rxpsz: int;
@@ -39283,7 +39296,7 @@ dynslotget(fr: ref Frame, idx: int): JsRead->V
 
 dynslotconst(fr: ref Frame, idx: int): int
 {
-	if(fr == nil || fr.f == nil || fisqjs(fr.f) == 0)
+	if(fr == nil || fr.f == nil)
 		return 0;
 	if(idx < fr.f.nargs)
 		return 0;
@@ -39294,7 +39307,7 @@ dynslotconst(fr: ref Frame, idx: int): int
 
 dynslotimmutable(fr: ref Frame, idx: int): int
 {
-	if(fr == nil || fr.f == nil || fisqjs(fr.f) == 0)
+	if(fr == nil || fr.f == nil)
 		return 0;
 	if(idx < fr.f.nargs)
 		return 0;
@@ -39376,7 +39389,8 @@ dynwithobj1(fr: ref Frame, name: string): JsRead->V
 			continue;
 		ns := floccount(f.f);
 		for(i := ns - 1; i >= 0; i--){
-			if(flocname(f.f, i) != "<with>")
+			wnm0 := flocname(f.f, i);
+			if(len wnm0 < 7 || wnm0[0:5] != "<with")
 				continue;
 			wv := locget(f, i);
 			if(hasprop(wv, name, 0) != 0 &&
@@ -39410,6 +39424,27 @@ dynfind(fr: ref Frame, name: string): int
 	if(fr == nil)
 		return -1;
 	f := fr.f;
+	for(ai := fr.nevalalias - 1; ai >= 0; ai--){
+		if(fr.evalorig == nil || ai >= len fr.evalorig ||
+		   fr.evalorig[ai] != name)
+			continue;
+		hn := fr.evalhid[ai];
+		aslot := -1;
+		ns2 := floccount(f);
+		for(aj := 0; aj < ns2; aj++){
+			if(aj < len f.locals &&
+			   (f.locals[aj].flags & 16r80) != 0)
+				continue;
+			if(flocname(f, aj) == hn){
+				if(fisqjs(f) != 0)
+					aslot = f.nargs + aj;
+				else
+					aslot = aj;
+			}
+		}
+		if(aslot >= 0)
+			return aslot;
+	}
 	i: int;
 	for(i = 0; i < f.nargs && i < len f.locals; i++)
 		if(f.locals[i].name == name)
@@ -39419,7 +39454,7 @@ dynfind(fr: ref Frame, name: string): int
 	best := -1;
 	ns := floccount(f);
 	for(i = 0; i < ns; i++){
-		if(i < len f.locals && (f.locals[i].flags & 16r100) != 0)
+		if(i < len f.locals && (f.locals[i].flags & 16r80) != 0)
 			continue;
 		if(evalargscope != 0 || evalrootscope != 0){
 			vis := 0;
@@ -40146,8 +40181,174 @@ wmaphashrebuild(o: ref JsRead->Obj)
 	o.hvals = hv;
 }
 
+mktmplobj(argv: array of JsRead->V): JsRead->V
+{
+	srct := argat(argv, 0);
+	rawt := argat(argv, 1);
+	site10 := 0;
+	if(argv != nil && len argv >= 3)
+		site10 = tointarg(argv[2], 0);
+	rlm10 := cur_realm;
+	if(rlm10 == nil)
+		rlm10 = mainrealm;
+	cgen10 := 0;
+	if(curfr != nil && curfr.f != nil)
+		cgen10 = curfr.f.sitegen;
+	for(le := tmplents; le != nil; le = tl le){
+		te := hd le;
+		if(te.site == site10 && te.gen == cgen10 &&
+		   te.realm == rlm10)
+			return te.val;
+	}
+	n10 := 0;
+	srcO: ref JsRead->Obj = nil;
+	if(srct.tag == JsRead->VOBJ &&
+	   srct.o.nkind == OK_LIST){
+		srcO = srct.o;
+		n10 = srcO.nelem;
+	}
+	rawO: ref JsRead->Obj = nil;
+	if(rawt.tag == JsRead->VOBJ &&
+	   rawt.o.nkind == OK_LIST)
+		rawO = rawt.o;
+	raw := ref JsRead->Obj;
+	raw.nkind = OK_LIST;
+	raw.elems = array[n10] of JsRead->V;
+	raw.nelem = n10;
+	if(arrproto != nil)
+		raw.proto = arrproto;
+	tpl := ref JsRead->Obj;
+	tpl.nkind = OK_LIST;
+	tpl.elems = array[n10] of JsRead->V;
+	tpl.nelem = n10;
+	if(arrproto != nil)
+		tpl.proto = arrproto;
+	for(i := 0; i < n10; i++){
+		cv := mkundef();
+		if(srcO != nil && i < len srcO.elems)
+			cv = srcO.elems[i];
+		rv10 := mkstr("");
+		if(rawO != nil && i < len rawO.elems)
+			rv10 = rawO.elems[i];
+		raw.elems[i] = rv10;
+		tpl.elems[i] = cv;
+		ek := elemkey(i);
+		setplain(raw, ek, rv10);
+		pfset(raw, ek, P_NONWRITE | P_NONCONF, 1);
+		setplain(tpl, ek, cv);
+		pfset(tpl, ek, P_NONWRITE | P_NONCONF, 1);
+	}
+	setplain(raw, "@@length", mkint(n10));
+	pfset(raw, "@@length",
+		P_NONENUM | P_NONWRITE | P_NONCONF, 1);
+	setplain(tpl, "@@length", mkint(n10));
+	pfset(tpl, "@@length",
+		P_NONENUM | P_NONWRITE | P_NONCONF, 1);
+	raw.frozen = 1;
+	tpl.frozen = 1;
+	setplain(tpl, "raw", mkobj(raw));
+	pfset(tpl, "raw",
+		P_NONENUM | P_NONWRITE | P_NONCONF, 1);
+	tv10 := mkobj(tpl);
+	ne10 := ref TmplEnt;
+	ne10.gen = cgen10;
+	ne10.realm = rlm10;
+	ne10.site = site10;
+	ne10.val = tv10;
+	tmplents = ne10 :: tmplents;
+	return tv10;
+}
+
+eval_native(g: ref G, rr: ref JsRead->R, id: int, recv: JsRead->V,
+            argv: array of JsRead->V): JsRead->V
+{
+	if(argv == nil || len argv < 1)
+		return mkundef();
+	if(argv[0].tag != JsRead->VSTR)
+		return argv[0];
+	mode := 0;
+	if(id == N_DIRECTEVAL || id == N_DIRECTEVALA)
+		mode = 1;
+	oldorig: array of string = nil;
+	oldhid: array of string = nil;
+	oldna := 0;
+	saved := 0;
+	cfr: ref Frame = nil;
+	if(id == N_DIRECTEVALA && curfr != nil){
+		cfr = curfr;
+		na := 0;
+		base := len argv;
+		if(len argv >= 2 &&
+		   argv[len argv - 1].tag == JsRead->VINT){
+			v := tointarg(argv[len argv - 1], -1);
+			if(v >= 0 && len argv >= 2 * v + 2){
+				na = v;
+				base = len argv - 1 - 2 * na;
+			}
+		}
+		oldorig = cfr.evalorig;
+		oldhid = cfr.evalhid;
+		oldna = cfr.nevalalias;
+		saved = 1;
+		cfr.evalorig = array[na] of string;
+		cfr.evalhid = array[na] of string;
+		for(ai := 0; ai < na; ai++){
+			cfr.evalorig[ai] =
+				propekey(argv[base + 2 * ai]);
+			cfr.evalhid[ai] =
+				propekey(argv[base + 2 * ai + 1]);
+		}
+		cfr.nevalalias = na;
+	}
+	rv: JsRead->V;
+	{
+		rv = doeval(g, rr, argv[0].s, mode, recv);
+	} exception e {
+	"*" =>
+		if(saved != 0){
+			cfr.evalorig = oldorig;
+			cfr.evalhid = oldhid;
+			cfr.nevalalias = oldna;
+		}
+		raise e;
+	}
+	if(saved != 0){
+		cfr.evalorig = oldorig;
+		cfr.evalhid = oldhid;
+		cfr.nevalalias = oldna;
+	}
+	return rv;
+}
+
+ctorapply_native(g: ref G, rr: ref JsRead->R,
+                argv: array of JsRead->V): JsRead->V
+{
+	fv := argat(argv, 0);
+	ntv := argat(argv, 1);
+	av := argat(argv, 2);
+	args: array of JsRead->V = nil;
+	if(av.tag == JsRead->VOBJ && av.o.nkind == OK_LIST){
+		na := av.o.nelem;
+		args = array[na] of JsRead->V;
+		for(i := 0; i < na; i++)
+			args[i] = av.o.elems[i];
+	}
+	return constructvnt(g, rr, fv, mkundef(), args, ntv);
+}
+
 native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsRead->V): JsRead->V
 {
+	if(id == N_CTORAPPLY)
+		return ctorapply_native(g, rr, argv);
+	if(id == N_ISEVAL){
+		v := argat(argv, 0);
+		ok := 0;
+		if(v.tag == VNATIVE && v.b == N_EVAL){
+			if(cur_realm != nil && v.o == cur_realm.marker)
+				ok = 1;
+		}
+		return mkbool(ok);
+	}
 	if(id >= N_AGENT_START && id <= N_AGENT_MONOTONIC)
 		return agent_native(g, rr, id, argv);
 	if(id >= N_SHADOW_CTOR && id <= N_SHADOW_IMPORTVALUE)
@@ -45621,7 +45822,7 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(k == 3)
 			return callv(g, rr, bind, obj, nil);
 		if(k == 4)
-			return mkundef();
+			typethrow("private getter is undefined");
 		return bind;
 	}
 	if(id == N_PRIVSET){
@@ -45669,52 +45870,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 	if(id == N_BIGLIT){
 		return strbigv(strval(argat(argv, 0)));
 	}
-	if(id == N_TMPLOBJ){
-		srct := argat(argv, 0);
-		n10 := 0;
-		srcO: ref JsRead->Obj = nil;
-		if(srct.tag == JsRead->VOBJ &&
-		   srct.o.nkind == OK_LIST){
-			srcO = srct.o;
-			n10 = srcO.nelem;
-		}
-		raw := ref JsRead->Obj;
-		raw.nkind = OK_LIST;
-		raw.elems = array[n10] of JsRead->V;
-		raw.nelem = n10;
-		if(arrproto != nil)
-			raw.proto = arrproto;
-		tpl := ref JsRead->Obj;
-		tpl.nkind = OK_LIST;
-		tpl.elems = array[n10] of JsRead->V;
-		tpl.nelem = n10;
-		if(arrproto != nil)
-			tpl.proto = arrproto;
-		for(i := 0; i < n10; i++){
-			vs := mkstr("");
-			if(srcO != nil && i < len srcO.elems)
-				vs = srcO.elems[i];
-			raw.elems[i] = vs;
-			tpl.elems[i] = vs;
-			ek := elemkey(i);
-			setplain(raw, ek, vs);
-			pfset(raw, ek, P_NONWRITE | P_NONCONF, 1);
-			setplain(tpl, ek, vs);
-			pfset(tpl, ek, P_NONWRITE | P_NONCONF, 1);
-		}
-		setplain(raw, "@@length", mkint(n10));
-		pfset(raw, "@@length",
-			P_NONENUM | P_NONWRITE | P_NONCONF, 1);
-		setplain(tpl, "@@length", mkint(n10));
-		pfset(tpl, "@@length",
-			P_NONENUM | P_NONWRITE | P_NONCONF, 1);
-		raw.frozen = 1;
-		tpl.frozen = 1;
-		setplain(tpl, "raw", mkobj(raw));
-		pfset(tpl, "raw",
-			P_NONENUM | P_NONWRITE | P_NONCONF, 1);
-		return mkobj(tpl);
-	}
+	if(id == N_TMPLOBJ)
+		return mktmplobj(argv);
 	if(id == N_REG_INPUT_SET){
 		if(recv.tag != VNATIVE || recv.b != N_REGEX_CTOR ||
 		   cur_realm == nil || recv.o != cur_realm.marker)
@@ -46296,6 +46453,13 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(nv.tag != JsRead->VNULL && nv.tag != JsRead->VOBJ &&
 		   nv.tag != JsRead->VFUNC && nv.tag != VNATIVE)
 			return mkundef();
+		if(recv.tag == JsRead->VFUNC){
+			if(nv.tag == JsRead->VNULL)
+				setfprop(recv.f, "@@super", mknull());
+			else
+				setfprop(recv.f, "@@super", nv);
+			return mkundef();
+		}
 		if(recv.tag != JsRead->VOBJ)
 			return mkundef();
 		if(recv.o.nkind == OK_PROXY){
@@ -53317,17 +53481,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return mkbool(isarrayval(argv[0]));
 		return mkbool(0);
 	}
-	if(id == N_EVAL || id == N_DIRECTEVAL){
-		if(argv == nil || len argv < 1)
-			return mkundef();
-		if(argv[0].tag != JsRead->VSTR)
-			return argv[0];
-		mode := 0;
-		if(id == N_DIRECTEVAL)
-			mode = 1;
-		rv := doeval(g, rr, argv[0].s, mode, recv);
-		return rv;
-	}
+	if(id == N_EVAL || id == N_DIRECTEVAL || id == N_DIRECTEVALA)
+		return eval_native(g, rr, id, recv, argv);
 	if(id == N_PATREST){
 		v := argat(argv, 0);
 		st := 0;
@@ -53366,8 +53521,10 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 						lex0 = 1;
 				}
 			}
-			if(lex0 == 0)
-				return mkundef();
+			if(lex0 != 0)
+				errthrow(E_SYNTAX,
+					"redeclaration of " + nm);
+			return mkundef();
 		}else if(lk == 2)
 			return mkundef();
 		vf := dynvarframe(evalparent);
@@ -53387,7 +53544,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				setplain(vf.dynenv, nm, mkundef());
 			return mkundef();
 		}
-		if(scriptevalmode != 0){
+		if(scriptevalmode != 0 ||
+		   (curfr != nil && curfr.f == rootfunc)){
 			global_check_var(nm, 0);
 			global_def_var(nm);
 			return mkundef();
@@ -53470,6 +53628,26 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return glx.vals[lxi];
 		return mkundef();
 	}
+	if(id == N_DYNREF){
+		nm := "";
+		if(argv != nil && len argv >= 1)
+			nm = propekey(argv[0]);
+		base := dynbase();
+		(lk, lf, li) := dynlocate(base, nm);
+		if(lk == 1){
+			if(li < lf.f.nargs)
+				return mkref(nm, 2, li);
+			return mkref(nm, 1, li);
+		}
+		if(lk == 2){
+			rv := mkref(nm, 4, 0);
+			rv.o.cell = lf.dynenv;
+			return rv;
+		}
+		if(lk == 3 && lf == curfr)
+			return mkref(nm, 3, li);
+		return mkref(nm, 0, 0);
+	}
 	if(id == N_DYNGET){
 		nm := "";
 		if(argv != nil && len argv >= 1)
@@ -53518,7 +53696,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(curfr != nil && curfr.f != nil &&
 		   (curfr.f.jsmode & 1) != 0)
 			dstric = 1;
-		if(id == N_DYNGFN && scriptevalmode != 0){
+		if(id == N_DYNGFN &&
+		   (scriptevalmode != 0 ||
+		    (curfr != nil && curfr.f == rootfunc))){
 			global_def_func(nm, v);
 			return v;
 		}
@@ -58640,8 +58820,15 @@ global_check_var(nm: string, isfunc: int)
 
 global_def_var(nm: string)
 {
-	if(curgobj != nil && hasplain(curgobj, nm))
+	if(curgobj != nil){
+		if(!hasplain(curgobj, nm)){
+			setplain(curgobj, nm, mkundef());
+			pfset(curgobj, nm, P_NONCONF, 1);
+			if(find(curg, nm) < 0)
+				setg(curg, nm, mkundef());
+		}
 		return;
+	}
 	if(find(curg, nm) >= 0)
 		return;
 	setg(curg, nm, mkundef());
@@ -58650,12 +58837,17 @@ global_def_var(nm: string)
 global_def_func(nm: string, val: JsRead->V)
 {
 	setg(curg, nm, val);
-	if(curgobj != nil && hasplain(curgobj, nm)){
-		fl := pfget(curgobj, nm);
-		setplain(curgobj, nm, val);
-		if((fl & P_NONCONF) == 0){
-			pfset(curgobj, nm, P_NONENUM, 0);
-			pfset(curgobj, nm, P_NONWRITE, 0);
+	if(curgobj != nil){
+		if(hasplain(curgobj, nm)){
+			fl := pfget(curgobj, nm);
+			setplain(curgobj, nm, val);
+			if((fl & P_NONCONF) == 0){
+				pfset(curgobj, nm, P_NONENUM, 0);
+				pfset(curgobj, nm, P_NONWRITE, 0);
+				pfset(curgobj, nm, P_NONCONF, 1);
+			}
+		}else{
+			setplain(curgobj, nm, val);
 			pfset(curgobj, nm, P_NONCONF, 1);
 		}
 	}
@@ -58676,6 +58868,13 @@ gsetchk(g: ref G, name: string, v: JsRead->V)
 		return;
 	}
 	setg(g, name, v);
+	if(curgobj != nil && hasplain(curgobj, name)){
+		raw := getplain(curgobj, name);
+		if(!(raw.tag == JsRead->VOBJ &&
+		   raw.o.nkind == OK_ACCESSOR) &&
+		   (pfget(curgobj, name) & P_NONWRITE) == 0)
+			setplain(curgobj, name, v);
+	}
 }
 
 getg(g: ref G, name: string): JsRead->V
@@ -59123,6 +59322,9 @@ Frame: adt {
 	argo:	JsRead->V;
 	pinned:	int;
 	crealm:	ref Realm;
+	evalorig: array of string;
+	evalhid: array of string;
+	nevalalias: int;
 };
 
 curfr: ref Frame;
@@ -61754,6 +61956,9 @@ refset(g: ref G, fr: ref Frame, rv: JsRead->V, val: JsRead->V)
 					mkbool(1));
 		}else
 			gsetchk(g, nmr, val);
+	}else if(rv.o.refkind == 4){
+		if(rv.o.cell != nil)
+			setplain(rv.o.cell, rv.o.boxed, val);
 	}else if(rv.o.refkind == 3){
 		if(rv.o.off >= 0 && rv.o.off < len fr.f.closures &&
 		   (fr.f.closures[rv.o.off].flags & 4) != 0)
@@ -61803,6 +62008,8 @@ refget(g: ref G, fr: ref Frame, rv: JsRead->V): JsRead->V
 			return gobj_get(nmr);
 		errthrow(E_REF, nmr + " is not defined");
 	}
+	if(rv.o.refkind == 4)
+		return getplain(rv.o.cell, rv.o.boxed);
 	if(rv.o.refkind == 3){
 		rvv := vrefget(fr, rv.o.off);
 		if(isuninit(rvv))
@@ -67168,6 +67375,14 @@ ctorcall(g: ref G, rr: ref JsRead->R, fv: JsRead->V, recv: JsRead->V,
 		newtargetv = oldnt;
 		constructing = oldct;
 		natctor = oldnc;
+		if(fv.tag == JsRead->VFUNC && isobjv(rv) == 0){
+			for(pi0 := 0; pi0 < fv.f.nprop; pi0++)
+				if(fv.f.props[pi0].name == "@@derived" &&
+				   fv.f.props[pi0].val.tag ==
+				   JsRead->VBOOL &&
+				   fv.f.props[pi0].val.b != 0)
+					typethrow("derived constructor returned non-object");
+		}
 		return rv;
 	} exception e {
 	"*" =>
@@ -67909,7 +68124,8 @@ evalcapid(fr: ref Frame): int
 		if(fr.evalup == nil)
 			return 0;
 		fr = fr.evalup;
-	}else if(fr.evalup == nil)
+	}else if(fr.evalup == nil &&
+	   (fr.f.flags & (1 << 12)) == 0)
 		return 0;
 	if(fr == nil)
 		return 0;
@@ -67953,6 +68169,7 @@ clonefunc(f: ref JsRead->Func): ref JsRead->Func
 	nf.source = f.source;
 	nf.rr = f.rr;
 	nf.evalcap = f.evalcap;
+	nf.sitegen = f.sitegen;
 	fsetrealm(nf, cur_realm);
 	nf.nprop = f.nprop;
 	if(f.nprop > 0){
@@ -68431,7 +68648,7 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			if(glx != nil && glx.n > 0)
 				lxi = find(glx, nmv);
 			if(lxi >= 0){
-				if(isuninit(glx.vals[lxi]))
+				if(nmv != "__tdz" && isuninit(glx.vals[lxi]))
 					errthrow(E_REF,
 					  "cannot access lexical declaration before initialization");
 				fr.stk[fr.sp] = glx.vals[lxi];
@@ -68443,10 +68660,11 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				fr.sp++;
 			}else{
 			gi := -1;
-			if(a >= 0 && a < GCMAX && gcagen[a] == gggen)
+			if(a >= 0 && a < GCMAX && gcagen[a] == gggen &&
+			   gcaowner[a] == rr)
 				gi = gcaslot[a];
 			if(gi >= 0 && gi < g.n){
-				if(isuninit(g.vals[gi]))
+				if(nmv != "__tdz" && isuninit(g.vals[gi]))
 					errthrow(E_REF,
 					  "cannot access lexical declaration before initialization");
 				fr.stk[fr.sp] = g.vals[gi];
@@ -68466,12 +68684,13 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 						raise "js: throw";
 					}
 				}else{
-					if(isuninit(g.vals[gi]))
+					if(nmv != "__tdz" && isuninit(g.vals[gi]))
 						errthrow(E_REF,
 						  "cannot access lexical declaration before initialization");
 					if(a >= 0 && a < GCMAX){
 						gcaslot[a] = gi;
 						gcagen[a] = gggen;
+						gcaowner[a] = rr;
 					}
 					fr.stk[fr.sp] = g.vals[gi];
 					fr.sp++;
@@ -68504,7 +68723,8 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				continue;
 			}
 			gi := -1;
-			if(a >= 0 && a < GCMAX && gcagen[a] == gggen)
+			if(a >= 0 && a < GCMAX && gcagen[a] == gggen &&
+			   gcaowner[a] == rr)
 				gi = gcaslot[a];
 			if(gi >= 0 && gi < g.n &&
 			   !(chk && greadonly(gi))){
@@ -68583,6 +68803,7 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 						   a < GCMAX){
 							gcaslot[a] = gi;
 							gcagen[a] = gggen;
+							gcaowner[a] = rr;
 						}
 					}
 				}
@@ -68625,11 +68846,23 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			fr.pc += 4;
 			nv := popv(fr);
 			# the front end pushes a check_var bool under the value
+			# (storeName keeps a result copy above it)
 			if(fr.chkvar != 0){
-				fr.chkvar = 0;
-				if(fr.sp > 0 && fr.stk[fr.sp-1].tag == JsRead->VBOOL){
-					bv3 := popv(fr);
+				fr.chkvar = fr.chkvar - 1;
+				if(fr.sp >= 2 &&
+				   fr.stk[fr.sp-2].tag == JsRead->VBOOL){
+					bv3 := fr.stk[fr.sp-2];
 					if(bv3.b == 0){
+						throwval = mkerr(E_REF,
+							nm + " is not defined");
+						raise "js: throw";
+					}
+					fr.stk[fr.sp-2] = fr.stk[fr.sp-1];
+					fr.sp--;
+				}else if(fr.sp > 0 &&
+				   fr.stk[fr.sp-1].tag == JsRead->VBOOL){
+					bv4 := popv(fr);
+					if(bv4.b == 0){
 						throwval = mkerr(E_REF,
 							nm + " is not defined");
 						raise "js: throw";
@@ -68863,11 +69096,12 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				pushv(fr, mkobj(vo));
 			}else if(so == 6){
 				mkey := fr.f.filename;
+				mrr := fr.f.rr;
 				mv: JsRead->V;
 				mv.tag = JsRead->VUNDEF;
 				for(mi := 0; mi < metan &&
 				    metaspec != nil; mi++)
-					if(metaspec[mi] == mkey){
+					if(metaspec[mi] == mrr){
 						mv = metaval[mi];
 						break;
 					}
@@ -68880,12 +69114,12 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 						moddir + "/" + mkey));
 					mv = mkobj(mo);
 					if(metaspec == nil){
-						metaspec = array[16] of string;
+						metaspec = array[16] of ref JsRead->R;
 						metaval = array[16] of JsRead->V;
 						metan = 0;
 					}
 					if(metan >= len metaspec){
-						nms := array[len metaspec * 2] of string;
+						nms := array[len metaspec * 2] of ref JsRead->R;
 						nmv := array[len metaval * 2] of JsRead->V;
 						for(mj := 0; mj < metan; mj++){
 							nms[mj] = metaspec[mj];
@@ -68894,7 +69128,7 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 						metaspec = nms;
 						metaval = nmv;
 					}
-					metaspec[metan] = mkey;
+					metaspec[metan] = mrr;
 					metaval[metan] = mv;
 					metan++;
 				}
@@ -69661,7 +69895,7 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			   hasprop(mkobj(curgobj), nm, 0))
 				chk = 1;
 			pushv(fr, mkbool(chk));
-			fr.chkvar = 1;
+			fr.chkvar = fr.chkvar + 1;
 		K_INC_LOC =>
 			li := int fr.f.code[fr.pc];
 			fr.pc++;
@@ -71028,20 +71262,30 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			# (the for-of enumerator slot counts as one)
 			if(fr.sp > 0){
 				rv := fr.stk[fr.sp-1];
-				k := fr.sp - 2;
-				idx := -1;
-				while(k >= 0 && idx < 0){
-					if(fr.stk[k].tag == JsRead->VOBJ &&
-					   fr.stk[k].o.nkind == OK_CATCH)
-						idx = k;
-					else
-						k--;
-				}
-				if(idx >= 0){
-					fr.sp = idx + 1;
-					fr.stk[idx] = rv;
-					if(fr.ncatch > 0)
-						fr.ncatch--;
+				if(rv.tag == JsRead->VOBJ &&
+				   rv.o.nkind == OK_CATCH &&
+				   fr.ncatch > 0 &&
+				   fr.catchsp[fr.ncatch-1] == fr.sp){
+					fr.sp--;
+					fr.ncatch--;
+				}else{
+					k := fr.sp - 2;
+					idx := -1;
+					while(k >= 0 && idx < 0){
+						if(fr.stk[k].tag ==
+						   JsRead->VOBJ &&
+						   fr.stk[k].o.nkind ==
+						   OK_CATCH)
+							idx = k;
+						else
+							k--;
+					}
+					if(idx >= 0){
+						fr.sp = idx + 1;
+						fr.stk[idx] = rv;
+						if(fr.ncatch > 0)
+							fr.ncatch--;
+					}
 				}
 			}
 		K_GOSUB =>
@@ -71679,6 +71923,7 @@ init(nil: ref Draw->Context, argv: list of string)
 	atomowner = array[GCMAX] of ref JsRead->R;
 	gcaslot = array[GCMAX] of int;
 	gcagen = array[GCMAX] of int;
+	gcaowner = array[GCMAX] of ref JsRead->R;
 	gggen = 1;
 	rxmin = array[RX_MAX] of int;
 	rxlazy = array[RX_MAX] of int;
@@ -73550,8 +73795,12 @@ if(root.tag != JsRead->VFUNC){
 		pfset(symo, symn[sidx], 7, 1);
 	setg(g, "eval", mknative(N_EVAL));
 	setg(g, "__directeval", mknative(N_DIRECTEVAL));
+	setg(g, "__directevala", mknative(N_DIRECTEVALA));
+	setg(g, "__ctorapply", mknative(N_CTORAPPLY));
+	setg(g, "__iseval", mknative(N_ISEVAL));
 	setg(g, "__dynget", mknative(N_DYNGET));
-	tdzobj := ref JsRead->Obj;
+	setg(g, "__dynref", mknative(N_DYNREF));
+	tdzobj = ref JsRead->Obj;
 	tdzobj.nkind = OK_PLAIN;
 	setg(g, "__tdz", mkobj(tdzobj));
 	setg(g, "__dynset", mknative(N_DYNSET));
