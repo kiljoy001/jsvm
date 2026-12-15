@@ -17,7 +17,7 @@
  * would recurse forever on a self-import or a cycle.
  */
 static JSModuleDef *empty_mod;
-static JSValue empty_mod_val = JS_UNDEFINED;
+static JSValue empty_mod_val = { { 0 }, JS_TAG_UNDEFINED };
 
 static JSModuleDef *
 file_module_loader(JSContext *ctx, const char *name, void *opaque)
