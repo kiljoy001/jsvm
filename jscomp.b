@@ -25,6 +25,7 @@ Tok: adt {
 	nl:	int;
 	p0:	int;
 	p1:	int;
+	esc:	int;
 };
 
 # ---------------- AST ----------------
@@ -201,6 +202,7 @@ puttok(k: int, s: string, iv: int, rv: real, nl: int)
 	toks[ntok].nl = nl;
 	toks[ntok].p0 = lexp0;
 	toks[ntok].p1 = lexp1;
+	toks[ntok].esc = 0;
 	ntok++;
 }
 
@@ -482,6 +484,7 @@ lex(src: string): string
 		if(isalpha(c) || (c == '\\' && i + 1 < n && src[i+1] == 'u')){
 			st := i;
 			name := "";
+			hadEsc := 0;
 			for(; i < n; ){
 				if(isalnum(src[i])){
 					name += src[i:i+1];
@@ -490,6 +493,7 @@ lex(src: string): string
 				}
 				if(src[i] == '\\' && i + 1 < n &&
 				   src[i+1] == 'u'){
+					hadEsc = 1;
 					j := i + 2;
 					h := 0;
 					ok := 0;
@@ -535,6 +539,7 @@ lex(src: string): string
 				return "SyntaxError: invalid identifier";
 			lexp1 = i;
 			puttok(TK_ID, name, 0, 0.0, nl);
+			toks[ntok-1].esc = hadEsc;
 			nl = 0;
 			continue;
 		}
@@ -937,7 +942,10 @@ punc(s: string): int
 
 ideq(s: string): int
 {
-	return tokis(TK_ID, s);
+	if(tp < 0 || tp >= ntok)
+		return 0;
+	t := toks[tp];
+	return t.k == TK_ID && t.s == s && t.esc == 0;
 }
 
 adv(): ref Tok
@@ -1081,6 +1089,10 @@ parseStatement(): ref Node
 		return mknode(NK_EMPTY);
 	}
 	if(t.k == TK_ID){
+		if(t.esc != 0 && kwd(t.s) != 0){
+			perr = "SyntaxError: reserved word as identifier";
+			return nil;
+		}
 		if(t.s == "let" && tp + 1 < ntok &&
 		   toks[tp+1].k == TK_PUNC && toks[tp+1].s == ":")
 			return parseLabelStmt();
@@ -2276,7 +2288,8 @@ parseUnary(): ref Node
 		n.a = parseUnary();
 		return n;
 	}
-	if(t.k == TK_ID && (t.s == "typeof" || t.s == "void" || t.s == "delete")){
+	if(t.k == TK_ID && t.esc == 0 &&
+	   (t.s == "typeof" || t.s == "void" || t.s == "delete")){
 		op := t.s;
 		tp++;
 		n := mknode(NK_UN);
@@ -2284,11 +2297,12 @@ parseUnary(): ref Node
 		n.a = parseUnary();
 		return n;
 	}
-	if(t.k == TK_ID && t.s == "new"){
+	if(t.k == TK_ID && t.s == "new" && t.esc == 0){
 		n: ref Node;
 		ctor: ref Node;
 		tp++;
-		if(punc(".") && tp + 1 < ntok && toks[tp+1].s == "target"){
+		if(punc(".") && tp + 1 < ntok &&
+		   toks[tp+1].s == "target" && toks[tp+1].esc == 0){
 			if((evallow & 16r40) == 0)
 				perr = "SyntaxError: new.target not allowed";
 			tp += 2;
@@ -2566,6 +2580,10 @@ parsePrimary(): ref Node
 		}
 	}
 	if(t.k == TK_ID){
+		if(t.esc != 0 && kwd(t.s) != 0){
+			perr = "SyntaxError: reserved word as identifier";
+			return mkid(t.s);
+		}
 		if(t.s == "await" && asyncparse > 0){
 			perr = "SyntaxError: await is not allowed";
 			return mkid(t.s);
@@ -2811,6 +2829,8 @@ parsePrimary(): ref Node
 					perr = "SyntaxError: invalid accessor";
 					break;
 				}
+				oldevm := evallow;
+				evallow = evallow | 16r340;
 				expectp("(");
 				(nilp2, params) := parseParams();
 				badset := kind == OF_SET &&
@@ -2823,6 +2843,7 @@ parsePrimary(): ref Node
 					break;
 				}
 				mbody := parseBlock();
+				evallow = oldevm;
 				mfn := mknode(NK_FUNC);
 				mfn.s = "";
 				mfn.kids = params;
@@ -6580,6 +6601,8 @@ genFunc(c: ref CC, n: ref Node): JsRead->V
 	oldev := evallow;
 	if(n.k != NK_ARROW)
 		evallow = evallow | 16r40 | 16r200;
+	if((n.iv & F_METHOD) != 0)
+		evallow = evallow | 16r100;
 	flen := 0;
 	countfl := 1;
 	for(fi := 0; fi < n.n; fi++){
@@ -6662,6 +6685,12 @@ genFunc(c: ref CC, n: ref Node): JsRead->V
 	}
 	if(isarrow == 0 && nonsimplep != 0 && hasvararg != 0)
 		pushAlias(fc, "arguments", " <parguments>");
+	if(isarrow == 0 && (n.iv & F_METHOD) != 0){
+		hidx := addvar(fc, " <home>");
+		emitop(fc, "special_object");
+		emitb(fc, 4);
+		putloc(fc, hidx);
+	}
 	if(isarrow == 0){
 		ntidx := addvar(fc, " <newtarget>");
 		emitop(fc, "special_object");
