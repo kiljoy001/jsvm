@@ -54031,6 +54031,19 @@ evalmodule(nsi: int)
 	m := modmods[nsi];
 	f := m.func;
 	ns := modns[nsi].o;
+	for(ri0 := 0; ri0 < len m.reqs; ri0++){
+		at0 := attrtype(m.reqs[ri0].val);
+		if(at0 == "text" || at0 == "json" || at0 == "bytes")
+			continue;
+		nm0 := modbase(m.reqs[ri0].name);
+		if(modindex(nm0) < 0 && registermodule(nm0) < 0){
+			ne0 := mkerr(E_TYPE,
+				"Cannot find module '" + m.reqs[ri0].name + "'");
+			moderr[nsi] = ne0;
+			throwval = ne0;
+			raise "js: throw";
+		}
+	}
 	# evaluate side-effect dependencies (bare imports have no import entry)
 	for(ri := 0; ri < len m.reqs; ri++)
 		loadreq(m.reqs[ri].name, m.reqs[ri].val);
