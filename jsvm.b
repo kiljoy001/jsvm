@@ -29579,6 +29579,46 @@ intlcanon(tag: string): (string, int)
 		vlist[nvl++] = lp;
 		i++;
 	}
+	kg: int;
+	rmv := "";
+	if(lang == "art"){
+		for(kg = 0; kg < nvl; kg++)
+			if(vlist[kg] == "lojban")
+				rmv = "lojban";
+		if(rmv != "")
+			lang = "jbo";
+	}else if(lang == "cel"){
+		for(kg = 0; kg < nvl; kg++)
+			if(vlist[kg] == "gaulish")
+				rmv = "gaulish";
+		if(rmv != "")
+			lang = "xtg";
+	}else if(lang == "zh"){
+		for(kg = 0; kg < nvl; kg++){
+			if(vlist[kg] == "guoyu")
+				rmv = "guoyu";
+			else if(vlist[kg] == "hakka"){
+				rmv = "hakka";
+				lang = "hak";
+			}else if(vlist[kg] == "xiang"){
+				rmv = "xiang";
+				lang = "hsn";
+			}
+		}
+	}
+	if(rmv != ""){
+		nv3 := 0;
+		for(kg = 0; kg < nvl; kg++)
+			if(vlist[kg] != rmv){
+				vlist[nv3++] = vlist[kg];
+			}
+		nvl = nv3;
+		out = lang;
+		if(script != "")
+			out += "-" + script;
+		if(region != "")
+			out += "-" + region;
+	}
 	hashep := 0;
 	haslo := 0;
 	for(k := 0; k < nvl; k++){
@@ -30926,6 +30966,174 @@ intl_variants(tag: string): string
 			out += "-";
 		out += vl[aa];
 	}
+	return out;
+}
+
+likelytab: string;
+
+likelyinit()
+{
+	if(likelytab != "")
+		return;
+	likelytab = "|und=en-Latn-US|aa=aa-Latn-ET|af=af-Latn-ZA|am=am-Ethi-ET|ar=ar-Arab-EG|as=as-Beng-IN|az=az-Latn-AZ|be=be-Cyrl-BY|bg=bg-Cyrl-BG|bn=bn-Beng-BD|bo=bo-Tibt-CN|bs=bs-Latn-BA|ca=ca-Latn-ES|cs=cs-Latn-CZ|cy=cy-Latn-GB|da=da-Latn-DK|de=de-Latn-DE|dz=dz-Tibt-BT|el=el-Grek-GR|en=en-Latn-US|es=es-Latn-ES|et=et-Latn-EE|eu=eu-Latn-ES|fa=fa-Arab-IR|fi=fi-Latn-FI|fr=fr-Latn-FR|ga=ga-Latn-IE|gl=gl-Latn-ES|gu=gu-Gujr-IN|he=he-Hebr-IL|hi=hi-Deva-IN|hr=hr-Latn-HR|hu=hu-Latn-HU|hy=hy-Armn-AM|hyw=hyw-Armn-AM|id=id-Latn-ID|is=is-Latn-IS|it=it-Latn-IT|ja=ja-Jpan-JP|ka=ka-Geor-GE|kk=kk-Cyrl-KZ|km=km-Khmr-KH|kn=kn-Knda-IN|ko=ko-Kore-KR|lo=lo-Laoo-LA|lt=lt-Latn-LT|lv=lv-Latn-LV|mk=mk-Cyrl-MK|ml=ml-Mlym-IN|mn=mn-Cyrl-MN|mr=mr-Deva-IN|ms=ms-Latn-MY|my=my-Mymr-MM|nb=nb-Latn-NO|ne=ne-Deva-NP|nl=nl-Latn-NL|no=no-Latn-NO|or=or-Orya-IN|pa=pa-Guru-IN|pap=pap-Latn-CW|pl=pl-Latn-PL|pt=pt-Latn-BR|ro=ro-Latn-RO|ru=ru-Cyrl-RU|si=si-Sinh-LK|sk=sk-Latn-SK|sl=sl-Latn-SI|sq=sq-Latn-AL|sr=sr-Cyrl-RS|sv=sv-Latn-SE|sw=sw-Latn-TZ|ta=ta-Taml-IN|te=te-Telu-IN|th=th-Thai-TH|tl=tl-Latn-PH|tr=tr-Latn-TR|uk=uk-Cyrl-UA|ur=ur-Arab-PK|uz=uz-Latn-UZ|vi=vi-Latn-VN|yi=yi-Hebr-001|zh=zh-Hans-CN|jbo=jbo-Latn-001|hak=hak-Hans-CN|hsn=hsn-Hans-CN|aae=aae-Latn-IT|en_Shaw=en-Shaw-GB|zh_Hant=zh-Hant-TW|zh_TW=zh-Hant-TW|und_Thai=th-Thai-TH|und_419=es-Latn-419|und_150=en-Latn-150|und_AT=de-Latn-AT|und_AQ=en-Latn-AQ|und_Cyrl=ru-Cyrl-RU|und_Cyrl_RO=bg-Cyrl-RO|und_CW=pap-Latn-CW|und_US=en-Latn-US|und_RO=ro-Latn-RO|";
+}
+
+likelylookup(key: string): (int, string, string, string)
+{
+	likelyinit();
+	k1 := "|" + key + "=";
+	p := indexof(likelytab, k1);
+	if(p < 0)
+		return (0, "", "", "");
+	st := p + len k1;
+	en := st;
+	while(en < len likelytab && likelytab[en] != '|')
+		en++;
+	val := likelytab[st:en];
+	p1 := indexof(val, "-");
+	if(p1 < 0)
+		return (0, "", "", "");
+	p2 := indexof(val[p1+1:], "-");
+	if(p2 < 0)
+		return (0, "", "", "");
+	p2 += p1 + 1;
+	return (1, val[0:p1], val[p1+1:p2], val[p2+1:]);
+}
+
+localeparts(tag: string): (string, string, string, string, string)
+{
+	segs := array[128] of string;
+	ns := 0;
+	st := 0;
+	for(i := 0; i <= len tag; i++){
+		if(i == len tag || tag[i] == '-'){
+			if(i > st && ns < 128)
+				segs[ns++] = tag[st:i];
+			st = i + 1;
+		}
+	}
+	lang := "";
+	script := "";
+	region := "";
+	vars := "";
+	suffix := "";
+	if(ns > 0)
+		lang = segs[0];
+	idx := 1;
+	if(idx < ns && len segs[idx] == 4 &&
+	   intldisp_alpha(segs[idx])){
+		script = segs[idx];
+		idx++;
+	}
+	if(idx < ns &&
+	   ((len segs[idx] == 2 && intldisp_alpha(segs[idx])) ||
+	    (len segs[idx] == 3 && intldisp_digits(segs[idx])))){
+		region = segs[idx];
+		idx++;
+	}
+	while(idx < ns && len segs[idx] != 1){
+		if(vars != "")
+			vars += "-";
+		vars += segs[idx];
+		idx++;
+	}
+	for(; idx < ns; idx++)
+		suffix += "-" + segs[idx];
+	return (lang, script, region, vars, suffix);
+}
+
+likelymax(lang: string, script: string, region: string):
+	(int, string, string, string)
+{
+	ok: int;
+	ml: string;
+	ms: string;
+	mr: string;
+	ok = 0;
+	ml = "";
+	ms = "";
+	mr = "";
+	if(script != "" && region != "")
+		(ok, ml, ms, mr) = likelylookup(
+			lang + "_" + script + "_" + region);
+	if(ok == 0 && script != "")
+		(ok, ml, ms, mr) = likelylookup(lang + "_" + script);
+	if(ok == 0 && region != "")
+		(ok, ml, ms, mr) = likelylookup(lang + "_" + region);
+	if(ok == 0)
+		(ok, ml, ms, mr) = likelylookup(lang);
+	if(ok == 0)
+		return (0, lang, script, region);
+	if(lang == "und" || lang == "")
+		lang = ml;
+	if(script == "")
+		script = ms;
+	if(region == "")
+		region = mr;
+	return (1, lang, script, region);
+}
+
+localemax(tag: string): string
+{
+	(lang, script, region, vars, suffix) := localeparts(tag);
+	(ok, ml, ms, mr) := likelymax(lang, script, region);
+	if(ok == 0)
+		return tag;
+	out := ml;
+	if(ms != "")
+		out += "-" + ms;
+	if(mr != "")
+		out += "-" + mr;
+	if(vars != "")
+		out += "-" + vars;
+	out += suffix;
+	return out;
+}
+
+localemin(tag: string): string
+{
+	(lang, script, region, vars, suffix) := localeparts(tag);
+	(ok, ml, ms, mr) := likelymax(lang, script, region);
+	if(ok == 0)
+		return tag;
+	minbase := "";
+	done := 0;
+	cl: string;
+	cs: string;
+	cr: string;
+	sok: int;
+	if(!done){
+		(sok, cl, cs, cr) = likelymax(ml, "", "");
+		if(sok != 0 && cl == ml && cs == ms && cr == mr){
+			minbase = ml;
+			done = 1;
+		}
+	}
+	if(!done && mr != ""){
+		(sok, cl, cs, cr) = likelymax(ml, "", mr);
+		if(sok != 0 && cl == ml && cs == ms && cr == mr){
+			minbase = ml + "-" + mr;
+			done = 1;
+		}
+	}
+	if(!done && ms != ""){
+		(sok, cl, cs, cr) = likelymax(ml, ms, "");
+		if(sok != 0 && cl == ml && cs == ms && cr == mr){
+			minbase = ml + "-" + ms;
+			done = 1;
+		}
+	}
+	if(!done){
+		minbase = lang;
+		if(script != "")
+			minbase += "-" + script;
+		if(region != "")
+			minbase += "-" + region;
+	}
+	out := minbase;
+	if(vars != "")
+		out += "-" + vars;
+	out += suffix;
 	return out;
 }
 
@@ -42692,7 +42900,11 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				n := ref JsRead->Obj;
 				n.nkind = OK_PLAIN;
 				n.cls = IN_LOCALE;
-				n.tstr = o.tstr;
+				if(id == N_LOCALE_MAX)
+					n.tstr = localemax(o.tstr);
+				else
+					n.tstr = localemin(o.tstr);
+				n.pval = o.pval;
 				n.proto = intlpro[intlproidx(IN_LOCALE)];
 				return mkobj(n);
 			}
