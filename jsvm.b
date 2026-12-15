@@ -13224,6 +13224,12 @@ tdcaladdup(cal: string, y: int, m: int, d: int,
 		}
 		if(nm < 1)
 			nm = 1;
+		if(months != 0){
+			(ny2, nm2, dummy2) := tdcaladdmonths(cal, ny,
+				nm, 1, months);
+			ny = ny2;
+			nm = nm2;
+		}
 		nd := d;
 		dim := tdcaldim(cal, ny, nm);
 		if(nd > dim){
@@ -13231,15 +13237,17 @@ tdcaladdup(cal: string, y: int, m: int, d: int,
 				errthrow(E_RANGE, "invalid date");
 			nd = dim;
 		}
-		if(months != 0){
-			(ny, nm, nd) = tdcaladdmonths(cal, ny, nm, nd, months);
-		}
 		return (ny, nm, nd);
 	}
 	ny := y + years;
 	nm := m;
 	nd := d;
 	mn := tdcalmonthsy(cal, ny);
+	if(months != 0 && tdcalleapmonth(cal) == 0){
+		tot := ny * mn + (nm - 1) + months;
+		ny = tfloor(tot, mn);
+		nm = tot - ny * mn + 1;
+	}
 	if(nm > mn){
 		if(tdreject != 0)
 			errthrow(E_RANGE, "invalid date");
@@ -13253,10 +13261,15 @@ tdcaladdup(cal: string, y: int, m: int, d: int,
 			errthrow(E_RANGE, "invalid date");
 		nd = dim;
 	}
-	if(months != 0){
+	if(months != 0 && tdcalleapmonth(cal) != 0){
 		(ny, nm, nd) = tdcaladdmonths(cal, ny, nm, nd, months);
 	}
 	return (ny, nm, nd);
+}
+
+tdcalleapmonth(cal: string): int
+{
+	return cal == "hebrew" || cal == "chinese" || cal == "dangi";
 }
 
 hfromd(d: int): (int, int, int)
@@ -13584,7 +13597,7 @@ tdcaldim(cal: string, y: int, m: int): int
 				yy = y + 276;
 			else if(cal == "ethioaa")
 				yy = y - 5500;
-			if(yy % 4 == 3)
+			if(tdfmod(yy, 4) == 3)
 				return 6;
 			return 5;
 		}
@@ -16556,8 +16569,8 @@ tdgetfield(v: JsRead->V, id: int): JsRead->V
 	days := daysfrom(o.ty, o.tm, o.td);
 	caln := tdcalv(o);
 	# only the ISO calendar has a week numbering system
-	if((id == N_TD_G_DAYSINWEEK || id == N_TD_G_YEAROFWEEK ||
-	    id == N_TD_G_WEEKOFYEAR) && caln != "iso8601")
+	if((id == N_TD_G_YEAROFWEEK || id == N_TD_G_WEEKOFYEAR) &&
+	   caln != "iso8601")
 		return mkundef();
 	cy := tddispyear(caln, o.ty); cm := o.tm; cd := o.td;
 	if(tdcalreal(caln) == 1)
@@ -16585,8 +16598,12 @@ tdgetfield(v: JsRead->V, id: int): JsRead->V
 		(yw, dummy1, dummy2) := civilfrom(days + (4 - wd));
 		return mkint(yw);
 	}
-	if(id == N_TD_G_DAYOFYEAR)
+	if(id == N_TD_G_DAYOFYEAR){
+		if(tdcalreal(caln) == 1)
+			return mkint(days -
+				(tdcaljdn(caln, cy, 1, 1) - 2440588) + 1);
 		return mkint(days - daysfrom(o.ty, 1, 1) + 1);
+	}
 	if(id == N_TD_G_WEEKOFYEAR){
 		wd := (days % 7 + 11) % 7;
 		if(wd == 0)
@@ -16944,6 +16961,96 @@ tdcaladdiso(cal: string, y: int, m: int, d: int,
 # CalendarDateUntil: whole years, then months, then weeks, then days, each
 # candidate compared against the target in the direction of travel. Year and
 # month comparisons use the unregulated day, matching ISODateSurpasses.
+tdcaluntil_real(cal: string, ay: int, am: int, ad: int,
+                by: int, bm: int, bd: int,
+                largest: string): (int, int, int)
+{
+	sgn := 0;
+	if(by > ay || (by == ay && (bm > am ||
+	    (bm == am && bd > ad))))
+		sgn = 1;
+	else if(by < ay || (by == ay && (bm < am ||
+	    (bm == am && bd < ad))))
+		sgn = -1;
+	if(sgn == 0)
+		return (0, 0, 0);
+	mc1 := tdcmcode(cal, ay, am);
+	mc2 := tdcmcode(cal, by, bm);
+	diffYears := by - ay;
+	diffDays := bd - ad;
+	years := 0;
+	months := 0;
+	if(diffYears != 0){
+		diy := 0;
+		cc := strcmp2(mc2, mc1);
+		if(cc > 0)
+			diy = 1;
+		else if(cc < 0)
+			diy = -1;
+		else if(diffDays > 0)
+			diy = 1;
+		else if(diffDays < 0)
+			diy = -1;
+		if(diy * sgn < 0)
+			years = diffYears - sgn;
+		else
+			years = diffYears;
+	}
+	if(largest == "month"){
+		if(cal == "coptic" || cal == "ethiopic" ||
+		   cal == "ethioaa"){
+			if(years != 0)
+				months = years * 13;
+		}else if(cal == "hebrew"){
+			if(years >= 19 || years <= -19)
+				months = (years / 19) * 133;
+		}
+		years = 0;
+	}
+	oldrej := tdreject;
+	tdreject = 0;
+	intery := ay; interm := am;
+	dummy3: int;
+	dummy4: int;
+	if(years != 0 || months != 0)
+		(intery, interm, dummy3) = tdcaladdup(cal, ay, am,
+			ad, years, months);
+	if(tdcalsurp(sgn, intery, interm, ad, by, bm, bd) != 0)
+		years -= sgn;
+	if(years != 0 || months != 0)
+		(intery, interm, dummy3) = tdcaladdup(cal, ay, am,
+			ad, years, months);
+	else{
+		intery = ay;
+		interm = am;
+	}
+	tdreject = oldrej;
+	pry := intery;
+	prm := interm;
+	cury := intery;
+	curm := interm;
+	for(gd := 0; gd < 1000000; gd++){
+		months += sgn;
+		cury = pry;
+		curm = prm;
+		(ny, nm, dummy4) := tdcaladdmonths(cal, cury,
+			curm, 1, sgn);
+		pry = ny;
+		prm = nm;
+		if(tdcalsurp(sgn, pry, prm, ad, by, bm, bd) != 0)
+			break;
+	}
+	months -= sgn;
+	cd := ad;
+	dimc := tdcaldim(cal, cury, curm);
+	if(cd > dimc)
+		cd = dimc;
+	(iy1, im1, id1) := tdc2i(cal, cury, curm, cd);
+	(iy2, im2, id2) := tdc2i(cal, by, bm, bd);
+	days := daysfrom(iy2, im2, id2) - daysfrom(iy1, im1, id1);
+	return (years, months, days);
+}
+
 tddate_until(a0: ref JsRead->Obj, b0: ref JsRead->Obj, largest: string): JsRead->V
 {
 	cal := tdcalv(a0);
@@ -16966,6 +17073,14 @@ tddate_until(a0: ref JsRead->Obj, b0: ref JsRead->Obj, largest: string): JsRead-
 	r := ref Dur;
 	if(sign == 0)
 		return tdmkdur(r);
+	if(isreal == 1 && (largest == "year" || largest == "month")){
+		(ryu, rmu, rdu) := tdcaluntil_real(cal, ay, am, ad,
+			by, bm, bd, largest);
+		r.y = big ryu;
+		r.mo = big rmu;
+		r.d = big rdu;
+		return tdmkdur(r);
+	}
 	leapmon := 0;
 	reg0 := am;
 	isl0 := 0;
@@ -16983,12 +17098,15 @@ tddate_until(a0: ref JsRead->Obj, b0: ref JsRead->Obj, largest: string): JsRead-
 		for(guard := 0; guard < 100000; guard++){
 			y2 := ay + cy;
 			m2 := am;
+			creg := reg0;
+			cisl := isl0;
 			if(leapmon != 0){
 				m2 = tchnumof(cal, y2, reg0, isl0);
 				if(m2 == 0)
 					m2 = tdmissmonth(cal, y2, reg0);
+				(creg, cisl) = tchregof(cal, y2, m2);
 			}
-			if(tdcsurpreg(sign, y2, reg0, isl0, ad,
+			if(tdcsurpreg(sign, y2, creg, cisl, ad,
 			   by, treg0, tisl0, bd) != 0)
 				break;
 			years = cy;
@@ -20459,6 +20577,10 @@ tzoffstr(off: int): string
 	}
 	h := off / 3600;
 	mi := off / 60 % 60;
+	se := off % 60;
+	if(se != 0)
+		return sign + tdpad(h, 2) + ":" + tdpad(mi, 2) +
+			":" + tdpad(se, 2);
 	return sign + tdpad(h, 2) + ":" + tdpad(mi, 2);
 }
 
@@ -37044,13 +37166,6 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 					real inc, mode));
 				r.y = big byears;
 				r.mo = big nm3y;
-				if(r.mo >= big mpy){
-					r.y = r.y + r.mo / big mpy;
-					r.mo = r.mo % big mpy;
-				}else if(r.mo <= -big mpy){
-					r.y = r.y + r.mo / big mpy;
-					r.mo = r.mo % big mpy;
-				}
 			}else{
 				r.y = big byears;
 				r.mo = big bmonths;
@@ -39245,8 +39360,15 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(recv.tag != JsRead->VOBJ || recv.o.cls != TD_PDATE)
 				typethrow("not a PlainDate");
 			o := tdnew(TD_PYM);
-			o.boxed = tdcalv(recv.o);
+			cv7 := tdcalv(recv.o);
+			o.boxed = cv7;
 			o.ty = recv.o.ty; o.tm = recv.o.tm; o.td = 1;
+			if(tdcalreal(cv7) == 1){
+				(cy7, cm7, cd7) := tdi2c(cv7, recv.o.ty,
+					recv.o.tm, recv.o.td);
+				(ry7, rm7, rd7) := tdc2i(cv7, cy7, cm7, 1);
+				o.ty = ry7; o.tm = rm7; o.td = rd7;
+			}
 			return mkobj(o);
 		}
 		if(id == N_TD_PDATE_TOPMD){
