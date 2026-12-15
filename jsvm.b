@@ -111,7 +111,7 @@ N_ABUF_CTOR, N_ABUF_SLICE, N_ABUF_ISVIEW, N_ABUF_RESIZE, N_ABUF_TRANSFER,
 N_ABUF_TRANSFERFIXED, N_ABUF_TRANSFERIMM, N_ABUF_MAXLEN, N_ABUF_RESIZABLE,
 N_ABUF_DETACHED,
 N_TA_INT8, N_TA_UINT8, N_TA_UINT8C, N_TA_INT16, N_TA_UINT16,
-N_TA_INT32, N_TA_UINT32, N_TA_FLOAT32, N_TA_FLOAT64,
+N_TA_INT32, N_TA_UINT32, N_TA_FLOAT16, N_TA_FLOAT32, N_TA_FLOAT64,
 N_TA_BIGINT64, N_TA_BIGUINT64,
 N_TA_SUBARRAY, N_TA_SET, N_TA_SLICE, N_TA_TAG,
 N_ITER_CTOR, N_ITER_FROM, N_ITER_CONCAT, N_ITER_MAP, N_ITER_FILTER,
@@ -249,7 +249,7 @@ IN_LOCALE: con 49;
 
 # typed array element kinds (Obj.takind); 0 is a plain array
 TA_NONE, TA_INT8, TA_UINT8, TA_UINT8C, TA_INT16, TA_UINT16, TA_INT32,
-TA_UINT32, TA_FLOAT32, TA_FLOAT64, TA_BIGINT64, TA_BIGUINT64: con iota;
+TA_UINT32, TA_FLOAT16, TA_FLOAT32, TA_FLOAT64, TA_BIGINT64, TA_BIGUINT64: con iota;
 
 # error object classes (Obj.etype); 0 is "not an error"
 E_ERROR, E_TYPE, E_RANGE, E_REF, E_SYNTAX, E_EVAL, E_URI, E_TEST: con iota;
@@ -7252,16 +7252,6 @@ getprop(v: JsRead->V, name: string): JsRead->V
 			if(pvg.tag != JsRead->VUNDEF)
 				return pvg;
 		}
-		if(name == "next")
-			return nat(name, N_GEN_NEXT);
-		if(name == "return")
-			return nat(name, N_GEN_RETURN);
-		if(name == "throw")
-			return nat(name, N_GEN_THROW);
-		if(name == "@@iterator")
-			return nat(name, N_VALUEOF);
-		if(name == "@@asyncIterator" && o.tstr == "async")
-			return nat(name, N_VALUEOF);
 		if(iterproto != nil)
 			return getprop(mkobj(iterproto), name);
 		return mkundef();
@@ -51836,6 +51826,9 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				if(sv.tag == JsRead->VOBJ ||
 				   sv.tag == JsRead->VFUNC)
 					sv = toprim(g, rr, sv, "string");
+				if(sv.tag == JsRead->VOBJ &&
+				   sv.o.nkind == OK_SYMBOL)
+					typethrow("Cannot convert a Symbol to a string");
 				pv = mkstr(strval(sv));
 			}
 			}
@@ -54387,14 +54380,23 @@ refset(g: ref G, fr: ref Frame, rv: JsRead->V, val: JsRead->V)
 					mkbool(1));
 		}else
 			gsetchk(g, nmr, val);
-	}else if(rv.o.refkind == 3)
+	}else if(rv.o.refkind == 3){
+		if(rv.o.off >= 0 && rv.o.off < len fr.f.closures &&
+		   (fr.f.closures[rv.o.off].flags & 4) != 0)
+			typethrow("assignment to constant variable");
 		vrefset(fr, rv.o.off, val);
-	else if(rv.o.refkind == 2)
+	}else if(rv.o.refkind == 2){
+		if(rv.o.off >= 0 && rv.o.off < len fr.f.locals &&
+		   (fr.f.locals[rv.o.off].flags & 16) != 0)
+			typethrow("assignment to constant variable");
 		argset(fr, rv.o.off, val);
-	else if(rv.o.off >= 0 && rv.o.off < len fr.loc){
+	}else if(rv.o.off >= 0 && rv.o.off < len fr.loc){
 		if(isuninit(locget(fr, rv.o.off)))
 			errthrow(E_REF,
 			  "cannot access lexical declaration before initialization");
+		if(rv.o.off < len fr.f.locals &&
+		   (fr.f.locals[rv.o.off].flags & 16) != 0)
+			typethrow("assignment to constant variable");
 		locset(fr, rv.o.off, val);
 	}
 }
@@ -54427,12 +54429,22 @@ refget(g: ref G, fr: ref Frame, rv: JsRead->V): JsRead->V
 			return gobj_get(nmr);
 		errthrow(E_REF, nmr + " is not defined");
 	}
-	if(rv.o.refkind == 3)
-		return vrefget(fr, rv.o.off);
+	if(rv.o.refkind == 3){
+		rvv := vrefget(fr, rv.o.off);
+		if(isuninit(rvv))
+			errthrow(E_REF,
+			  "cannot access lexical declaration before initialization");
+		return rvv;
+	}
 	if(rv.o.refkind == 2)
 		return argget(fr, rv.o.off);
-	if(rv.o.off >= 0 && rv.o.off < len fr.loc)
-		return locget(fr, rv.o.off);
+	if(rv.o.off >= 0 && rv.o.off < len fr.loc){
+		rvv2 := locget(fr, rv.o.off);
+		if(isuninit(rvv2))
+			errthrow(E_REF,
+			  "cannot access lexical declaration before initialization");
+		return rvv2;
+	}
 	return mkundef();
 }
 
@@ -55410,6 +55422,8 @@ tadec1(b: ref JsRead->Obj, off: int, k: int): JsRead->V
 		return mkreal(bits64(dvget(b, off, 8, 1)));
 	if(k == TA_FLOAT32)
 		return mkreal(bits32(dvget(b, off, 4, 1)));
+	if(k == TA_FLOAT16)
+		return mkreal(f16dec(int dvget(b, off, 2, 1)));
 	if(k == TA_BIGINT64)
 		return mkbig(dvget(b, off, 8, 1));
 	if(k == TA_BIGUINT64)
@@ -55434,6 +55448,11 @@ taenc1(b: ref JsRead->Obj, off: int, k: int, val: JsRead->V)
 	}
 	if(k == TA_FLOAT32){
 		dvset(b, off, 4, 1, enc32(numval(val)));
+		return;
+	}
+	if(k == TA_FLOAT16){
+		dvset(b, off, 2, 1,
+			big (f16enc(numval(val)) & 16rFFFF));
 		return;
 	}
 	if(k == TA_BIGINT64 || k == TA_BIGUINT64){
@@ -57618,6 +57637,8 @@ tabytes(k: int): int
 		return 2;
 	if(k == TA_INT32 || k == TA_UINT32 || k == TA_FLOAT32)
 		return 4;
+	if(k == TA_FLOAT16)
+		return 2;
 	return 8;
 }
 
@@ -57635,6 +57656,7 @@ taname(k: int): string
 	if(k == TA_UINT16) return "Uint16Array";
 	if(k == TA_INT32) return "Int32Array";
 	if(k == TA_UINT32) return "Uint32Array";
+	if(k == TA_FLOAT16) return "Float16Array";
 	if(k == TA_FLOAT32) return "Float32Array";
 	if(k == TA_FLOAT64) return "Float64Array";
 	if(k == TA_BIGINT64) return "BigInt64Array";
@@ -57653,6 +57675,8 @@ tacoerce(k: int, v: JsRead->V): JsRead->V
 		return mkreal(x);
 	if(k == TA_FLOAT32)
 		return mkreal(bits32(enc32(x) & big 16rFFFFFFFF));
+	if(k == TA_FLOAT16)
+		return mkreal(f16dec(f16enc(x)));
 	if(k == TA_UINT8C){
 		if(isnanx(x) || x <= 0.0)
 			return mkint(0);
@@ -57758,7 +57782,7 @@ newtyped(k: int, n: int): ref JsRead->Obj
 {
 	o := newlist();
 	o.takind = k;
-	if(len taprotos == 11 && taprotos[k - TA_INT8] != nil)
+	if(len taprotos == 12 && taprotos[k - TA_INT8] != nil)
 		o.proto = taprotos[k - TA_INT8];
 	o.elems = array[n] of JsRead->V;
 	for(i := 0; i < n; i++){
@@ -64432,7 +64456,6 @@ if(root.tag != JsRead->VFUNC){
 	pfset(genproto, "next", P_NONENUM, 1);
 	pfset(genproto, "return", P_NONENUM, 1);
 	pfset(genproto, "throw", P_NONENUM, 1);
-	setplain(genproto, "@@iterator", mknative(N_VALUEOF));
 	setplain(genproto, "@@toStringTag", mkstr("Generator"));
 	pfset(genproto, "@@toStringTag", P_NONENUM | P_NONWRITE, 1);
 	# %GeneratorFunction.prototype%: itself a function object whose
@@ -64477,6 +64500,7 @@ if(root.tag != JsRead->VFUNC){
 	setg(g, "Uint16Array", mknative(N_TA_UINT16));
 	setg(g, "Int32Array", mknative(N_TA_INT32));
 	setg(g, "Uint32Array", mknative(N_TA_UINT32));
+	setg(g, "Float16Array", mknative(N_TA_FLOAT16));
 	setg(g, "Float32Array", mknative(N_TA_FLOAT32));
 	setg(g, "Float64Array", mknative(N_TA_FLOAT64));
 	setg(g, "BigInt64Array", mknative(N_TA_BIGINT64));
@@ -64950,8 +64974,8 @@ if(root.tag != JsRead->VFUNC){
 		setplain(taproto, tgn, mkobj(tga));
 		markhidden(taproto, tgn);
 	}
-	taprotos = array[11] of ref JsRead->Obj;
-	for(tpi := 0; tpi < 11; tpi++){
+	taprotos = array[12] of ref JsRead->Obj;
+	for(tpi := 0; tpi < 12; tpi++){
 		tp2 := ref JsRead->Obj;
 		tp2.nkind = OK_PLAIN;
 		tp2.proto = taproto;
@@ -64964,7 +64988,7 @@ if(root.tag != JsRead->VFUNC){
 			P_NONENUM | P_NONWRITE | P_NONCONF, 1);
 		taprotos[tpi] = tp2;
 	# the constructors carry the same read-only BYTES_PER_ELEMENT
-	for(tci := 0; tci < 11; tci++){
+	for(tci := 0; tci < 12; tci++){
 		cp2 := getnatprop(N_TA_INT8 + tci);
 		setplain(cp2, "BYTES_PER_ELEMENT",
 			mkint(tabytes(TA_INT8 + tci)));

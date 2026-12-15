@@ -152,6 +152,7 @@ tmplsite: int;
 asyncparse: int;
 genparse: int;
 inparams: int;
+noyield: int;
 noin: int;
 evalhomev: JsRead->V;
 evalsuperv: JsRead->V;
@@ -1216,7 +1217,7 @@ parseFunctionExpr(asyncf: int): ref Node
 	name := "";
 	if(cur().k == TK_ID){
 		name = cur().s;
-		if(kwd(name) != 0)
+		if(kwd(name) != 0 || (gen != 0 && name == "yield"))
 			perr = "SyntaxError: reserved word as identifier";
 		tp++;
 	}
@@ -2217,7 +2218,11 @@ hasprivident(n: ref Node): int
 
 parseBinary(minp: int): ref Node
 {
+	savedny := noyield;
+	if(minp == 1)
+		noyield = 0;
 	left := parseUnary();
+	noyield = savedny;
 	if(left == nil) return nil;
 	for(;;){
 		if(cur().k != TK_PUNC && cur().k != TK_ID) break;
@@ -2230,10 +2235,13 @@ parseBinary(minp: int): ref Node
 			perr = "SyntaxError: unary operand in exponentiation";
 		tp++;
 		right: ref Node;
+		savedny2 := noyield;
+		noyield = 1;
 		if(op == "**")
 			right = parseBinary(p);
 		else
 			right = parseBinary(p + 1);
+		noyield = savedny2;
 		if(op == "in"){
 			if(isprivident(left) == 0 &&
 			   hasprivident(left) != 0)
@@ -2258,6 +2266,10 @@ parseUnary(): ref Node
 {
 	t := cur();
 	if(t.k == TK_ID && t.s == "yield" && genparse > 0){
+		if(noyield != 0){
+			perr = "SyntaxError: unexpected yield";
+			return mkid("yield");
+		}
 		if(inparams != 0)
 			perr = "SyntaxError: YieldExpression not permitted";
 		tp++;
