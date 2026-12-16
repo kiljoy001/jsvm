@@ -1,6 +1,6 @@
 implement JsRead;
 
-# Decode a QuickJS bytecode blob into the value/function tree.
+# Bytecode/value serializer and reader for the native Limbo compiler.
 include "sys.m";
 	sys: Sys;
 include "jsread.m";
@@ -104,7 +104,7 @@ leb(r: ref R): int
 	return v;
 }
 
-# QuickJS encodes signed values as zigzag LEB128, not sign-extended
+# signed values use zigzag LEB128 encoding
 sleb(r: ref R): int
 {
 	val := leb(r);
@@ -252,10 +252,11 @@ getfunc(r: ref R): ref Func
 	f.props = array[0] of Prop;
 	f.nprop = 0;
 	f.flags = u16(r);
-	if((f.flags & (1 << 13)) != 0)
-		f.flags = f.flags & ~(1 << 13);
-	else
-		f.flags = f.flags | (1 << 15);
+	if((f.flags & (1 << 13)) == 0){
+		fail(r, "unsupported legacy bytecode format");
+		return f;
+	}
+	f.flags = f.flags & ~(1 << 13);
 	f.jsmode = u8(r);
 	f.name = getatom(r);
 	f.nargs = leb(r);
@@ -274,7 +275,7 @@ getfunc(r: ref R): ref Func
 	i: int;
 	for(i = 0; i < nloc; i++){
 		nm := getatom(r);
-		f.locals[i] = Local(nm, leb(r), leb(r), u8(r));
+		f.locals[i] = Local(nm, u8(r));
 	}
 	f.closures = array[f.nclose] of Closure;
 	for(i = 0; i < f.nclose; i++){
@@ -1055,8 +1056,6 @@ wb_func(r: ref R, f: ref Func)
 	for(i := 0; i < len f.locals; i++){
 		l := f.locals[i];
 		wb_atom(wb_ensureatom(r, l.name));
-		wb_leb(big l.level);
-		wb_leb(big l.next);
 		wb_u8(l.flags & 255);
 	}
 	for(i = 0; i < len f.closures; i++){

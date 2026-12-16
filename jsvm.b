@@ -235,7 +235,7 @@ N_USING_STEP, N_USING_STEPERR,
 N_AGENT_START, N_AGENT_BROADCAST, N_AGENT_RECEIVE, N_AGENT_REPORT,
 N_AGENT_GETREPORT, N_AGENT_LEAVING, N_AGENT_SLEEP, N_AGENT_MONOTONIC,
 N_SHADOW_CTOR, N_SHADOW_EVALUATE, N_SHADOW_IMPORTVALUE,
-N_DIRECTEVALA, N_CTORAPPLY, N_ISEVAL: con iota;
+N_DIRECTEVALA, N_CTORAPPLY, N_ISEVAL, N_TOSTR: con iota;
 
 # Temporal instance classes (Obj.cls for OK_PLAIN instances)
 TD_NONE, TD_PDATE, TD_PTIME, TD_DATETIME, TD_DURATION, TD_INSTANT,
@@ -435,14 +435,7 @@ ECtx: adt {
 	callDepth:	int;
 	evalparent:	ref Frame;
 	pendingevalup:	ref Frame;
-	evalargscope:	int;
-	evalrootscope:	int;
-	evalargscopenext: int;
 	dynstrict:	int;
-	evalvisslots:	array of int;
-	nevalvis:	int;
-	evalvisslotsnext: array of int;
-	nevalvisnext:	int;
 	evalcaps:	array of ref Frame;
 	evalcapn:	int;
 	gbase:		int;
@@ -39097,12 +39090,6 @@ frnewtarget(fr: ref Frame): JsRead->V
 doeval(g: ref G, rr: ref JsRead->R, src: string, mode: int,
        recv: JsRead->V): JsRead->V
 {
-	na := evalargscopenext;
-	evalargscopenext = 0;
-	nav := evalvisslotsnext;
-	nan := nevalvisnext;
-	evalvisslotsnext = nil;
-	nevalvisnext = 0;
 	if(evalsrctrivial(src) != 0)
 		return mkundef();
 	if(jc == nil){
@@ -39126,32 +39113,9 @@ doeval(g: ref G, rr: ref JsRead->R, src: string, mode: int,
 	oldp := evalparent;
 	olds := dynstrict;
 	oldnt := newtargetv;
-	olda := evalargscope;
-	oldr := evalrootscope;
-	oldv := evalvisslots;
-	oldnv := nevalvis;
-	olddv: ref JsRead->Obj = nil;
-	didv := 0;
-	evalrootscope = 0;
-	if(mode == 1 && curfr != nil && curfr.f == rootfunc)
-		evalrootscope = 1;
-	if(mode == 1){
-		evalargscope = na;
-		evalvisslots = nav;
-		nevalvis = nan;
-	}else{
-		evalargscope = 0;
-		evalvisslots = nil;
-		nevalvis = 0;
-	}
 	if(mode == 1 && curfr != nil){
-		if(curfr.dynenv == nil){
+		if(curfr.dynenv == nil)
 			curfr.dynenv = frame_varenv(curfr);
-			if(curfr.dynenv != nil){
-				olddv = curfr.dynenv;
-				didv = 1;
-			}
-		}
 	}
 	if(mode == 1){
 		evalparent = curfr;
@@ -39183,10 +39147,6 @@ doeval(g: ref G, rr: ref JsRead->R, src: string, mode: int,
 		evalparent = oldp;
 		dynstrict = olds;
 		newtargetv = oldnt;
-		evalargscope = olda;
-		evalrootscope = oldr;
-		evalvisslots = oldv;
-		nevalvis = oldnv;
 		return rv;
 	} exception e {
 	"*" =>
@@ -39194,31 +39154,14 @@ doeval(g: ref G, rr: ref JsRead->R, src: string, mode: int,
 		evalparent = oldp;
 		dynstrict = olds;
 		newtargetv = oldnt;
-		evalargscope = olda;
-		evalrootscope = oldr;
-		evalvisslots = oldv;
-		nevalvis = oldnv;
 		raise e;
 	}
-}
-
-fisqjs(f: ref JsRead->Func): int
-{
-	if(f == nil)
-		return 0;
-	return (f.flags & (1 << 15)) != 0;
 }
 
 floccount(f: ref JsRead->Func): int
 {
 	if(f == nil)
 		return 0;
-	if(fisqjs(f) != 0){
-		n := len f.locals - f.nargs;
-		if(n < 0)
-			n = 0;
-		return n;
-	}
 	return len f.locals;
 }
 
@@ -39226,71 +39169,15 @@ flocname(f: ref JsRead->Func, slot: int): string
 {
 	if(f == nil)
 		return "";
-	if(fisqjs(f) != 0){
-		j := f.nargs + slot;
-		if(j >= 0 && j < len f.locals)
-			return f.locals[j].name;
-		return "";
-	}
 	if(slot >= 0 && slot < len f.locals)
 		return f.locals[slot].name;
 	return "";
-}
-
-floclevel(f: ref JsRead->Func, slot: int): int
-{
-	if(f == nil || fisqjs(f) == 0)
-		return 0;
-	j := f.nargs + slot;
-	if(j >= 0 && j < len f.locals)
-		return f.locals[j].level;
-	return 0;
-}
-
-# does a serialized quickjs eval scope operand select the argument scope?
-evalscope_is_arg(f: ref JsRead->Func, scopev: int): int
-{
-	if(f == nil || fisqjs(f) == 0)
-		return 0;
-	i := scopev - 2;
-	for(it := 0; it < 1024 && i >= 0; it++){
-		j := f.nargs + i;
-		if(j < 0 || j >= len f.locals)
-			return 0;
-		i = f.locals[j].next - 1;
-	}
-	if(i == -2)
-		return 1;
-	return 0;
-}
-
-evalscope_fill(f: ref JsRead->Func, scopev: int)
-{
-	evalvisslotsnext = nil;
-	nevalvisnext = 0;
-	if(f == nil || fisqjs(f) == 0)
-		return;
-	i := scopev - 2;
-	for(it := 0; it < 1024 && i >= 0; it++){
-		j := f.nargs + i;
-		if(j < 0 || j >= len f.locals)
-			break;
-		na := array[nevalvisnext + 1] of int;
-		for(k := 0; k < nevalvisnext; k++)
-			na[k] = evalvisslotsnext[k];
-		na[nevalvisnext] = i;
-		evalvisslotsnext = na;
-		nevalvisnext++;
-		i = f.locals[j].next - 1;
-	}
 }
 
 dynslotget(fr: ref Frame, idx: int): JsRead->V
 {
 	if(idx < fr.f.nargs)
 		return argget(fr, idx);
-	if(fisqjs(fr.f) != 0)
-		return locget(fr, idx - fr.f.nargs);
 	return locget(fr, idx);
 }
 
@@ -39322,10 +39209,7 @@ dynslotset(fr: ref Frame, idx: int, v: JsRead->V)
 		argset(fr, idx, v);
 		return;
 	}
-	if(fisqjs(fr.f) != 0)
-		locset(fr, idx - fr.f.nargs, v);
-	else
-		locset(fr, idx, v);
+	locset(fr, idx, v);
 }
 
 frame_varenv(fr: ref Frame): ref JsRead->Obj
@@ -39382,41 +39266,26 @@ dynbase(): ref Frame
 	return evalparent;
 }
 
-dynwithobj1(fr: ref Frame, name: string): JsRead->V
+dynwithslot(fr: ref Frame, name: string, cap: int): int
 {
-	for(f := fr; f != nil; f = f.evalup){
-		if(f.f == nil)
-			continue;
-		ns := floccount(f.f);
-		for(i := ns - 1; i >= 0; i--){
-			wnm0 := flocname(f.f, i);
-			if(len wnm0 < 7 || wnm0[0:5] != "<with")
+	if(fr == nil || fr.f == nil)
+		return -1;
+	ns := floccount(fr.f);
+	for(i := ns - 1; i >= 0; i--){
+		wnm0 := flocname(fr.f, i);
+		if(cap == 0){
+			if(len wnm0 < 5 || wnm0[0:5] != "<with")
 				continue;
-			wv := locget(f, i);
-			if(hasprop(wv, name, 0) != 0 &&
-			   scopable(wv, name) != 0)
-				return wv;
+		}else{
+			if(len wnm0 < 3 || wnm0[0:3] != "<cw")
+				continue;
 		}
+		wv := locget(fr, i);
+		if(hasprop(wv, name, 0) != 0 &&
+		   scopable(wv, name) != 0)
+			return i;
 	}
-	return mkundef();
-}
-
-dynwithobj(fr: ref Frame, name: string): JsRead->V
-{
-	wv := dynwithobj1(fr, name);
-	if(wv.tag != JsRead->VUNDEF)
-		return wv;
-	if(evalparent != nil)
-		return dynwithobj1(evalparent, name);
-	return mkundef();
-}
-
-dynwith(fr: ref Frame, name: string): (int, JsRead->V)
-{
-	wv := dynwithobj(fr, name);
-	if(wv.tag != JsRead->VUNDEF)
-		return (1, getprop(wv, name));
-	return (0, mkundef());
+	return -1;
 }
 
 dynfind(fr: ref Frame, name: string): int
@@ -39435,12 +39304,8 @@ dynfind(fr: ref Frame, name: string): int
 			if(aj < len f.locals &&
 			   (f.locals[aj].flags & 16r80) != 0)
 				continue;
-			if(flocname(f, aj) == hn){
-				if(fisqjs(f) != 0)
-					aslot = f.nargs + aj;
-				else
-					aslot = aj;
-			}
+			if(flocname(f, aj) == hn)
+				aslot = aj;
 		}
 		if(aslot >= 0)
 			return aslot;
@@ -39456,34 +39321,34 @@ dynfind(fr: ref Frame, name: string): int
 	for(i = 0; i < ns; i++){
 		if(i < len f.locals && (f.locals[i].flags & 16r80) != 0)
 			continue;
-		if(evalargscope != 0 || evalrootscope != 0){
-			vis := 0;
-			for(vi := 0; vi < nevalvis; vi++)
-				if(evalvisslots[vi] == i)
-					vis = 1;
-			if(vis == 0)
-				continue;
-		}
-		if(flocname(f, i) == name){
-			if(fisqjs(f) != 0)
-				best = f.nargs + i;
-			else
-				best = i;
-		}
+		if(flocname(f, i) == name)
+			best = i;
 	}
 	return best;
 }
 
-dynlocate1(fr: ref Frame, name: string):
+dynfindwith1(fr: ref Frame, name: string, usewith: int):
 	(int, ref Frame, int)
 {
 	for(; fr != nil; fr = fr.evalup){
-		idx := dynfind(fr, name);
-		if(idx >= 0)
-			return (1, fr, idx);
+		if(usewith != 0){
+			ws := dynwithslot(fr, name, 0);
+			if(ws >= 0)
+				return (5, fr, ws);
+		}
+		if(fr.f != nil){
+			idx := dynfind(fr, name);
+			if(idx >= 0)
+				return (1, fr, idx);
+		}
 		if(fr.dynenv != nil &&
 		   hasplain(fr.dynenv, name))
 			return (2, fr, 0);
+		if(usewith != 0){
+			ws2 := dynwithslot(fr, name, 1);
+			if(ws2 >= 0)
+				return (5, fr, ws2);
+		}
 		if(fr.f != nil){
 			for(ci := 0; ci < len fr.f.closures; ci++)
 				if(fr.f.closures[ci].name == name)
@@ -39494,15 +39359,21 @@ dynlocate1(fr: ref Frame, name: string):
 }
 
 # locate a dynamic eval binding along the eval caller chain
-dynlocate(fr: ref Frame, name: string):
+dynlocateW(fr: ref Frame, name: string, usewith: int):
 	(int, ref Frame, int)
 {
-	(k, f, i) := dynlocate1(fr, name);
+	(k, f, i) := dynfindwith1(fr, name, usewith);
 	if(k != 0)
 		return (k, f, i);
 	if(evalparent != nil)
-		return dynlocate1(evalparent, name);
+		return dynfindwith1(evalparent, name, usewith);
 	return (0, nil, 0);
+}
+
+dynlocate(fr: ref Frame, name: string):
+	(int, ref Frame, int)
+{
+	return dynlocateW(fr, name, 1);
 }
 
 dynvarframe(fr: ref Frame): ref Frame
@@ -40349,6 +40220,8 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		}
 		return mkbool(ok);
 	}
+	if(id == N_TOSTR)
+		return mkstr(symstr(argat(argv, 0)));
 	if(id >= N_AGENT_START && id <= N_AGENT_MONOTONIC)
 		return agent_native(g, rr, id, argv);
 	if(id >= N_SHADOW_CTOR && id <= N_SHADOW_IMPORTVALUE)
@@ -53506,14 +53379,11 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			nm = propekey(argv[0]);
 		if(nm == "")
 			return mkundef();
-		(lk, lf, li) := dynlocate(evalparent, nm);
+		(lk, lf, li) := dynlocateW(evalparent, nm, 0);
 		if(lk == 1){
 			lex0 := 0;
 			if(lf != nil && lf.f != nil){
-				slot0 := li;
-				idx0 := slot0;
-				if(fisqjs(lf.f) != 0)
-					idx0 = slot0 - lf.f.nargs;
+				idx0 := li;
 				if(idx0 >= 0 && idx0 < len lf.f.locals){
 					fl0 := lf.f.locals[idx0].flags;
 					if((fl0 & 16r20) != 0 ||
@@ -53524,7 +53394,6 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			if(lex0 != 0)
 				errthrow(E_SYNTAX,
 					"redeclaration of " + nm);
-			return mkundef();
 		}else if(lk == 2)
 			return mkundef();
 		vf := dynvarframe(evalparent);
@@ -53606,20 +53475,15 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(argv != nil && len argv >= 1)
 			nm = propekey(argv[0]);
 		base0 := dynbase();
-		(wk0, wv0) := dynwith(base0, nm);
-		if(wk0 != 0)
-			return wv0;
-		rootish := dynrootish(base0);
-		if(rootish == 0 || find(g, nm) < 0 ||
-		   (evalrootscope != 0 && nevalvis > 0)){
-			(lk, lf, li) := dynlocate(base0, nm);
-			if(lk == 1)
-				return dynslotget(lf, li);
-			if(lk == 2)
-				return getplain(lf.dynenv, nm);
-			if(lk == 3)
-				return vrefget(lf, li);
-		}
+		(lk, lf, li) := dynlocate(base0, nm);
+		if(lk == 1)
+			return dynslotget(lf, li);
+		if(lk == 2)
+			return getplain(lf.dynenv, nm);
+		if(lk == 3)
+			return vrefget(lf, li);
+		if(lk == 5)
+			return getprop(locget(lf, li), nm);
 		gi := find(g, nm);
 		if(gi >= 0)
 			return g.vals[gi];
@@ -53634,6 +53498,11 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			nm = propekey(argv[0]);
 		base := dynbase();
 		(lk, lf, li) := dynlocate(base, nm);
+		if(lk == 5){
+			rvw := mkref(nm, 5, 0);
+			rvw.o.pval = locget(lf, li);
+			return rvw;
+		}
 		if(lk == 1){
 			if(li < lf.f.nargs)
 				return mkref(nm, 2, li);
@@ -53653,20 +53522,15 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 		if(argv != nil && len argv >= 1)
 			nm = propekey(argv[0]);
 		base1 := dynbase();
-		(wk1, wv1) := dynwith(base1, nm);
-		if(wk1 != 0)
-			return wv1;
-		rootish := dynrootish(base1);
-		if(rootish == 0 || find(g, nm) < 0 ||
-		   (evalrootscope != 0 && nevalvis > 0)){
-			(lk, lf, li) := dynlocate(base1, nm);
-			if(lk == 1)
-				return dynslotget(lf, li);
-			if(lk == 2)
-				return getplain(lf.dynenv, nm);
-			if(lk == 3)
-				return vrefget(lf, li);
-		}
+		(lk, lf, li) := dynlocate(base1, nm);
+		if(lk == 1)
+			return dynslotget(lf, li);
+		if(lk == 2)
+			return getplain(lf.dynenv, nm);
+		if(lk == 3)
+			return vrefget(lf, li);
+		if(lk == 5)
+			return getprop(locget(lf, li), nm);
 		gi := find(g, nm);
 		if(gi < 0){
 			lxi := lxfind(nm);
@@ -53703,9 +53567,16 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 			return v;
 		}
 		base2 := dynbase();
-		if(id != N_DYNSETVAR){
-			wo2 := dynwithobj(base2, nm);
-			if(wo2.tag != JsRead->VUNDEF){
+		lk := 0;
+		lf: ref Frame = nil;
+		li := -1;
+		rootish := dynrootish(base2);
+		if(id == N_DYNSETVAR)
+			(lk, lf, li) = dynlocateW(base2, nm, 0);
+		else{
+			(lk, lf, li) = dynlocate(base2, nm);
+			if(lk == 5){
+				wo2 := locget(lf, li);
 				setok = 1;
 				setprop(wo2, nm, v);
 				if(setok == 0 && dstric != 0)
@@ -53713,13 +53584,6 @@ native(id: int, g: ref G, rr: ref JsRead->R, recv: JsRead->V, argv: array of JsR
 				return v;
 			}
 		}
-		lk := 0;
-		lf: ref Frame = nil;
-		li := -1;
-		rootish := dynrootish(base2);
-		if(rootish == 0 || find(g, nm) < 0 ||
-		   (evalrootscope != 0 && nevalvis > 0))
-			(lk, lf, li) = dynlocate(base2, nm);
 		if(lk == 1){
 			if(dynslotconst(lf, li))
 				typethrow("assignment to constant variable");
@@ -58867,14 +58731,25 @@ gsetchk(g: ref G, name: string, v: JsRead->V)
 			typethrow("attempt to set a readonly property");
 		return;
 	}
-	setg(g, name, v);
 	if(curgobj != nil && hasplain(curgobj, name)){
 		raw := getplain(curgobj, name);
-		if(!(raw.tag == JsRead->VOBJ &&
-		   raw.o.nkind == OK_ACCESSOR) &&
-		   (pfget(curgobj, name) & P_NONWRITE) == 0)
-			setplain(curgobj, name, v);
+		if(raw.tag == JsRead->VOBJ &&
+		   raw.o.nkind == OK_ACCESSOR){
+			setok = 1;
+			setprop(mkobj(curgobj), name, v);
+			if(setok == 0 && curstrict != 0)
+				typethrow("attempt to set a readonly property");
+			return;
+		}
+		if((pfget(curgobj, name) & P_NONWRITE) != 0){
+			if(curstrict != 0)
+				typethrow("attempt to set a readonly property");
+			return;
+		}
 	}
+	setg(g, name, v);
+	if(curgobj != nil && hasplain(curgobj, name))
+		setplain(curgobj, name, v);
 }
 
 getg(g: ref G, name: string): JsRead->V
@@ -59335,13 +59210,6 @@ framepool: array of ref Frame;
 nframepool: int;
 evalparent: ref Frame;
 pendingevalup: ref Frame;
-evalargscope: int;
-evalrootscope: int;
-evalargscopenext: int;
-evalvisslots: array of int;
-nevalvis: int;
-evalvisslotsnext: array of int;
-nevalvisnext: int;
 dynstrict: int;
 rootfunc: ref JsRead->Func;
 evalcaps: array of ref Frame;
@@ -60029,14 +59897,7 @@ ctxsave(c: ref ECtx)
 	c.callDepth = callDepth;
 	c.evalparent = evalparent;
 	c.pendingevalup = pendingevalup;
-	c.evalargscope = evalargscope;
-	c.evalrootscope = evalrootscope;
-	c.evalargscopenext = evalargscopenext;
 	c.dynstrict = dynstrict;
-	c.evalvisslots = evalvisslots;
-	c.nevalvis = nevalvis;
-	c.evalvisslotsnext = evalvisslotsnext;
-	c.nevalvisnext = nevalvisnext;
 	c.evalcaps = evalcaps;
 	c.evalcapn = evalcapn;
 	c.gbase = gbase;
@@ -60078,14 +59939,7 @@ ctxload(c: ref ECtx)
 	callDepth = c.callDepth;
 	evalparent = c.evalparent;
 	pendingevalup = c.pendingevalup;
-	evalargscope = c.evalargscope;
-	evalrootscope = c.evalrootscope;
-	evalargscopenext = c.evalargscopenext;
 	dynstrict = c.dynstrict;
-	evalvisslots = c.evalvisslots;
-	nevalvis = c.nevalvis;
-	evalvisslotsnext = c.evalvisslotsnext;
-	nevalvisnext = c.nevalvisnext;
 	evalcaps = c.evalcaps;
 	evalcapn = c.evalcapn;
 	gbase = c.gbase;
@@ -60696,14 +60550,7 @@ shadow_load(r: ref Realm)
 	curfr = nil;
 	evalparent = nil;
 	pendingevalup = nil;
-	evalargscope = 0;
-	evalrootscope = 0;
-	evalargscopenext = 0;
 	dynstrict = 0;
-	evalvisslots = nil;
-	nevalvis = 0;
-	evalvisslotsnext = nil;
-	nevalvisnext = 0;
 }
 
 shadow_clonebase(src: ref G, lim: int): ref G
@@ -61933,6 +61780,13 @@ refset(g: ref G, fr: ref Frame, rv: JsRead->V, val: JsRead->V)
 {
 	if(rv.tag != JsRead->VOBJ || rv.o.nkind != OK_REF)
 		return;
+	if(rv.o.refkind == 5){
+		setok = 1;
+		setprop(rv.o.pval, rv.o.boxed, val);
+		if(setok == 0 && curstrict != 0)
+			typethrow("attempt to set a readonly property");
+		return;
+	}
 	if(rv.o.refkind == 0){
 		nmr := rv.o.boxed;
 		lxi := lxfind(nmr);
@@ -61984,6 +61838,8 @@ refget(g: ref G, fr: ref Frame, rv: JsRead->V): JsRead->V
 {
 	if(rv.tag != JsRead->VOBJ || rv.o.nkind != OK_REF)
 		return mkundef();
+	if(rv.o.refkind == 5)
+		return getprop(rv.o.pval, rv.o.boxed);
 	if(rv.o.refkind == 0){
 		nmr := rv.o.boxed;
 		lxi := lxfind(nmr);
@@ -66935,56 +66791,13 @@ vrefget(fr: ref Frame, i: int): JsRead->V
 	return v;
 }
 
-qjslocput(fr: ref Frame, slot: int, v: JsRead->V)
+locput(fr: ref Frame, slot: int, v: JsRead->V)
 {
-	if(fr.f != nil && (fr.f.flags & (1 << 15)) != 0 &&
-	   fr.f.ndef < fr.f.nargs && fr.cells != nil &&
-	   slot >= 0 && slot < len fr.cells &&
-	   fr.cells[slot] != nil){
-		idx0 := fr.f.nargs + slot;
-		if(idx0 >= 0 && idx0 < len fr.f.locals &&
-		   fr.f.locals[idx0].name == "arguments"){
-			nc := ref JsRead->Obj;
-			nc.nkind = OK_REF;
-			nc.pval = v;
-			fr.cells[slot] = nc;
-			return;
-		}
-	}
 	if(fr.cells != nil && slot >= 0 && slot < len fr.cells &&
 	   fr.cells[slot] != nil)
 		fr.cells[slot].pval = v;
 	else if(slot >= 0 && slot < len fr.loc)
 		fr.loc[slot] = v;
-	if(fr.f == nil || (fr.f.flags & (1 << 15)) == 0 ||
-	   (fr.f.jsmode & 1) != 0)
-		return;
-	idx := fr.f.nargs + slot;
-	if(idx < 0 || idx >= len fr.f.locals)
-		return;
-	ld := fr.f.locals[idx];
-	if((ld.flags & 16r3f) != 16r21 || ld.level == 0)
-		return;
-
-	for(j := fr.f.nargs; j < len fr.f.locals; j++){
-		od := fr.f.locals[j];
-		if(od.name == ld.name && od.level > 0 &&
-		   od.level < ld.level)
-			return;
-	}
-	for(j2 := fr.f.nargs; j2 < len fr.f.locals; j2++){
-		od2 := fr.f.locals[j2];
-		if(od2.name == ld.name && od2.level == 0 &&
-		   (od2.flags & 16r1f) == 0){
-			if(fr.cells != nil &&
-			   j2 >= fr.f.nargs &&
-			   j2 - fr.f.nargs < len fr.cells &&
-			   fr.cells[j2 - fr.f.nargs] != nil)
-				fr.cells[j2 - fr.f.nargs].pval = v;
-			else
-				fr.loc[j2 - fr.f.nargs] = v;
-		}
-	}
 }
 
 vrefset(fr: ref Frame, i: int, v: JsRead->V)
@@ -67253,7 +67066,7 @@ addbrand(obj: JsRead->V, home: JsRead->V)
 		if(home.tag != JsRead->VOBJ && home.tag != JsRead->VFUNC)
 			typethrow("invalid brand operand");
 		privcount++;
-		k = "#brand:" + sys->sprint("%d", privcount);
+		k = "@@brand:" + sys->sprint("%d", privcount);
 		if(home.tag == JsRead->VOBJ)
 			setplain(home.o, "@@brandkey", mkstr(k));
 		else
@@ -68810,7 +68623,6 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			}
 		K_EVAL =>
 			argc := op16(fr.f.code, fr.pc);
-			scopev := op16(fr.f.code, fr.pc + 2);
 			fr.pc += 4;
 			argv := array[argc] of JsRead->V;
 			for(i := argc - 1; i >= 0; i--)
@@ -68822,14 +68634,9 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 					pushv(fr, mkundef());
 				else if(argv[0].tag != JsRead->VSTR)
 					pushv(fr, argv[0]);
-				else{
-					evalargscopenext =
-						evalscope_is_arg(fr.f,
-							scopev);
-					evalscope_fill(fr.f, scopev);
+				else
 					pushv(fr, doeval(g, rr,
 						argv[0].s, 1, fr.thisv));
-				}
 			}else{
 				if(fr.pc < len fr.f.code &&
 				   kind[int fr.f.code[fr.pc]] == K_RETURN){
@@ -68905,10 +68712,10 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 					kind[op] - K_GET_LOC0));
 		K_PUT_LOC0 or K_PUT_LOC1 or K_PUT_LOC2 or K_PUT_LOC3 =>
 			fr.sp--;
-			qjslocput(fr, kind[op] - K_PUT_LOC0,
+			locput(fr, kind[op] - K_PUT_LOC0,
 				fr.stk[fr.sp]);
 		K_SET_LOC0 or K_SET_LOC1 or K_SET_LOC2 or K_SET_LOC3 =>
-			qjslocput(fr, kind[op] - K_SET_LOC0,
+			locput(fr, kind[op] - K_SET_LOC0,
 				fr.stk[fr.sp-1]);
 		K_GET_LOC_CHECK =>
 			lv := locget(fr, op16(fr.f.code, fr.pc));
@@ -68928,7 +68735,7 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			li1 := op16(fr.f.code, fr.pc);
 			fr.pc += 2;
 			fr.sp--;
-			qjslocput(fr, li1, fr.stk[fr.sp]);
+			locput(fr, li1, fr.stk[fr.sp]);
 		K_PUT_LOC_CHECK =>
 			li2 := op16(fr.f.code, fr.pc);
 			fr.pc += 2;
@@ -68944,7 +68751,7 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 				fr.cells[ci] = nil;
 			}
 		K_SET_LOC =>
-			qjslocput(fr, op16(fr.f.code, fr.pc),
+			locput(fr, op16(fr.f.code, fr.pc),
 				fr.stk[fr.sp-1]);
 			fr.pc += 2;
 		K_GET_ARG0 or K_GET_ARG1 or K_GET_ARG2 or K_GET_ARG3 =>
@@ -69372,6 +69179,14 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 						mkstr(nm))));
 					continue;
 				}
+				if(lkD == 5){
+					okw := delprop(locget(lfD, liD),
+						mkstr(nm));
+					if(okw == 0 && curstrict != 0)
+						typethrow("Cannot delete property");
+					pushv(fr, mkbool(okw));
+					continue;
+				}
 			}
 			okd := 1;
 			gid := find(g, nm);
@@ -69442,9 +69257,9 @@ runframe0(g: ref G, rr: ref JsRead->R, fr: ref Frame): JsRead->V
 			li9 := int fr.f.code[fr.pc];
 			fr.pc++;
 			fr.sp--;
-			qjslocput(fr, li9, fr.stk[fr.sp]);
+			locput(fr, li9, fr.stk[fr.sp]);
 		K_SET_LOC8 =>
-			qjslocput(fr, int fr.f.code[fr.pc],
+			locput(fr, int fr.f.code[fr.pc],
 				fr.stk[fr.sp-1]);
 			fr.pc++;
 		K_OBJECT =>
@@ -73798,6 +73613,7 @@ if(root.tag != JsRead->VFUNC){
 	setg(g, "__directevala", mknative(N_DIRECTEVALA));
 	setg(g, "__ctorapply", mknative(N_CTORAPPLY));
 	setg(g, "__iseval", mknative(N_ISEVAL));
+	setg(g, " <tostr>", mknative(N_TOSTR));
 	setg(g, "__dynget", mknative(N_DYNGET));
 	setg(g, "__dynref", mknative(N_DYNREF));
 	tdzobj = ref JsRead->Obj;

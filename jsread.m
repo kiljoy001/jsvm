@@ -20,8 +20,6 @@ Then: adt {
 
 Local: adt {
 	name:	string;
-	level:	int;
-	next:	int;
 	flags:	int;
 };
 

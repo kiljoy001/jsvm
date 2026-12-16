@@ -1,7 +1,7 @@
 implement JsDump;
 
 #
-# Print a QuickJS bytecode blob: jsread decodes it, jsmeta names the
+# Print a bytecode blob: jsread decodes it, jsmeta names the
 # opcodes.
 #
 include "sys.m";
@@ -180,9 +180,8 @@ printfunc(f: ref JsRead->Func, ind: string)
 		f.nclose, f.ncpool, f.nstack, f.bclen);
 	i: int;
 	for(i = 0; i < len f.locals; i++)
-		sys->print("%s  var %d: %s level=%d next=%d flags=%4ux\n",
-			ind, i, f.locals[i].name, f.locals[i].level,
-			f.locals[i].next, f.locals[i].flags);
+		sys->print("%s  var %d: %s flags=%4ux\n",
+			ind, i, f.locals[i].name, f.locals[i].flags);
 	for(i = 0; i < len f.closures; i++)
 		sys->print("%s  closure %d: %s idx=%d flags=%4ux\n",
 			ind, i, f.closures[i].name, f.closures[i].idx,

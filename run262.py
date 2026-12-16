@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """
-run262 - run test262 through qjsbc + jsvm.
+run262 - run test262 through the native jsbc compiler + jsvm.
 
     run262.py [test262-root] [--full] [--dirs a,b] [--limit N]
               [--jobs N] [--timeout S] [--verbose] [--slow S] [--json PATH]
 
 Environment: TEST262_ROOT or the first argument, JSVM_EMU_ROOT (an Inferno
-root containing emu, dis/sh.dis and the jsvm modules), JSVM_WORK for scratch
-files, and QJSBC to use a QuickJS-based compiler instead of jsvm's jsbc.dis.
+root containing emu, dis/sh.dis and the jsvm modules), and JSVM_WORK for
+scratch files.
 
 Each test read its frontmatter, gets `harness/assert.js` plus the
-requested `harness/` includes, is compiled with qjsbc, and is run under
+requested `harness/` includes, is compiled with jsbc, and is run under
 jsvm in emu.
 
 Two kinds of test are kept apart in the summary:
@@ -48,7 +48,6 @@ ROOT = os.environ.get("TEST262_ROOT") or os.path.normpath(
     os.path.join(HERE, "..", "test262"))
 EMU_ROOT = os.environ.get("JSVM_EMU_ROOT", "/tmp/opencode/infernode-run")
 EMU = EMU_ROOT + "/emu"
-QJSBC = os.environ.get("QJSBC", "")
 WORK = os.environ.get("JSVM_WORK", "/tmp/opencode")
 _wrcounter = 0
 _wrlock = threading.Lock()
@@ -72,12 +71,6 @@ def compile_jsbc(js_path, bc_path, is_module, timeout):
 
     Returns (returncode, stdout, stderr) like subprocess.run.
     """
-    if QJSBC:
-        cmd = [QJSBC, js_path, bc_path]
-        if is_module:
-            cmd.append("-m")
-        return subprocess.run(cmd, capture_output=True, text=True,
-                              timeout=timeout)
     global _wrcounter
     with _wrlock:
         _wrcounter += 1
@@ -232,7 +225,7 @@ def module_bundle(path, opts):
     with _modlock:
         if d in _moddone:
             return _moddone[d]
-        stamp = QJSBC or os.path.join(EMU_ROOT, "dis", "jscomp.dis")
+        stamp = os.path.join(EMU_ROOT, "dis", "jscomp.dis")
         h = hashlib.sha1((d + str(os.path.getmtime(stamp)) +
                           str(os.path.getmtime(__file__))).encode()).hexdigest()[:12]
         out = os.path.join(EMU_ROOT, "mods", h)
@@ -448,7 +441,7 @@ def run_one(path, opts):
         msg = (r.stderr or "").strip().splitlines()
         # a valid test that the front end rejects is a compile failure, but
         # some suites deliberately use syntax the compiler does not know
-        return ("compile-fail", msg[-1] if msg else "qjsbc exit %d" % r.returncode,
+        return ("compile-fail", msg[-1] if msg else "jsbc exit %d" % r.returncode,
                 time.time() - t0, rel)
 
     t1 = time.time()
@@ -565,9 +558,7 @@ def main():
             json_path = args[i]
         i += 1
 
-    if QJSBC and not os.path.exists(QJSBC):
-        sys.exit("missing qjsbc; run ./build.sh")
-    if not QJSBC and not os.path.exists(EMU_ROOT + "/dis/jsbc.dis"):
+    if not os.path.exists(EMU_ROOT + "/dis/jsbc.dis"):
         sys.exit("missing jsbc.dis; run ./build.sh")
     if not os.path.exists(EMU_ROOT + "/dis/jsvm.dis"):
         sys.exit("missing jsvm.dis; run ./build.sh")

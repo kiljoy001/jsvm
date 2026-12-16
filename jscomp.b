@@ -78,6 +78,12 @@ F_ASYNC: con 16r2000;
 F_METHOD: con 16r4000;
 F_NAMEDEXPR: con 16r8000;
 
+# eval/function capability bits (evallow and native Func.flags)
+EV_NEWTARGET: con 16r800;
+EV_SUPERCALL: con 4;
+EV_SUPERPROP: con 16r100;
+EV_ARGUMENTS: con 16r200;
+
 OF_COMPUTED: con 1;
 OF_METHOD: con 2;
 OF_GET: con 4;
@@ -189,6 +195,11 @@ perr: string;
 srcs: string;
 lexp0: int;
 lexp1: int;
+lexca: int;
+lexcg: int;
+lexsn: int;
+lexsa: array of int;
+lexsg: array of int;
 # capabilities inherited by eval code: 0x40 new.target, 0x80 super(),
 # 0x100 super.prop, 0x200 arguments
 evallow: int;
@@ -198,6 +209,7 @@ has_evalactive: int;
 forceRename: int;
 annexnames: array of string;
 cvskipfunc: int;
+optshifttrue: int;
 topnames: array of string;
 nbfn: int;
 ncatch: int;
@@ -792,7 +804,91 @@ pushtmpl()
 
 rxbad: int;
 rgnames: array of string;
+rgsigs: array of string;
 rgnamesn: int;
+propNames: array of string;
+propStr: array of int;
+propN: int;
+propLoaded: int;
+
+propLoad(): int
+{
+	if(propLoaded != 0)
+		return propLoaded == 1;
+	propLoaded = -1;
+	if(sys == nil)
+		sys = load Sys Sys->PATH;
+	fd := sys->open("/lib/regexprops", Sys->OREAD);
+	if(fd == nil)
+		return 0;
+	all := array[2097152] of byte;
+	sz := sys->pread(fd, all, len all, big 0);
+	if(sz <= 8 || all[0] != byte 'R' || all[1] != byte 'X' ||
+	   all[2] != byte 'P' || all[3] != byte '2')
+		return 0;
+	n := (int all[4] << 24) | (int all[5] << 16) |
+		(int all[6] << 8) | int all[7];
+	if(n <= 0 || n > 100000)
+		return 0;
+	p := 8;
+	names := array[n] of string;
+	strs := array[n] of int;
+	nn := 0;
+	for(i := 0; i < n; i++){
+		if(p + 2 > sz)
+			return 0;
+		nl := (int all[p] << 8) | int all[p+1];
+		p += 2;
+		if(nl <= 0 || p + nl + 4 > sz)
+			return 0;
+		names[nn] = string all[p:p+nl];
+		p += nl;
+		off := (int all[p] << 24) | (int all[p+1] << 16) |
+			(int all[p+2] << 8) | int all[p+3];
+		p += 4;
+		if(off >= 0 && off + 8 <= sz){
+			nr := (int all[off] << 24) |
+				(int all[off+1] << 16) |
+				(int all[off+2] << 8) |
+				int all[off+3];
+			sp := off + 4 + nr * 8;
+			if(nr >= 0 && sp + 4 <= sz){
+				ns := (int all[sp] << 24) |
+					(int all[sp+1] << 16) |
+					(int all[sp+2] << 8) |
+					int all[sp+3];
+				if(ns > 0)
+					strs[nn] = 1;
+			}
+		}
+		nn++;
+	}
+	propNames = names;
+	propStr = strs;
+	propN = nn;
+	propLoaded = 1;
+	return 1;
+}
+
+propExists(nm: string): int
+{
+	if(propLoad() == 0)
+		return 1;
+	for(i := 0; i < propN; i++)
+		if(propNames[i] == nm)
+			return 1;
+	return 0;
+}
+
+propIsString(nm: string): int
+{
+	if(propLoad() == 0)
+		return 0;
+	for(i := 0; i < propN; i++)
+		if(propNames[i] == nm)
+			return propStr[i];
+	return 0;
+}
 
 rxnameexists(nm: string): int
 {
@@ -819,10 +915,6 @@ rxgname(pat: string, i: int, uni: int): (int, string)
 				return (-1, "");
 			}
 			if(j + 2 < len pat && pat[j+2] == '{'){
-				if(uni == 0){
-					rxbad = 1;
-					return (-1, "");
-				}
 				k := j + 3;
 				hx := 0;
 				cont := 0;
@@ -860,8 +952,29 @@ rxgname(pat: string, i: int, uni: int): (int, string)
 					}
 					hx = hx * 16 + d;
 				}
-				c = hx;
 				j += 6;
+				if(hx >= 16rD800 && hx <= 16rDBFF &&
+				   j + 5 < len pat && pat[j] == '\\' &&
+				   pat[j+1] == 'u' && pat[j+2] != '{'){
+					lo := 0;
+					okl := 1;
+					for(kx = 0; kx < 4; kx++){
+						d := hexval(int pat[j+2+kx]);
+						if(d < 0){
+							okl = 0;
+							break;
+						}
+						lo = lo * 16 + d;
+					}
+					if(okl != 0 && lo >= 16rDC00 &&
+					   lo <= 16rDFFF){
+						hx = 16r10000 +
+						  ((hx - 16rD800) << 10) +
+						  (lo - 16rDC00);
+						j += 6;
+					}
+				}
+				c = hx;
 			}
 		}else{
 			j++;
@@ -1001,7 +1114,7 @@ rxncaps(pat: string): int
 }
 
 rxescpat(pat: string, i: int, uni: int, vf: int,
-         ngroups: int, incl: int): int
+         ngroups: int, incl: int, negclass: int): int
 {
 	if(i + 1 >= len pat){
 		rxbad = 1;
@@ -1038,6 +1151,7 @@ rxescpat(pat: string, i: int, uni: int, vf: int,
 			}
 			j := i + 3;
 			cont := 0;
+			nm := "";
 			while(j < len pat && pat[j] != '}'){
 				ch := int pat[j];
 				if(!((ch >= 'a' && ch <= 'z') ||
@@ -1047,10 +1161,21 @@ rxescpat(pat: string, i: int, uni: int, vf: int,
 					rxbad = 1;
 					return -1;
 				}
+				nm += pat[j:j+1];
 				j++;
 				cont++;
 			}
 			if(j >= len pat || cont == 0){
+				rxbad = 1;
+				return -1;
+			}
+			if(propExists(nm) == 0){
+				rxbad = 1;
+				return -1;
+			}
+			if(propIsString(nm) != 0 &&
+			   (vf == 0 || e == 'P' ||
+			    (incl != 0 && negclass != 0))){
 				rxbad = 1;
 				return -1;
 			}
@@ -1192,23 +1317,63 @@ rxescpat(pat: string, i: int, uni: int, vf: int,
 }
 
 rxclassscan(pat: string, st: int, uni: int, vf: int,
-            ngroups: int): int
+            ngroups: int, negclass: int): int
 {
 	j := st + 1;
-	if(j < len pat && pat[j] == '^')
+	neg := negclass;
+	if(j < len pat && pat[j] == '^'){
 		j++;
+		if(vf != 0)
+			neg = 1;
+	}
 	expectAtom := 1;
 	prevVal := -1;
 	prevSet := 0;
 	havePrev := 0;
+	prevc := -1;
 	while(j < len pat){
 		c := int pat[j];
 		if(c == ']')
 			return j + 1;
+		if(vf != 0 && c != '\\'){
+			if(c == '(' || c == ')' || c == '{' || c == '}' ||
+			   c == '/' || c == '|'){
+				rxbad = 1;
+				return -1;
+			}
+			if(expectAtom != 0 && c == '-'){
+				rxbad = 1;
+				return -1;
+			}
+			if(c == '&' && j + 1 < len pat &&
+			   int pat[j+1] == '&'){
+				if(expectAtom != 0 || havePrev == 0){
+					rxbad = 1;
+					return -1;
+				}
+				j += 2;
+				havePrev = 0;
+				expectAtom = 1;
+				prevc = -1;
+				continue;
+			}
+			if(c == prevc && (c == '&' || c == '!' ||
+			   c == '#' || c == '$' || c == '%' ||
+			   c == '*' || c == '+' || c == ',' ||
+			   c == '.' || c == ':' || c == ';' ||
+			   c == '<' || c == '=' || c == '>' ||
+			   c == '?' || c == '@' || c == '`' ||
+			   c == '~' || c == '^')){
+				rxbad = 1;
+				return -1;
+			}
+			prevc = c;
+		}else
+			prevc = -1;
 		if(expectAtom != 0){
 			if(c == '[' && vf != 0){
 				nj := rxclassscan(pat, j, uni, vf,
-					ngroups);
+					ngroups, neg);
 				if(nj < 0)
 					return -1;
 				j = nj;
@@ -1220,7 +1385,7 @@ rxclassscan(pat: string, st: int, uni: int, vf: int,
 			}
 			if(c == '\\'){
 				nj := rxescpat(pat, j, uni, vf,
-					ngroups, 1);
+					ngroups, 1, neg);
 				if(nj < 0)
 					return -1;
 				e := int pat[j+1];
@@ -1269,14 +1434,14 @@ rxclassscan(pat: string, st: int, uni: int, vf: int,
 			nc := int pat[j];
 			if(nc == '[' && vf != 0){
 				nj := rxclassscan(pat, j, uni, vf,
-					ngroups);
+					ngroups, neg);
 				if(nj < 0)
 					return -1;
 				j = nj;
 				nset = 1;
 			}else if(nc == '\\'){
 				nj := rxescpat(pat, j, uni, vf,
-					ngroups, 1);
+					ngroups, 1, neg);
 				if(nj < 0)
 					return -1;
 				e := int pat[j+1];
@@ -1321,11 +1486,14 @@ rxvalidate(pat: string, flags: int): string
 		vf = 1;
 	ngroups := rxncaps(pat);
 	rgnames = nil;
+	rgsigs = nil;
 	rgnamesn = 0;
 	hasNamed := 0;
 	pi := 0;
 	incl := 0;
 	cdepth := 0;
+	nd := 0;
+	br := array[128] of int;
 	while(pi < len pat){
 		pc := int pat[pi];
 		if(pc == '\\'){
@@ -1350,10 +1518,25 @@ rxvalidate(pat: string, flags: int): string
 			pi++;
 			continue;
 		}
+		if(pc == '|'){
+			if(nd < 128)
+				br[nd]++;
+			pi++;
+			continue;
+		}
+		if(pc == ')'){
+			if(nd > 0)
+				nd--;
+			pi++;
+			continue;
+		}
 		if(pc == '(' && pi + 2 < len pat &&
 		   pat[pi+1] == '?' && pat[pi+2] == '<'){
 			if(pi + 3 < len pat &&
 			   (pat[pi+3] == '=' || pat[pi+3] == '!')){
+				nd++;
+				if(nd < 128)
+					br[nd] = 0;
 				pi += 4;
 				continue;
 			}
@@ -1361,15 +1544,43 @@ rxvalidate(pat: string, flags: int): string
 			if(rxbad != 0 || nj < 0)
 				return "SyntaxError: invalid regular expression";
 			hasNamed = 1;
-			if(rxnameexists(nm) != 0)
+			sig := "";
+			for(bd := 0; bd <= nd && bd < 128; bd++)
+				sig += sys->sprint("%d.", br[bd]);
+			conflict := 0;
+			for(qi2 := 0; qi2 < rgnamesn; qi2++)
+				if(rgnames[qi2] == nm){
+					s2 := rgsigs[qi2];
+					ml := len sig;
+					if(len s2 < ml)
+						ml = len s2;
+					if(sig[0:ml] == s2[0:ml])
+						conflict = 1;
+				}
+			if(conflict != 0)
 				return "SyntaxError: invalid regular expression";
 			na := array[rgnamesn + 1] of string;
-			for(qi2 := 0; qi2 < rgnamesn; qi2++)
+			ns := array[rgnamesn + 1] of string;
+			for(qi2 = 0; qi2 < rgnamesn; qi2++){
 				na[qi2] = rgnames[qi2];
+				ns[qi2] = rgsigs[qi2];
+			}
 			na[rgnamesn] = nm;
+			ns[rgnamesn] = sig;
 			rgnames = na;
+			rgsigs = ns;
 			rgnamesn++;
+			nd++;
+			if(nd < 128)
+				br[nd] = 0;
 			pi = nj;
+			continue;
+		}
+		if(pc == '('){
+			nd++;
+			if(nd < 128)
+				br[nd] = 0;
+			pi++;
 			continue;
 		}
 		pi++;
@@ -1397,7 +1608,7 @@ rxvalidate(pat: string, flags: int): string
 				prev = 1;
 				continue;
 			}
-			j := rxescpat(pat, i, uni, vf, ngroups, 0);
+			j := rxescpat(pat, i, uni, vf, ngroups, 0, 0);
 			if(j < 0 || rxbad != 0)
 				return "SyntaxError: invalid regular expression";
 			if(e == 'b' || e == 'B')
@@ -1411,7 +1622,7 @@ rxvalidate(pat: string, flags: int): string
 			return "SyntaxError: invalid regular expression";
 		}
 		if(c == '['){
-			j := rxclassscan(pat, i, uni, vf, ngroups);
+			j := rxclassscan(pat, i, uni, vf, ngroups, 0);
 			if(j < 0 || rxbad != 0)
 				return "SyntaxError: invalid regular expression";
 			i = j;
@@ -1551,6 +1762,167 @@ rxvalidate(pat: string, flags: int): string
 	return "";
 }
 
+lexbraceenter()
+{
+	if(lexsn < len lexsa){
+		lexsa[lexsn] = lexca;
+		lexsg[lexsn] = lexcg;
+	}
+	lexsn++;
+	na := lexca;
+	ng := lexcg;
+	if(ntok > 0){
+		lt := tokget(ntok - 1);
+		if(lt.k == TK_PUNC && lt.s == "=>"){
+			if(ntok >= 2){
+				pt := tokget(ntok - 2);
+				if(pt.k == TK_PUNC && pt.s == ")") {
+					depth := 1;
+					qi := ntok - 3;
+					op := -1;
+					for(; qi >= 0; qi--){
+						qt := tokget(qi);
+						if(qt.k == TK_PUNC &&
+						   qt.s == ")")
+							depth++;
+						else if(qt.k == TK_PUNC &&
+						   qt.s == "("){
+							depth--;
+							if(depth == 0){
+								op = qi;
+								break;
+							}
+						}
+					}
+					if(op > 0 &&
+					   tokget(op).nl == 0 &&
+					   tokget(op-1).k == TK_ID &&
+					   tokget(op-1).s == "async")
+						na = 1;
+				}else if(pt.k == TK_ID && ntok >= 3 &&
+				   pt.nl == 0 &&
+				   tokget(ntok-3).k == TK_ID &&
+				   tokget(ntok-3).s == "async")
+					na = 1;
+			}
+		}else if(lt.k == TK_PUNC && lt.s == ")"){
+			depth := 1;
+			qi := ntok - 2;
+			op := -1;
+			for(; qi >= 0; qi--){
+				qt := tokget(qi);
+				if(qt.k == TK_PUNC && qt.s == ")")
+					depth++;
+				else if(qt.k == TK_PUNC && qt.s == "("){
+					depth--;
+					if(depth == 0){
+						op = qi;
+						break;
+					}
+				}
+			}
+			if(op > 0){
+				pb := tokget(op - 1);
+				ctl := 0;
+				if(pb.k == TK_ID &&
+				   (pb.s == "if" || pb.s == "for" ||
+				    pb.s == "while" || pb.s == "switch" ||
+				    pb.s == "catch" || pb.s == "with"))
+					ctl = 1;
+				if(ctl == 0){
+					fi := -1;
+					fgen := 0;
+					idx := op - 1;
+					t0 := tokget(idx);
+					if(t0.k == TK_ID &&
+					   t0.s != "function"){
+						if(idx >= 2 &&
+						   tokget(idx-1).k == TK_PUNC &&
+						   tokget(idx-1).s == "*" &&
+						   tokget(idx-2).k == TK_ID &&
+						   tokget(idx-2).s == "function"){
+							fi = idx - 2;
+							fgen = 1;
+						}else if(idx >= 1 &&
+						   tokget(idx-1).k == TK_ID &&
+						   tokget(idx-1).s == "function")
+							fi = idx - 1;
+					}else if(t0.k == TK_ID &&
+					   t0.s == "function")
+						fi = idx;
+					else if(t0.k == TK_PUNC &&
+					   t0.s == "*" && idx >= 1 &&
+					   tokget(idx-1).k == TK_ID &&
+					   tokget(idx-1).s == "function"){
+						fi = idx - 1;
+						fgen = 1;
+					}
+					if(fi >= 0){
+						fasy := 0;
+						if(fi > 0 &&
+						   tokget(fi).nl == 0 &&
+						   tokget(fi-1).k == TK_ID &&
+						   tokget(fi-1).s == "async")
+							fasy = 1;
+						na = fasy;
+						ng = fgen;
+					}else{
+						pstart := op - 1;
+						ts := tokget(pstart);
+						if(ts.k == TK_PUNC && ts.s == "]"){
+							pd := 1;
+							qj := pstart - 1;
+							for(; qj >= 0; qj--){
+								qq := tokget(qj);
+								if(qq.k == TK_PUNC &&
+								   qq.s == "]")
+									pd++;
+								else if(qq.k == TK_PUNC &&
+								   qq.s == "["){
+									pd--;
+									if(pd == 0){
+										pstart = qj;
+										break;
+									}
+								}
+							}
+						}
+						mang := 0;
+						masy := 0;
+						mi := pstart - 1;
+						if(mi >= 0 &&
+						   tokget(mi).k == TK_PUNC &&
+						   tokget(mi).s == "*"){
+							mang = 1;
+							mi--;
+						}
+						if(mi >= 0 &&
+						   tokget(mi).k == TK_ID &&
+						   tokget(mi).s == "async" &&
+						   tokget(mi+1).nl == 0)
+							masy = 1;
+						na = masy;
+						ng = mang;
+					}
+				}
+			}
+		}
+	}
+	lexca = na;
+	lexcg = ng;
+}
+
+lexbraceexit()
+{
+	if(lexsn > 0){
+		lexsn--;
+		if(lexsn < len lexsa){
+			lexca = lexsa[lexsn];
+			lexcg = lexsg[lexsn];
+		}
+	}
+}
+
 regexallowed(nl: int): int
 {
 	if(ntok == 0)
@@ -1559,11 +1931,14 @@ regexallowed(nl: int): int
 	if(lt.k == TK_ID){
 		if(lt.s == "break" || lt.s == "continue")
 			return nl;
+		if(lt.s == "yield")
+			return lexcg != 0;
+		if(lt.s == "await")
+			return lexca != 0 || lexmodule != 0;
 		if(lt.s == "return" || lt.s == "throw" || lt.s == "case" ||
 		   lt.s == "delete" || lt.s == "void" || lt.s == "typeof" ||
 		   lt.s == "new" || lt.s == "in" || lt.s == "instanceof" ||
-		   lt.s == "yield" || lt.s == "else" || lt.s == "await" ||
-		   lt.s == "do")
+		   lt.s == "else" || lt.s == "do")
 			return 1;
 		return 0;
 	}
@@ -1743,6 +2118,11 @@ lex(src: string): string
 	toknstr = 0;
 	tokstrcap = 0;
 	ntok = 0;
+	lexca = 0;
+	lexcg = 0;
+	lexsn = 0;
+	lexsa = array[512] of int;
+	lexsg = array[512] of int;
 	pl := array[] of {
 		">>>=", "===", "!==", "**=", "<<=", ">>=", "&&=", "||=", "??=",
 		"...", ">>>", "=>", "==", "!=", "<=", ">=", "&&", "||", "??",
@@ -1868,12 +2248,14 @@ lex(src: string): string
 				if(nbt < 256)
 					bt[nbt++] = blk;
 				piv = blk;
+				lexbraceenter();
 				puttokp(33, piv, nl);
 			}else{
 				if(nbt > 0){
 					nbt--;
 					piv = bt[nbt];
 				}
+				lexbraceexit();
 				puttokp(34, piv, nl);
 			}
 			if(ntmpl > 0){
@@ -1936,7 +2318,9 @@ lex(src: string): string
 				else if(fc == 'd') bit = 64;
 				else if(fc == 'v') bit = 256;
 				else return "SyntaxError: invalid regexp flags";
-				if((fl & bit) != 0)
+				if((fl & bit) != 0 ||
+				   (bit == 16 && (fl & 256) != 0) ||
+				   (bit == 256 && (fl & 16) != 0))
 					return "SyntaxError: duplicate regexp flag";
 				fl = fl | bit;
 				i++;
@@ -2351,11 +2735,13 @@ lex(src: string): string
 					if(nbt < 256)
 						bt[nbt++] = blk;
 					piv = blk;
+					lexbraceenter();
 				}else if(pl[pi] == "}"){
 					if(nbt > 0){
 						nbt--;
 						piv = bt[nbt];
 					}
+					lexbraceexit();
 				}
 				lexp1 = i + len pl[pi];
 				puttokp(pi, piv, nl);
@@ -3063,7 +3449,7 @@ parseUsing(kind: int): ref Node
 		name := cur().s;
 		if(kwd(name) != 0 ||
 		   (name == "await" &&
-		    (asyncparse > 0 || staticdepth > 0)) ||
+		    (asyncparse > 0 || staticdepth > 0 || moduleparse > 0)) ||
 		   name == "using"){
 			perr = "SyntaxError: reserved word as identifier";
 			return n;
@@ -3143,7 +3529,7 @@ parseLabelStmt(): ref Node
 {
 	lab := cur().s;
 	if(kwd(lab) != 0 || (lab == "await" &&
-	   (asyncparse > 0 || staticdepth > 0)))
+	   (asyncparse > 0 || staticdepth > 0 || moduleparse > 0)))
 		perr = "SyntaxError: reserved word as label";
 	tp += 2;
 	body := parseSingleStmt();
@@ -3192,7 +3578,9 @@ parseForUsingDecl(kind: int): ref Node
 			return n;
 		}
 		name := cur().s;
-		if(kwd(name) != 0 || (name == "await" && asyncparse > 0) ||
+		if(kwd(name) != 0 ||
+		   (name == "await" &&
+		    (asyncparse > 0 || moduleparse > 0)) ||
 		   name == "using" || name == "let")
 			perr = "SyntaxError: reserved word as identifier";
 		tp++;
@@ -3358,7 +3746,7 @@ parseVar(kind: string): ref Node
 		name := expectid();
 		if(perr != "") return n;
 		if(kwd(name) || (name == "await" &&
-		   (asyncparse > 0 || staticdepth > 0)) ||
+		   (asyncparse > 0 || staticdepth > 0 || moduleparse > 0)) ||
 		   (n.s != "var" && name == "let"))
 			perr = "SyntaxError: reserved word as identifier";
 		d := mknode(NK_DECL);
@@ -3400,7 +3788,8 @@ parseFunctionExpr(asyncf: int): ref Node
 		name = cur().s;
 		if(kwd(name) != 0 ||
 		   (gen != 0 && name == "yield") ||
-		   (asyncf != 0 && name == "await"))
+		   (name == "await" &&
+		    (asyncf != 0 || moduleparse > 0)))
 			perr = "SyntaxError: reserved word as identifier";
 		tp++;
 	}
@@ -3413,7 +3802,7 @@ parseFunctionExpr(asyncf: int): ref Node
 	else
 		genparse = 0;
 	oldevp := evallow;
-	evallow = 16r240;
+	evallow = EV_NEWTARGET | EV_ARGUMENTS;
 	oldnoarg := noarguments;
 	noarguments = 0;
 	inparams = 1;
@@ -3462,13 +3851,13 @@ parseFunctionDecl(asyncf: int, allowanon: int): ref Node
 		name = expectid();
 		if(kwd(name) ||
 		   (name == "await" &&
-		    (asyncparse > 0 || staticdepth > 0)))
+		    (asyncparse > 0 || staticdepth > 0 || moduleparse > 0)))
 			perr = "SyntaxError: reserved word as identifier";
 	}else if(allowanon == 0){
 		perr = "SyntaxError: expected identifier";
 	}
 	oldevd := evallow;
-	evallow = 16r240;
+	evallow = EV_NEWTARGET | EV_ARGUMENTS;
 	oldnoargd := noarguments;
 	noarguments = 0;
 	oldgen2 := genparse;
@@ -3656,7 +4045,7 @@ parseBindingPattern(): ref Node
 				else if(kwd(key))
 					perr = "SyntaxError: reserved word as identifier";
 				else if(key == "await" &&
-				   (asyncparse > 0 || staticdepth > 0))
+				   (asyncparse > 0 || staticdepth > 0 || moduleparse > 0))
 					perr = "SyntaxError: await is not allowed";
 				id := mkid(key);
 				if(eatp("=")){
@@ -3697,7 +4086,7 @@ parseBindingTarget(): ref Node
 		return mkid("");
 	if(kwd(name))
 		perr = "SyntaxError: reserved word as identifier";
-	if(name == "await" && (asyncparse > 0 || staticdepth > 0))
+	if(name == "await" && (asyncparse > 0 || staticdepth > 0 || moduleparse > 0))
 		perr = "SyntaxError: await is not allowed";
 	if(name == "yield" && genparse > 0)
 		perr = "SyntaxError: yield is not allowed";
@@ -3835,20 +4224,14 @@ toPat(n: ref Node): int
 # create a scratch local for pattern destructuring
 newtemp(c: ref CC): int
 {
-	idx := addvar(c, " <pat" + sys->sprint("%d", c.ntmp) + ">");
+	idx := addvarunique(c, " <pat" + sys->sprint("%d", c.ntmp) + ">");
 	c.ntmp++;
 	return idx;
 }
 
 addwithlocal(c: ref CC): int
 {
-	na := array[c.nvar + 1] of string;
-	for(i := 0; i < c.nvar; i++)
-		na[i] = c.vars[i];
-	na[c.nvar] = "<with" + sys->sprint("%d", c.nvar) + ">";
-	c.vars = na;
-	c.nvar++;
-	return c.nvar - 1;
+	return addvarunique(c, "<with" + sys->sprint("%d", c.nvar) + ">");
 }
 
 captureWiths(fc: ref CC, pc: ref CC)
@@ -3863,13 +4246,45 @@ captureWiths(fc: ref CC, pc: ref CC)
 		(rk, ridx) := resolve(fc, pname);
 		if(rk != 3)
 			continue;
-		lslot := addvar(fc, pname);
+		cwn := "<cw" + sys->sprint("%d", fc.nvar) + ">";
+		lslot := addvar(fc, cwn);
 		emitop(fc, "get_var_ref");
 		emit16(fc, ridx);
 		putloc(fc, lslot);
 		pushwith(fc, lslot);
 	}
 	fc.cwith = fc.nwith;
+}
+
+captureEvalScope(fc: ref CC, pc: ref CC)
+{
+	resolve(fc, " <home>");
+	resolve(fc, " <super>");
+	resolve(fc, " <superfunc>");
+	resolve(fc, " <newtarget>");
+	resolve(fc, "this.active_func");
+	for(q := pc; q != nil; q = q.parent){
+		for(j := q.nalias - 1; j >= 0; j--){
+			nm := q.aliasFrom[j];
+			if(nm != "" && genhidden(nm) == 0)
+				resolve(fc, nm);
+		}
+		for(i := 0; i < q.nparam; i++){
+			nm := q.params[i];
+			if(nm != "" && genhidden(nm) == 0)
+				resolve(fc, nm);
+		}
+		for(i = 0; i < q.nvar; i++){
+			nm := q.vars[i];
+			if(nm != "" && genhidden(nm) == 0)
+				resolve(fc, nm);
+		}
+		for(i = 0; i < q.ncl; i++){
+			nm := q.clos[i];
+			if(nm != "" && genhidden(nm) == 0)
+				resolve(fc, nm);
+		}
+	}
 }
 
 addPB(fc: ref CC, orig: string, hid: string)
@@ -4027,6 +4442,7 @@ parseClassElement(): ref Node
 		}else{
 			tp++;
 			staticf = 1;
+			startp = tokp0get(tp);
 			if(punc("{")){
 				e := mknode(NK_CELT);
 				e.iv = CE_STATIC | CE_SBLOCK;
@@ -4037,7 +4453,7 @@ parseClassElement(): ref Node
 				asyncparse = 0;
 				genparse = 0;
 				noarguments = 1;
-				evallow = 16r40 | 16r100;
+				evallow = EV_NEWTARGET | EV_SUPERPROP;
 				staticdepth++;
 				e.a = parseBlock();
 				if(e.a != nil && perr == ""){
@@ -4143,11 +4559,11 @@ parseClassElement(): ref Node
 				perr = "SyntaxError: invalid method name";
 		}
 		oldce := evallow;
-		evallow = evallow | 16r340;
+		evallow = evallow | EV_NEWTARGET | EV_SUPERPROP | EV_ARGUMENTS;
 		if(e.s == "constructor" && classderive != 0 &&
 		   kind == 0 && staticf == 0 &&
 		   (e.iv & CE_COMPUTED) == 0)
-			evallow = evallow | 16r80;
+			evallow = evallow | EV_SUPERCALL;
 		oldaspc := asyncparse;
 		oldgenc := genparse;
 		oldinpc := inparams;
@@ -4213,7 +4629,7 @@ parseClassElement(): ref Node
 			perr = "SyntaxError: invalid field name";
 		if(eatp("=")){
 			oldcf := evallow;
-			evallow = 16r40 | 16r100;
+			evallow = EV_NEWTARGET | EV_SUPERPROP;
 			oldaspf := asyncparse;
 			oldnaf := noarguments;
 			asyncparse = 0;
@@ -4288,8 +4704,7 @@ makeAutoAcc(e: ref Node): array of ref Node
 
 parseClass(): ref Node
 {
-	els: array of ref Node = nil;
-	ne := 0;
+	startp := tokp0get(tp);
 	ctorseen := 0;
 	pnm := array[256] of {* => ""};
 	pkd := array[256] of {* => 0};
@@ -4303,7 +4718,7 @@ parseClass(): ref Node
 		n.s = cur().s;
 		if(kwd(n.s) != 0 || badstrictname(n.s) != 0 ||
 		   (n.s == "await" &&
-		    (asyncparse > 0 || staticdepth > 0)) ||
+		    (asyncparse > 0 || staticdepth > 0 || moduleparse > 0)) ||
 		   (n.s == "yield" && genparse > 0))
 			perr = "SyntaxError: reserved word as identifier";
 		tp++;
@@ -4381,13 +4796,14 @@ parseClass(): ref Node
 					npn++;
 				}
 			}
-			els = listadd(els, ne, ee);
-			ne++;
+			nodeadd(n, ee);
 		}
 	}
 	expectp("}");
-	n.kids = els;
-	n.n = ne;
+	if(n.kids != nil)
+		n.kids = n.kids[0:n.n];
+	if(tp > 0 && tp - 1 < ntok && startp <= tokp1get(tp-1))
+		n.src = srcs[startp:tokp1get(tp-1)];
 	classderive = oldcd;
 	classdepth--;
 	return n;
@@ -4759,6 +5175,10 @@ parseFor(): ref Node
 		}
 		n.a = e;
 	}
+	if(n.fa != 0){
+		perr = "SyntaxError: for-await requires 'of'";
+		return n;
+	}
 	expectp(";");
 	if(!punc(";"))
 		n.b = parseExpr();
@@ -4840,7 +5260,7 @@ parseTry(): ref Node
 				orig := expectid();
 				if(kwd(orig) ||
 				   (orig == "await" &&
-				    (asyncparse > 0 || staticdepth > 0)))
+				    (asyncparse > 0 || staticdepth > 0 || moduleparse > 0)))
 					perr = "SyntaxError: reserved word as identifier";
 				# the catch parameter is block-scoped: keep it in a
 				# hidden local and alias the name inside the block
@@ -4963,6 +5383,7 @@ mkarrow(params: array of ref Node, np: int, body: ref Node,
 
 parseAssign(): ref Node
 {
+	astart := tokp0get(tp);
 	left := parseConditional();
 	if(left == nil || perr != "") return left;
 	if(punc("=>")){
@@ -4992,7 +5413,10 @@ parseAssign(): ref Node
 		}else
 			body = parseAssign();
 		staticdepth = oldsta;
-		return mkarrow(params, 1, body, isexpr);
+		arx := mkarrow(params, 1, body, isexpr);
+		if(tp > 0 && tp - 1 < ntok && astart <= tokp1get(tp-1))
+			arx.src = srcs[astart:tokp1get(tp-1)];
+		return arx;
 	}
 	if(punc("?") || !(cur().k == TK_PUNC && assignop(cur().s)))
 		return left;
@@ -5223,7 +5647,7 @@ parseUnary(): ref Node
 		tp++;
 		if(punc(".") && tp + 1 < ntok &&
 		   tokstr(tp+1) == "target" && tokescget(tp+1) == 0){
-			if((evallow & 16r40) == 0)
+			if((evallow & EV_NEWTARGET) == 0)
 				perr = "SyntaxError: new.target not allowed";
 			tp += 2;
 			return parsePostfix(mknode(NK_NEWTARGET));
@@ -5279,6 +5703,10 @@ parseUnary(): ref Node
 			}
 			break;
 		}
+		if(punc("?.")){
+			perr = "SyntaxError: optional chain on new";
+			return n;
+		}
 		n.a = ctor;
 		if(punc("(")){
 			tp++;
@@ -5292,16 +5720,16 @@ parseUnary(): ref Node
 					sv := parseAssign();
 					sp := mknode(NK_SPREAD);
 					sp.a = sv;
-					n.kids = listadd(n.kids, n.n, sp);
-					n.n++;
+					nodeadd(n, sp);
 				}else{
 					arg := parseAssign();
-					n.kids = listadd(n.kids, n.n, arg);
-					n.n++;
+					nodeadd(n, arg);
 				}
 				if(!eatp(",")) break;
 			}
 			expectp(")");
+			if(n.kids != nil)
+				n.kids = n.kids[0:n.n];
 			noin = spc;
 		}
 		return parsePostfix(n);
@@ -5353,6 +5781,7 @@ parseTaggedTemplate(e: ref Node): ref Node
 		perr = "SyntaxError: tagged template with optional chain";
 	tn := mknode(NK_CALL);
 	tn.a = e;
+	tn.gl = 1;
 	tn.kids = nil;
 	tn.n = 0;
 	arr := mknode(NK_ARRAY);
@@ -5399,6 +5828,8 @@ parseTaggedTemplate(e: ref Node): ref Node
 
 parsePostfix(e: ref Node): ref Node
 {
+	if(e != nil && e.k == NK_ARROW && e.paren == 0)
+		return e;
 	for(;;){
 		if(e == nil) return e;
 		if(cur().k == TK_TMPL && (cur().iv & 2) == 0){
@@ -5446,19 +5877,17 @@ parsePostfix(e: ref Node): ref Node
 						sv := parseAssign();
 						sp := mknode(NK_SPREAD);
 						sp.a = sv;
-						n.kids = listadd(n.kids,
-							n.n, sp);
-						n.n++;
+						nodeadd(n, sp);
 					}else{
 						arg := parseAssign();
-						n.kids = listadd(n.kids,
-							n.n, arg);
-						n.n++;
+						nodeadd(n, arg);
 					}
 					if(!eatp(","))
 						break;
 				}
 				expectp(")");
+				if(n.kids != nil)
+					n.kids = n.kids[0:n.n];
 				noin = spc;
 				e = n;
 				continue;
@@ -5505,7 +5934,7 @@ parsePostfix(e: ref Node): ref Node
 		}
 		if(punc("(")){
 			if(e != nil && e.k == NK_SUPER &&
-			   ((evallow & 16r80) == 0 || inparams != 0))
+			   ((evallow & EV_SUPERCALL) == 0 || inparams != 0))
 				perr = "SyntaxError: super call not allowed";
 			tp++;
 			n := mknode(NK_CALL);
@@ -5523,16 +5952,16 @@ parsePostfix(e: ref Node): ref Node
 					sv := parseAssign();
 					sp := mknode(NK_SPREAD);
 					sp.a = sv;
-					n.kids = listadd(n.kids, n.n, sp);
-					n.n++;
+					nodeadd(n, sp);
 				}else{
 					arg := parseAssign();
-					n.kids = listadd(n.kids, n.n, arg);
-					n.n++;
+					nodeadd(n, arg);
 				}
 				if(!eatp(",")) break;
 			}
 			expectp(")");
+			if(n.kids != nil)
+				n.kids = n.kids[0:n.n];
 			noin = spc;
 			e = n;
 			continue;
@@ -5609,10 +6038,14 @@ parsePrimary(): ref Node
 			ex := parseExpr();
 			if(perr != "")
 				return res;
+			tc := mknode(NK_CALL);
+			tc.a = mkid(" <tostr>");
+			tc.kids = listadd(nil, 0, ex);
+			tc.n = 1;
 			bn := mknode(NK_BIN);
 			bn.s = "+";
 			bn.a = res;
-			bn.b = ex;
+			bn.b = tc;
 			res = bn;
 			ct := cur();
 			if(ct.k != TK_TMPL){
@@ -5645,7 +6078,7 @@ parsePrimary(): ref Node
 		if(t.s == "arguments" && noarguments != 0)
 			perr = "SyntaxError: arguments not allowed in class field";
 		if(t.s == "await" && (asyncparse > 0 ||
-		   staticdepth > 0)){
+		   staticdepth > 0 || moduleparse > 0)){
 			perr = "SyntaxError: await is not allowed";
 			return mkid(t.s);
 		}
@@ -5656,7 +6089,7 @@ parsePrimary(): ref Node
 		if(t.s == "class")
 			return parseClass();
 		if(t.s == "super"){
-			if((evallow & 16r180) == 0)
+			if((evallow & (EV_SUPERPROP | EV_SUPERCALL)) == 0)
 				perr = "SyntaxError: super not allowed";
 			tp++;
 			return mknode(NK_SUPER);
@@ -5701,6 +6134,7 @@ parsePrimary(): ref Node
 		   toknlget(tp+1) == 0 &&
 		   (tokstr(tp+1) == "(" ||
 		    (tokkind(tp+1) == TK_ID && tokstr(tp+1) != "await"))){
+			as0 := tokp0get(tp);
 			savea := tp;
 			savda := perr;
 			tp++;
@@ -5738,6 +6172,9 @@ parsePrimary(): ref Node
 					ar := mkarrow(aparams,
 						len aparams, abody, aexpr);
 					ar.iv = ar.iv | F_ASYNC;
+					if(tp > 0 && tp - 1 < ntok &&
+					   as0 <= tokp1get(tp-1))
+						ar.src = srcs[as0:tokp1get(tp-1)];
 					return ar;
 				}
 			}else if(cur().k == TK_ID && cur().s != "await" &&
@@ -5765,6 +6202,9 @@ parsePrimary(): ref Node
 				ar2 := mkarrow(aparams2, 1, abody2,
 					aexpr2);
 				ar2.iv = ar2.iv | F_ASYNC;
+				if(tp > 0 && tp - 1 < ntok &&
+				   as0 <= tokp1get(tp-1))
+					ar2.src = srcs[as0:tokp1get(tp-1)];
 				return ar2;
 			}
 			tp = savea;
@@ -5817,7 +6257,11 @@ parsePrimary(): ref Node
 				body = parseAssign();
 			staticdepth = oldstatb;
 			staticdepth = oldstatl;
-			return mkarrow(params, len params, body, isexpr);
+			arp := mkarrow(params, len params, body, isexpr);
+			if(tp > 0 && tp - 1 < ntok &&
+			   tokp0get(save) <= tokp1get(tp-1))
+				arp.src = srcs[tokp0get(save):tokp1get(tp-1)];
+			return arp;
 		}
 		staticdepth = oldstatl;
 		tp = save;
@@ -5844,8 +6288,7 @@ parsePrimary(): ref Node
 		n.n = 0;
 		while(perr == "" && tp < ntok && !punc("]")){
 			if(punc(",")){
-				n.kids = listadd(n.kids, n.n, nil);
-				n.n++;
+				nodeadd(n, nil);
 				tp++;
 				continue;
 			}
@@ -5854,12 +6297,10 @@ parsePrimary(): ref Node
 				sv := parseAssign();
 				sp := mknode(NK_SPREAD);
 				sp.a = sv;
-				n.kids = listadd(n.kids, n.n, sp);
-				n.n++;
+				nodeadd(n, sp);
 			}else{
 				e := parseAssign();
-				n.kids = listadd(n.kids, n.n, e);
-				n.n++;
+				nodeadd(n, e);
 			}
 			if(!eatp(","))
 				break;
@@ -5867,6 +6308,8 @@ parsePrimary(): ref Node
 				n.kids[n.n-1].gl = 1;
 		}
 		expectp("]");
+		if(n.kids != nil)
+			n.kids = n.kids[0:n.n];
 		noin = sna;
 		return n;
 	}
@@ -5883,8 +6326,7 @@ parsePrimary(): ref Node
 				tp++;
 				sp := mknode(NK_SPREAD);
 				sp.a = parseAssign();
-				n.kids = listadd(n.kids, n.n, sp);
-				n.n++;
+				nodeadd(n, sp);
 				if(!eatp(","))
 					break;
 				sp.gl = 1;
@@ -5950,7 +6392,7 @@ parsePrimary(): ref Node
 					break;
 				}
 				oldevm := evallow;
-				evallow = evallow | 16r340;
+				evallow = evallow | EV_NEWTARGET | EV_SUPERPROP | EV_ARGUMENTS;
 				oldaspom := asyncparse;
 				oldgenom := genparse;
 				oldinpom := inparams;
@@ -6037,7 +6479,7 @@ parsePrimary(): ref Node
 					else if(kwd(key))
 						perr = "SyntaxError: reserved word as identifier";
 					else if(key == "await" &&
-					   (asyncparse > 0 || staticdepth > 0))
+					   (asyncparse > 0 || staticdepth > 0 || moduleparse > 0))
 						perr = "SyntaxError: await is not allowed";
 					p.a = mkid(key);
 					if(eatp("=")){
@@ -6051,11 +6493,12 @@ parsePrimary(): ref Node
 					}
 				}
 			}
-			n.kids = listadd(n.kids, n.n, p);
-			n.n++;
+			nodeadd(n, p);
 			if(!eatp(",")) break;
 		}
 		expectp("}");
+		if(n.kids != nil)
+			n.kids = n.kids[0:n.n];
 		noin = sno;
 		return n;
 	}
@@ -6107,6 +6550,7 @@ CC: adt {
 	nparam:	int;
 	vars:	array of string;
 	nvar:	int;
+	varCap:	int;
 	clos:	array of string;
 	ncl:	int;
 	closidx:	array of int;
@@ -6143,6 +6587,7 @@ CC: adt {
 	aliasFrom: array of string;
 	aliasTo: array of string;
 	nalias: int;
+	aliasCap: int;
 	pborig: array of string;
 	pbhidden: array of string;
 	npb: int;
@@ -6169,6 +6614,7 @@ CC: adt {
 	forlevels:	array of int;
 	nfor:	int;
 	geniters:	int;
+	hoistfn:	int;
 };
 
 ccnew(parent: ref CC): ref CC
@@ -6177,6 +6623,8 @@ ccnew(parent: ref CC): ref CC
 	c.parent = parent;
 	c.params = nil;
 	c.vars = nil;
+	c.varCap = 0;
+	c.aliasCap = 0;
 	c.clos = nil;
 	c.closidx = nil;
 	c.closflags = nil;
@@ -6227,6 +6675,7 @@ ccnew(parent: ref CC): ref CC
 	c.forlevels = nil;
 	c.nfor = 0;
 	c.geniters = 0;
+	c.hoistfn = 0;
 	return c;
 }
 
@@ -6496,18 +6945,29 @@ addcp(c: ref CC, v: JsRead->V): int
 	return c.ncp - 1;
 }
 
+addvarunique(c: ref CC, name: string): int
+{
+	if(c.nvar >= c.varCap){
+		nc := c.varCap * 2;
+		if(nc < 8)
+			nc = 8;
+		na := array[nc] of string;
+		for(i := 0; i < c.nvar; i++)
+			na[i] = c.vars[i];
+		c.vars = na;
+		c.varCap = nc;
+	}
+	c.vars[c.nvar] = name;
+	c.nvar++;
+	return c.nvar - 1;
+}
+
 addvar(c: ref CC, name: string): int
 {
 	for(i := 0; i < c.nvar; i++)
 		if(c.vars[i] == name)
 			return i;
-	na := array[c.nvar + 1] of string;
-	for(i = 0; i < c.nvar; i++)
-		na[i] = c.vars[i];
-	na[c.nvar] = name;
-	c.vars = na;
-	c.nvar++;
-	return c.nvar - 1;
+	return addvarunique(c, name);
 }
 
 addparam(c: ref CC, name: string): int
@@ -7306,6 +7766,14 @@ emit_tdzcheck(c: ref CC, name: string)
 	patch(c, jok);
 }
 
+emitPutField(c: ref CC, name: string)
+{
+	if(c.strict != 0)
+		emitopatom(c, "put_field_strict", atomid(rc, name));
+	else
+		emitopatom(c, "put_field", atomid(rc, name));
+}
+
 emitThrowRef(c: ref CC, msg: string)
 {
 	emitopatom(c, "get_var", atomid(rc, "ReferenceError"));
@@ -7479,7 +7947,7 @@ annexScan(n: ref Node, anc: array of string, cats: array of string)
 			deep = addname(deep, len deep, lns[a4]);
 		for(a5 := 0; a5 < n.n; a5++)
 			annexScan(n.kids[a5], deep, cats);
-	NK_IF or NK_WHILE or NK_DOWHILE or NK_LABEL =>
+	NK_IF or NK_WHILE or NK_DOWHILE or NK_LABEL or NK_WITH =>
 		annexScan(n.b, anc, cats);
 		if(n.c != nil)
 			annexScan(n.c, anc, cats);
@@ -8540,9 +9008,11 @@ checkNode(n: ref Node, strict: int): string
 			return efc;
 		return "";
 	NK_ASSIGN =>
+		if(n.a != nil && n.a.k == NK_CALL &&
+		   (strict != 0 || n.a.gl != 0 || n.s == "&&=" ||
+		    n.s == "||=" || n.s == "??="))
+			return "SyntaxError: invalid assignment target";
 		if(strict != 0 && n.a != nil){
-			if(n.a.k == NK_CALL)
-				return "SyntaxError: invalid assignment target";
 			if(n.a.k == NK_IDENT &&
 			   badstrictname(n.a.s) != 0)
 				return "SyntaxError: Unexpected eval or arguments in strict mode";
@@ -8837,6 +9307,18 @@ emitdynfunc(c: ref CC, name: string)
 	emitopatom(c, "get_var", atomid(rc, "__dyngfn"));
 	pushstr(c, name);
 	loadName(c, name);
+	emitop(c, "call2");
+	emitop(c, "drop");
+}
+
+emitAnnexCopy(c: ref CC, n: ref Node)
+{
+	nmx := n.s;
+	if(n.d != nil)
+		nmx = n.d.s;
+	emitopatom(c, "get_var", atomid(rc, "__dynsetvar"));
+	pushstr(c, nmx);
+	loadName(c, n.s);
 	emitop(c, "call2");
 	emitop(c, "drop");
 }
@@ -9242,14 +9724,23 @@ gen(c: ref CC, n: ref Node)
 		ucb: UsingCtx;
 		if(hub != 0)
 			ucb = usingBegin(c, hwb);
+		oldhf := c.hoistfn;
+		c.hoistfn = 1;
 		for(i := 0; i < n.n && c.err == ""; i++)
 			if(n.kids[i] != nil &&
 			   n.kids[i].k == NK_FUNCDECL)
 				gen(c, n.kids[i]);
-		for(i = 0; i < n.n && c.err == ""; i++)
-			if(n.kids[i] != nil &&
-			   n.kids[i].k != NK_FUNCDECL)
-				gen(c, n.kids[i]);
+		c.hoistfn = oldhf;
+		for(i = 0; i < n.n && c.err == ""; i++){
+			if(n.kids[i] == nil)
+				continue;
+			if(n.kids[i].k == NK_FUNCDECL){
+				if(n.kids[i].iv == 1)
+					emitAnnexCopy(c, n.kids[i]);
+				continue;
+			}
+			gen(c, n.kids[i]);
+		}
 		if(hub != 0)
 			usingEnd(c, ucb);
 		if(n.iv > 0)
@@ -9365,17 +9856,11 @@ gen(c: ref CC, n: ref Node)
 		}else{
 			storeNameInit(c, n.s, 0);
 			if(n.iv == 1){
-				nmx := n.s;
-				if(n.d != nil)
-					nmx = n.d.s;
-				# copy the stored function object out (the name may be
-				# aliased to a block-local inside a catch or block)
-				emitopatom(c, "get_var",
-					atomid(rc, "__dynsetvar"));
-				pushstr(c, nmx);
-				loadName(c, n.s);
-				emitop(c, "call2");
-				emitop(c, "drop");
+				# the lexical function binding is hoisted; the
+				# Annex B copy to the variable environment occurs
+				# when the declaration is evaluated
+				if(c.hoistfn == 0)
+					emitAnnexCopy(c, n);
 			}else if(c.blockdepth == 0 && c.strict == 0)
 				emitdynfunc(c, n.s);
 		}
@@ -9543,7 +10028,10 @@ optCheckVal(c: ref CC)
 	emitop(c, "is_undefined_or_null");
 	jok := emitjump(c, "if_false");
 	emitop(c, "drop");
-	emitop(c, "undefined");
+	if(optshifttrue != 0)
+		emitop(c, "push_true");
+	else
+		emitop(c, "undefined");
 	jf := emitjump(c, "goto");
 	optAddJ(c, jf);
 	patch(c, jok);
@@ -9556,7 +10044,10 @@ optCheckMethod(c: ref CC)
 	jok := emitjump(c, "if_false");
 	emitop(c, "drop");
 	emitop(c, "drop");
-	emitop(c, "undefined");
+	if(optshifttrue != 0)
+		emitop(c, "push_true");
+	else
+		emitop(c, "undefined");
 	jf := emitjump(c, "goto");
 	optAddJ(c, jf);
 	patch(c, jok);
@@ -9921,7 +10412,27 @@ genExpr(c: ref CC, n: ref Node)
 	NK_ARRAY =>
 		if(hasspread(n) != 0)
 			genArgsArray(c, n);
-		else{
+		else if(n.n > 128){
+			emitop(c, "array_from");
+			emit16(c, 0);
+			emitop(c, "push_0");
+			for(i := 0; i < n.n; i++){
+				if(n.kids[i] == nil)
+					emitop(c, "undefined");
+				else
+					genExpr(c, n.kids[i]);
+				emitop(c, "define_array_el");
+				emitop(c, "inc");
+			}
+			emitop(c, "drop");
+			for(i = 0; i < n.n; i++)
+				if(n.kids[i] == nil){
+					emitop(c, "dup");
+					pushstr(c, sys->sprint("%d", i));
+					emitop(c, "delete");
+					emitop(c, "drop");
+				}
+		}else{
 			for(i := 0; i < n.n; i++){
 				if(n.kids[i] == nil)
 					emitop(c, "undefined");
@@ -9930,6 +10441,13 @@ genExpr(c: ref CC, n: ref Node)
 			}
 			emitop(c, "array_from");
 			emit16(c, n.n);
+			for(i = 0; i < n.n; i++)
+				if(n.kids[i] == nil){
+					emitop(c, "dup");
+					pushstr(c, sys->sprint("%d", i));
+					emitop(c, "delete");
+					emitop(c, "drop");
+				}
 		}
 	NK_OBJECT =>
 		emitop(c, "object");
@@ -9987,7 +10505,7 @@ genExpr(c: ref CC, n: ref Node)
 		}
 	NK_MEMBER =>
 		if(n.a.k == NK_SUPER){
-			if((evallow & 16r100) == 0){
+			if((evallow & EV_SUPERPROP) == 0){
 				c.err = "SyntaxError: super property not allowed";
 				return;
 			}
@@ -10002,7 +10520,7 @@ genExpr(c: ref CC, n: ref Node)
 		}
 	NK_INDEX =>
 		if(n.a.k == NK_SUPER){
-			if((evallow & 16r100) == 0){
+			if((evallow & EV_SUPERPROP) == 0){
 				c.err = "SyntaxError: super property not allowed";
 				return;
 			}
@@ -10339,7 +10857,10 @@ storeNameCore(c: ref CC, name: string, keep: int, init: int)
 		}
 	2 =>
 		li := idx + c.nparam;
-		if(li < 4)
+		if(init == 0 && islex(c, c.vars[idx])){
+			emitop(c, "put_loc_check");
+			emit16(c, li);
+		}else if(li < 4)
 			emitop(c, "put_loc" + sys->sprint("%d", li));
 		else{
 			emitop(c, "put_loc");
@@ -10441,7 +10962,7 @@ emitHome(c: ref CC)
 	}
 	if(c.direct != 0){
 		emitopatom(c, "get_var", atomid(rc, "__dynget"));
-		pushstr(c, "<home_object>");
+		pushstr(c, " <home>");
 		emitop(c, "call1");
 		return;
 	}
@@ -10458,9 +10979,16 @@ emitSuperCtor(c: ref CC)
 			return;
 		}
 	}
-	if(c.direct == 0 && (evallow & 16r80) != 0){
+	if(c.direct == 0 && (evallow & EV_SUPERCALL) != 0){
 		emitop(c, "special_object");
 		emitb(c, 2);
+		emitop(c, "get_super");
+		return;
+	}
+	if(c.direct != 0){
+		emitopatom(c, "get_var", atomid(rc, "__dynget"));
+		pushstr(c, " <superfunc>");
+		emitop(c, "call1");
 		emitop(c, "get_super");
 		return;
 	}
@@ -10511,7 +11039,7 @@ genArgsArray(c: ref CC, n: ref Node)
 genCall(c: ref CC, n: ref Node)
 {
 	if(n.a != nil && n.a.k == NK_SUPER){
-		if((evallow & 16r80) == 0){
+		if((evallow & EV_SUPERCALL) == 0){
 			c.err = "SyntaxError: super call not allowed";
 			return;
 		}
@@ -10673,18 +11201,18 @@ genCall(c: ref CC, n: ref Node)
 		if(hasspread(n) != 0){
 			emitopatom(c, "get_var",
 				atomid(rc, "__directeval"));
-			loadName(c, "this");
+			emitop(c, "undefined");
 			genArgsArray(c, n);
 			emitop(c, "apply");
 			emit16(c, 0);
 		}else if(n.n == 0){
-			loadName(c, "this");
+			emitop(c, "undefined");
 			emitopatom(c, "get_var",
 				atomid(rc, "__directeval"));
 			emitop(c, "call_method");
 			emit16(c, 0);
 		}else{
-			loadName(c, "this");
+			emitop(c, "undefined");
 			emitopatom(c, "get_var",
 				atomid(rc, "__directevala"));
 			for(i := 0; i < n.n; i++)
@@ -10829,6 +11357,41 @@ genUnary(c: ref CC, n: ref Node)
 		return;
 	}
 	if(n.s == "delete"){
+		if(n.a != nil && n.a.opt != 0 &&
+		   (n.a.k == NK_MEMBER || n.a.k == NK_INDEX ||
+		    n.a.k == NK_CALL)){
+			oldjc := c.optj;
+			oldnc := c.optjn;
+			c.optj = nil;
+			c.optjn = 0;
+			oldst := optshifttrue;
+			optshifttrue = 1;
+			if(n.a.k == NK_CALL){
+				genOptExpr(c, n.a);
+				emitop(c, "drop");
+				emitop(c, "push_true");
+			}else if(n.a.k == NK_MEMBER){
+				genOptExpr(c, n.a.a);
+				if(n.a.ohere != 0)
+					optCheckVal(c);
+				emitopatom(c, "push_atom_value",
+					atomid(rc, n.a.s));
+				emitop(c, "delete");
+			}else{
+				genOptExpr(c, n.a.a);
+				if(n.a.ohere != 0)
+					optCheckVal(c);
+				genExpr(c, n.a.b);
+				emitop(c, "delete");
+			}
+			lend := c.ncode;
+			for(oi := 0; oi < c.optjn; oi++)
+				patchto(c, c.optj[oi], lend);
+			optshifttrue = oldst;
+			c.optj = oldjc;
+			c.optjn = oldnc;
+			return;
+		}
 		if(n.a != nil && n.a.k == NK_MEMBER){
 			if(n.a.a != nil && n.a.a.k == NK_SUPER){
 				loadThisChecked(c);
@@ -10912,6 +11475,54 @@ genUpdate(c: ref CC, n: ref Node, prefix: int)
 		genExpr(c, t);
 		emitop(c, "drop");
 		emitThrowRef(c, "invalid assignment target");
+		return;
+	}
+	if(t != nil && t.k == NK_PRIVMEMBER){
+		objpr := newtemp(c);
+		genExpr(c, t.a);
+		putloc(c, objpr);
+		pkpr := pkind(c, t.s);
+		bpr := newtemp(c);
+		pushPrivBind(c, t.s, pkpr, 0);
+		putloc(c, bpr);
+		emitopatom(c, "get_var", atomid(rc, "__privget"));
+		getloc(c, objpr);
+		getloc(c, bpr);
+		emitop(c, "call2");
+		if(prefix != 0){
+			if(n.s == "++") emitop(c, "inc");
+			else emitop(c, "dec");
+			nvpr := newtemp(c);
+			putloc(c, nvpr);
+			bpr2 := newtemp(c);
+			pushPrivBind(c, t.s, pkpr, 1);
+			putloc(c, bpr2);
+			emitopatom(c, "get_var", atomid(rc, "__privset"));
+			getloc(c, objpr);
+			getloc(c, bpr2);
+			getloc(c, nvpr);
+			emitop(c, "call3");
+			emitop(c, "drop");
+			getloc(c, nvpr);
+		}else{
+			ovpr := newtemp(c);
+			putloc(c, ovpr);
+			getloc(c, ovpr);
+			if(n.s == "++") emitop(c, "inc");
+			else emitop(c, "dec");
+			nvpr2 := newtemp(c);
+			putloc(c, nvpr2);
+			bpr3 := newtemp(c);
+			pushPrivBind(c, t.s, pkpr, 1);
+			putloc(c, bpr3);
+			emitopatom(c, "get_var", atomid(rc, "__privset"));
+			getloc(c, objpr);
+			getloc(c, bpr3);
+			getloc(c, nvpr2);
+			emitop(c, "call3");
+			emitop(c, "drop");
+			getloc(c, ovpr);
+		}
 		return;
 	}
 	if(t != nil && t.k == NK_IDENT){
@@ -11051,7 +11662,7 @@ genUpdate(c: ref CC, n: ref Node, prefix: int)
 			putloc(c, newmu);
 			getloc(c, objmu);
 			getloc(c, newmu);
-			emitopatom(c, "put_field", atomid(rc, t.s));
+			emitPutField(c, t.s);
 			getloc(c, newmu);
 		}else{
 			if(n.s == "++") emitop(c, "post_inc");
@@ -11059,7 +11670,7 @@ genUpdate(c: ref CC, n: ref Node, prefix: int)
 			putloc(c, newmu);
 			getloc(c, objmu);
 			getloc(c, newmu);
-			emitopatom(c, "put_field", atomid(rc, t.s));
+			emitPutField(c, t.s);
 		}
 		return;
 	}
@@ -11151,6 +11762,19 @@ immutableName(c: ref CC, name: string): int
 	return 0;
 }
 
+isAnonExpr(e: ref Node): int
+{
+	if(e == nil)
+		return 0;
+	if(e.k == NK_FUNC && e.s == "")
+		return 1;
+	if(e.k == NK_ARROW)
+		return 1;
+	if(e.k == NK_CLASS && e.s == "")
+		return 1;
+	return 0;
+}
+
 infername(c: ref CC, e: ref Node, name: string)
 {
 	if(e == nil || name == "")
@@ -11223,6 +11847,13 @@ evalAssignRef(c: ref CC, t: ref Node): RefTmp
 		r.key = newtemp(c);
 		putloc(c, r.key);
 		r.kind = 2;
+	}else if(t.k == NK_INDEX && t.a != nil &&
+	   t.a.k == NK_SUPER){
+		genExpr(c, t.b);
+		emitop(c, "to_propkey");
+		r.key = newtemp(c);
+		putloc(c, r.key);
+		r.kind = 4;
 	}else if(t.k == NK_PRIVMEMBER && t.a != nil){
 		genExpr(c, t.a);
 		r.base = newtemp(c);
@@ -11258,7 +11889,7 @@ putAssignTarget(c: ref CC, t: ref Node, r: RefTmp, vt: int)
 		else if(t.a != nil)
 			genExpr(c, t.a);
 		getloc(c, vt);
-		emitopatom(c, "put_field", atomid(rc, t.s));
+		emitPutField(c, t.s);
 		return;
 	}
 	if(t.k == NK_INDEX){
@@ -11266,8 +11897,12 @@ putAssignTarget(c: ref CC, t: ref Node, r: RefTmp, vt: int)
 			loadThisChecked(c);
 			emitHome(c);
 			emitop(c, "get_super");
-			genExpr(c, t.b);
-			emitop(c, "to_propkey");
+			if(r.key >= 0)
+				getloc(c, r.key);
+			else{
+				genExpr(c, t.b);
+				emitop(c, "to_propkey");
+			}
 			getloc(c, vt);
 			emitop(c, "put_super_value");
 			return;
@@ -11706,7 +12341,7 @@ genBind(c: ref CC, pat: ref Node, t: int)
 		}else{
 			genExpr(c, pat.a);
 			getloc(c, t);
-			emitopatom(c, "put_field", atomid(rc, pat.s));
+			emitPutField(c, pat.s);
 		}
 	NK_INDEX =>
 		if(pat.a.k == NK_SUPER){
@@ -11764,17 +12399,7 @@ pushBlockAliases(c: ref CC, n: ref Node)
 		k := n.kids[i];
 		if(k == nil || k.k != NK_FUNCDECL || k.d == nil)
 			continue;
-		na := array[c.nalias + 1] of string;
-		nb := array[c.nalias + 1] of string;
-		for(j := 0; j < c.nalias; j++){
-			na[j] = c.aliasFrom[j];
-			nb[j] = c.aliasTo[j];
-		}
-		na[c.nalias] = k.d.s;
-		nb[c.nalias] = k.s;
-		c.aliasFrom = na;
-		c.aliasTo = nb;
-		c.nalias++;
+		pushAlias(c, k.d.s, k.s);
 	}
 }
 
@@ -11791,16 +12416,22 @@ popBlockAliases(c: ref CC, n: ref Node)
 
 pushAlias(c: ref CC, fromName: string, toName: string)
 {
-	na := array[c.nalias + 1] of string;
-	nb := array[c.nalias + 1] of string;
-	for(j := 0; j < c.nalias; j++){
-		na[j] = c.aliasFrom[j];
-		nb[j] = c.aliasTo[j];
+	if(c.nalias >= c.aliasCap){
+		nc := c.aliasCap * 2;
+		if(nc < 8)
+			nc = 8;
+		na := array[nc] of string;
+		nb := array[nc] of string;
+		for(j := 0; j < c.nalias; j++){
+			na[j] = c.aliasFrom[j];
+			nb[j] = c.aliasTo[j];
+		}
+		c.aliasFrom = na;
+		c.aliasTo = nb;
+		c.aliasCap = nc;
 	}
-	na[c.nalias] = fromName;
-	nb[c.nalias] = toName;
-	c.aliasFrom = na;
-	c.aliasTo = nb;
+	c.aliasFrom[c.nalias] = fromName;
+	c.aliasTo[c.nalias] = toName;
 	c.nalias++;
 }
 
@@ -11875,15 +12506,23 @@ genBody(c: ref CC, body: ref Node)
 		uc: UsingCtx;
 		if(hu != 0)
 			uc = usingBegin(c, hw);
+		oldhf := c.hoistfn;
+		c.hoistfn = 1;
 		for(i := 0; i < body.n; i++){
 			k := body.kids[i];
 			if(k != nil && k.k == NK_FUNCDECL)
 				gen(c, k);
 		}
+		c.hoistfn = oldhf;
 		for(i = 0; i < body.n; i++){
 			k := body.kids[i];
-			if(k == nil || k.k == NK_FUNCDECL)
+			if(k == nil)
 				continue;
+			if(k.k == NK_FUNCDECL){
+				if(k.iv == 1)
+					emitAnnexCopy(c, k);
+				continue;
+			}
 			gen(c, k);
 		}
 		if(hu != 0)
@@ -12450,6 +13089,8 @@ genAssign(c: ref CC, n: ref Node)
 			putloc(c, btmp);
 			if(n.s == "="){
 				genExpr(c, n.b);
+				if(t.paren == 0)
+					infername(c, n.b, t.s);
 				putloc(c, vtmp);
 				getloc(c, btmp);
 				getloc(c, ktmp);
@@ -12632,11 +13273,20 @@ genAssign(c: ref CC, n: ref Node)
 			genExpr(c, n.b);
 			if(t.paren == 0)
 				infername(c, n.b, t.s);
-			if(lookupconst(c, t.s) != 0 ||
-			   immutableName(c, t.s) != 0){
+			if(lookupconst(c, t.s) != 0){
 				emitopatom(c, "throw_error",
 					atomid(rc, t.s));
 				emitb(c, 0);
+				patch(c, jskip);
+				return;
+			}
+			if(immutableName(c, t.s) != 0){
+				if(c.strict != 0){
+					emitopatom(c, "throw_error",
+						atomid(rc, t.s));
+					emitb(c, 0);
+				}
+				patch(c, jskip);
 				return;
 			}
 			storeName(c, t.s, 1);
@@ -12716,7 +13366,7 @@ genAssign(c: ref CC, n: ref Node)
 			putloc(c, valm);
 			getloc(c, objm);
 			getloc(c, valm);
-			emitopatom(c, "put_field", atomid(rc, t.s));
+			emitPutField(c, t.s);
 			getloc(c, valm);
 			patch(c, jskip3);
 			return;
@@ -12739,7 +13389,7 @@ genAssign(c: ref CC, n: ref Node)
 		}
 		getloc(c, objm);
 		getloc(c, valm2);
-		emitopatom(c, "put_field", atomid(rc, t.s));
+		emitPutField(c, t.s);
 		getloc(c, valm2);
 		return;
 	}
@@ -12898,7 +13548,10 @@ genForIn(c: ref CC, n: ref Node)
 			if(tgt.s == "var")
 				emitPatDyn(c, d.a);
 		}else{
-			storeName(c, d.s, 0);
+			if(tgt.s == "var")
+				storeName(c, d.s, 0);
+			else
+				storeNameInit(c, d.s, 0);
 			if(tgt.s == "var")
 				emitdynset(c, d.s);
 		}
@@ -12910,17 +13563,39 @@ genForIn(c: ref CC, n: ref Node)
 	}else if(tgt != nil && tgt.k == NK_IDENT)
 		storeName(c, tgt.s, 0);
 	else if(tgt != nil && tgt.k == NK_MEMBER){
-		genExpr(c, tgt.a);
-		emitop(c, "swap");
-		emitopatom(c, "put_field", atomid(rc, tgt.s));
+		if(tgt.a != nil && tgt.a.k == NK_SUPER){
+			tgv := newtemp(c);
+			putloc(c, tgv);
+			loadThisChecked(c);
+			emitHome(c);
+			emitop(c, "get_super");
+			emitopatom(c, "push_atom_value",
+				atomid(rc, tgt.s));
+			getloc(c, tgv);
+			emitop(c, "put_super_value");
+		}else{
+			genExpr(c, tgt.a);
+			emitop(c, "swap");
+			emitPutField(c, tgt.s);
+		}
 	}else if(tgt != nil && tgt.k == NK_INDEX){
 		tgiv := newtemp(c);
 		putloc(c, tgiv);
-		genExpr(c, tgt.a);
-		genExpr(c, tgt.b);
-		emitop(c, "to_propkey");
-		getloc(c, tgiv);
-		emitop(c, "put_array_el");
+		if(tgt.a != nil && tgt.a.k == NK_SUPER){
+			loadThisChecked(c);
+			emitHome(c);
+			emitop(c, "get_super");
+			genExpr(c, tgt.b);
+			emitop(c, "to_propkey");
+			getloc(c, tgiv);
+			emitop(c, "put_super_value");
+		}else{
+			genExpr(c, tgt.a);
+			genExpr(c, tgt.b);
+			emitop(c, "to_propkey");
+			getloc(c, tgiv);
+			emitop(c, "put_array_el");
+		}
 	}else if(tgt != nil && tgt.k == NK_PRIVMEMBER){
 		tgpv := newtemp(c);
 		putloc(c, tgpv);
@@ -13097,6 +13772,8 @@ genSwitch(c: ref CC, n: ref Node)
 	putloc(c, c.t0);
 	if(n.iv > 0)
 		pushLexAliases(c, n.iv - 1);
+	oldhf := c.hoistfn;
+	c.hoistfn = 1;
 	for(si0 := 0; si0 < n.n; si0++){
 		cs0 := n.kids[si0];
 		if(cs0 == nil)
@@ -13106,6 +13783,7 @@ genSwitch(c: ref CC, n: ref Node)
 			   cs0.kids[sj0].k == NK_FUNCDECL)
 				gen(c, cs0.kids[sj0]);
 	}
+	c.hoistfn = oldhf;
 	cases := n.n;
 	bodyjump := array[cases] of int;
 	defidx := -1;
@@ -13131,10 +13809,16 @@ genSwitch(c: ref CC, n: ref Node)
 		if(i == defidx)
 			defstart = c.ncode;
 		cs := n.kids[i];
-		for(j := 0; j < cs.n; j++)
-			if(cs.kids[j] == nil ||
-			   cs.kids[j].k != NK_FUNCDECL)
-				gen(c, cs.kids[j]);
+		for(j := 0; j < cs.n; j++){
+			if(cs.kids[j] == nil)
+				continue;
+			if(cs.kids[j].k == NK_FUNCDECL){
+				if(cs.kids[j].iv == 1)
+					emitAnnexCopy(c, cs.kids[j]);
+				continue;
+			}
+			gen(c, cs.kids[j]);
+		}
 	}
 	c.blockdepth--;
 	if(defidx >= 0)
@@ -13147,13 +13831,32 @@ genSwitch(c: ref CC, n: ref Node)
 }
 
 
+# body var bindings that shadow parameters or arguments start with the
+# parameter environment's value (FunctionDeclarationInstantiation)
+initBodyVarCopies(fc: ref CC)
+{
+	for(pbi := 0; pbi < fc.npb; pbi++){
+		orig := fc.pborig[pbi];
+		isparam := 0;
+		for(pi := 0; pi < fc.nparam; pi++)
+			if(fc.params[pi] == orig)
+				isparam = 1;
+		if(isparam == 0 &&
+		   !(orig == "arguments" && fc.isarrow == 0))
+			continue;
+		hidx := addvar(fc, fc.pbhidden[pbi]);
+		loadName(fc, orig);
+		putloc(fc, hidx);
+	}
+}
+
 genFunc(c: ref CC, n: ref Node): JsRead->V
 {
 	oldev := evallow;
 	if(n.k != NK_ARROW)
-		evallow = evallow | 16r40 | 16r200;
+		evallow = evallow | EV_NEWTARGET | EV_ARGUMENTS;
 	if((n.iv & F_METHOD) != 0)
-		evallow = evallow | 16r100;
+		evallow = evallow | EV_SUPERPROP;
 	flen := 0;
 	countfl := 1;
 	for(fi := 0; fi < n.n; fi++){
@@ -13174,7 +13877,7 @@ genFunc(c: ref CC, n: ref Node): JsRead->V
 		if(c.fieldsidx >= 0)
 			fc.fieldsidx = c.fieldsidx;
 	}
-	if(isarrow == 0 || (oldev & 16r200) != 0)
+	if(isarrow == 0 || (oldev & EV_ARGUMENTS) != 0)
 		fc.allowargs = 1;
 	for(i := 0; i < n.n; i++)
 		addparam(fc, n.kids[i].s);
@@ -13233,6 +13936,10 @@ genFunc(c: ref CC, n: ref Node): JsRead->V
 		putloc(fc, addvar(fc, fc.lexnames[i]));
 	}
 	hasvararg := namein(fc.vars, fc.nvar, "arguments");
+	if(hasvararg == 0)
+		for(pbi0 := 0; pbi0 < fc.npb; pbi0++)
+			if(fc.pborig[pbi0] == "arguments")
+				hasvararg = 1;
 	if(isarrow == 0){
 		argidx: int;
 		argso := 1;
@@ -13315,10 +14022,14 @@ genFunc(c: ref CC, n: ref Node): JsRead->V
 			genBind(fc, kid.a, tp1);
 		}
 	}
+	if(nonsimplep != 0)
+		initBodyVarCopies(fc);
 	if(isarrow == 0 && nonsimplep != 0 && hasvararg != 0)
 		popAlias(fc);
 	for(pbi := 0; pbi < fc.npb; pbi++)
 		pushAlias(fc, fc.pborig[pbi], fc.pbhidden[pbi]);
+	if(fc.evaldyn != 0)
+		captureEvalScope(fc, c);
 	if((n.iv & F_GEN) != 0){
 		emitop(fc, "initial_yield");
 		if((n.iv & F_ASYNC) != 0)
@@ -13342,12 +14053,14 @@ genFunc(c: ref CC, n: ref Node): JsRead->V
 	if(n.src != "")
 		f.source = n.src;
 	f.ndef = flen;
-	if(isarrow != 0 && (oldev & 16r40) != 0)
-		f.flags = f.flags | (1 << 6);
-	if(isarrow != 0 && (oldev & 16r80) != 0)
-		f.flags = f.flags | 16r80;
-	if(isarrow != 0 && (oldev & 16r100) != 0)
-		f.flags = f.flags | 16r100;
+	if(isarrow != 0 && (oldev & EV_NEWTARGET) != 0)
+		f.flags = f.flags | EV_NEWTARGET;
+	if(isarrow != 0 && (oldev & EV_SUPERCALL) != 0)
+		f.flags = f.flags | EV_SUPERCALL;
+	if(isarrow != 0 && (oldev & EV_SUPERPROP) != 0)
+		f.flags = f.flags | EV_SUPERPROP;
+	if(isarrow == 0)
+		f.flags = f.flags | EV_NEWTARGET;
 	if((n.iv & F_GEN) != 0)
 		f.flags = f.flags | (1 << 4);
 	if((n.iv & F_ASYNC) != 0)
@@ -13356,7 +14069,7 @@ genFunc(c: ref CC, n: ref Node): JsRead->V
 	   (n.iv & F_METHOD) == 0)
 		f.flags = f.flags | 1;	# has_prototype: an ordinary function
 	if((n.iv & F_METHOD) != 0)
-		f.flags = f.flags | 16r100;
+		f.flags = f.flags | EV_SUPERPROP;
 	fv: JsRead->V;
 	fv.tag = JsRead->VFUNC;
 	fv.f = f;
@@ -13376,7 +14089,7 @@ buildfunc(c: ref CC, name: string): ref JsRead->Func
 	if(c.iseval != 0)
 		f.flags = f.flags | (1 << 7);	# eval frame marker
 	if(c.allowargs != 0)
-		f.flags = f.flags | 16r200;
+		f.flags = f.flags | EV_ARGUMENTS;
 	if(c.evaldyn != 0)
 		f.flags = f.flags | (1 << 12);
 	f.jsmode = c.strict;
@@ -13445,11 +14158,9 @@ emitFieldsInit(c: ref CC)
 genClassFunc(c: ref CC, mfn: ref Node, kind: int, fivar: int): JsRead->V
 {
 	oldev2 := evallow;
-	evallow = 16r40 | 16r200;
-	if(kind == 0)
-		evallow = evallow | 16r100;
-	else if(kind == 2)
-		evallow = evallow | 16r180;
+	evallow = EV_NEWTARGET | EV_ARGUMENTS | EV_SUPERPROP;
+	if(kind == 2)
+		evallow = evallow | EV_SUPERCALL;
 	fc := ccnew(c);
 	fc.strict = 1;
 	fc.direct = c.direct;
@@ -13542,7 +14253,9 @@ genClassFunc(c: ref CC, mfn: ref Node, kind: int, fivar: int): JsRead->V
 	if(kind == 2 && fivar >= 0)
 		fc.fieldsidx = fivar;
 	if(kind == 2 && mfn == nil){
-		loadName(fc, " <super>");
+		emitop(fc, "special_object");
+		emitb(fc, 2);
+		emitop(fc, "get_super");
 		emitop(fc, "special_object");
 		emitb(fc, 3);
 		emitop(fc, "special_object");
@@ -13611,8 +14324,12 @@ genClassFunc(c: ref CC, mfn: ref Node, kind: int, fivar: int): JsRead->V
 				fc.isasyncgen = 1;
 		}
 	}
+	if(nonsimplem != 0)
+		initBodyVarCopies(fc);
 	for(pbm := 0; pbm < fc.npb; pbm++)
 		pushAlias(fc, fc.pborig[pbm], fc.pbhidden[pbm]);
+	if(fc.evaldyn != 0)
+		captureEvalScope(fc, c);
 	if(body != nil)
 		genStmts(fc, body);
 	if(kind == 2){
@@ -13638,12 +14355,15 @@ genClassFunc(c: ref CC, mfn: ref Node, kind: int, fivar: int): JsRead->V
 	}else{
 		f.ndef = 0;
 	}
+	f.flags = f.flags | EV_NEWTARGET | EV_SUPERPROP;
+	if(kind == 2)
+		f.flags = f.flags | EV_SUPERCALL;
 	if(kind == 0 || kind == 2){
 		capv: JsRead->V;
 		capv.tag = JsRead->VINT;
-		capv.b = 16r100;
+		capv.b = EV_SUPERPROP;
 		if(kind == 2)
-			capv.b = 16r180;
+			capv.b = EV_SUPERPROP | EV_SUPERCALL;
 		if(kind == 2){
 			bbv: JsRead->V;
 			bbv.tag = JsRead->VBOOL;
@@ -13669,7 +14389,7 @@ genFieldsFunc(c: ref CC, els: array of ref Node, isstatic: int,
               needbrand: int, keynames: array of string): JsRead->V
 {
 	oldev3 := evallow;
-	evallow = 16r100;
+	evallow = EV_NEWTARGET | EV_SUPERPROP;
 	fc := ccnew(c);
 	fc.strict = 1;
 	fc.direct = c.direct;
@@ -13701,6 +14421,8 @@ genFieldsFunc(c: ref CC, els: array of ref Node, isstatic: int,
 	ntf := addvar(fc, " <newtarget>");
 	emitop(fc, "undefined");
 	putloc(fc, ntf);
+	if(fc.evaldyn != 0)
+		captureEvalScope(fc, c);
 	pbcursor := 0;
 	if(isstatic == 0 && needbrand != 0){
 		emitop(fc, "push_this");
@@ -13753,9 +14475,11 @@ genFieldsFunc(c: ref CC, els: array of ref Node, isstatic: int,
 				loadName(fc, keynames[i]);
 			else
 				genExpr(fc, e.a);
-			if(init != nil)
+			if(init != nil){
 				genExpr(fc, init);
-			else
+				if(isAnonExpr(init) != 0)
+					emitop(fc, "set_name_computed");
+			}else
 				emitop(fc, "undefined");
 			emitop(fc, "define_array_el");
 			emitop(fc, "drop");
@@ -13775,9 +14499,10 @@ genFieldsFunc(c: ref CC, els: array of ref Node, isstatic: int,
 	emitop(fc, "undefined");
 	emitop(fc, "return");
 	f := buildfunc(fc, "");
+	f.flags = f.flags | EV_NEWTARGET;
 	capv: JsRead->V;
 	capv.tag = JsRead->VINT;
-	capv.b = 16r100;
+	capv.b = EV_SUPERPROP | EV_NEWTARGET;
 	f.props = array[1] of JsRead->Prop;
 	f.props[0] = JsRead->Prop("@@caps", capv, 0);
 	f.nprop = 1;
@@ -13796,6 +14521,8 @@ pushfunc(c: ref CC, fv: JsRead->V)
 
 genClass(c: ref CC, n: ref Node)
 {
+	oldcs := c.strict;
+	c.strict = 1;
 	derived := n.a != nil;
 	cname := n.s;
 	if(cname == "" && pendingclassname != ""){
@@ -13842,8 +14569,10 @@ genClass(c: ref CC, n: ref Node)
 	}
 	nalias0 := 0;
 	classslot := -1;
+	ctorval := -1;
 	if(n.s != ""){
 		classslot = newtemp(c);
+		ctorval = newtemp(c);
 		emitopatom(c, "get_var", atomid(rc, "__tdz"));
 		putloc(c, classslot);
 		pushAlias(c, n.s, c.vars[classslot]);
@@ -13915,6 +14644,8 @@ genClass(c: ref CC, n: ref Node)
 	if(derived)
 		ckind = 2;
 	cv := genClassFunc(c, ctorfn, ckind, fivar);
+	if(n.src != "" && cv.tag == JsRead->VFUNC)
+		cv.f.source = n.src;
 	pushfunc(c, cv);
 	emitopatom(c, "define_class", atomid(rc, cname));
 	if(derived)
@@ -13925,7 +14656,7 @@ genClass(c: ref CC, n: ref Node)
 	if(classslot >= 0){
 		emitop(c, "swap");
 		emitop(c, "dup");
-		putloc(c, classslot);
+		putloc(c, ctorval);
 		emitop(c, "swap");
 	}
 	for(kfi := 0; kfi < n.n; kfi++){
@@ -14035,6 +14766,10 @@ genClass(c: ref CC, n: ref Node)
 			}
 		}
 		# static fields and blocks run with the constructor as this
+		if(classslot >= 0){
+			getloc(c, ctorval);
+			putloc(c, classslot);
+		}
 		sf := genFieldsFunc(c, n.kids, 1, 0, keynames);
 		emitop(c, "dup");
 		pushfunc(c, sf);
@@ -14043,11 +14778,15 @@ genClass(c: ref CC, n: ref Node)
 		emit16(c, 0);
 		emitop(c, "drop");
 		emitop(c, "swap");
+	}else if(classslot >= 0){
+		getloc(c, ctorval);
+		putloc(c, classslot);
 	}
 	emitop(c, "drop");
 	for(pai := 0; pai < nalias0; pai++)
 		popAlias(c);
 	c.np = oldnp0;
+	c.strict = oldcs;
 }
 
 # ---------------- module code generation ----------------
@@ -14293,8 +15032,10 @@ compile(r: ref JsRead->R, src: string, mode: int,
 		}
 	}
 	if(mode == 1 && parent != nil){
-		evallow = parent.flags;
-		if((parent.flags & 16r200) == 0)
+		evallow = parent.flags &
+			(EV_NEWTARGET | EV_SUPERCALL |
+			 EV_SUPERPROP | EV_ARGUMENTS);
+		if((parent.flags & EV_ARGUMENTS) == 0)
 			evalinit = 1;
 		for(ci2 := 0; ci2 < len parent.closures; ci2++)
 			if(parent.closures[ci2].name == "this.active_func")
@@ -14311,12 +15052,6 @@ compile(r: ref JsRead->R, src: string, mode: int,
 				evallow = evallow |
 					parent.props[pi].val.b;
 			}
-		}
-		if((parent.name == "<eval>" &&
-		    (parent.jsmode & 2) == 0) ||
-		   (parent.flags & (1 << 6)) == 0){
-			if((evallow & 16r40) != 0)
-				evallow = evallow - 16r40;
 		}
 	}
 	prog := parseProgram();
@@ -14354,11 +15089,7 @@ compile(r: ref JsRead->R, src: string, mode: int,
 	# a direct eval is strict when the calling code is strict
 	if(mode == 1 && parent != nil && (parent.jsmode & 1) != 0)
 		st = 1;
-	isroots := 0;
-	if(parent != nil && (parent.flags & (1 << 15)) != 0 &&
-	   parent.name == "<eval>")
-		isroots = 1;
-	if(mode == 1 && parent != nil && st == 0 && isroots == 0 &&
+	if(mode == 1 && parent != nil && st == 0 &&
 	   parent.ndef >= parent.nargs){
 		names: array of string;
 		nn := 0;
@@ -14391,7 +15122,7 @@ compile(r: ref JsRead->R, src: string, mode: int,
 	if(mode == 2)
 		c.scripteval = 1;
 	c.iseval = 1;
-	if((evallow & 16r200) != 0)
+	if((evallow & EV_ARGUMENTS) != 0)
 		c.allowargs = 1;
 	if(st == 0){
 		forceRename = 1;
@@ -14460,6 +15191,9 @@ compile(r: ref JsRead->R, src: string, mode: int,
 	emitop(c, "return");
 	f := buildfunc(c, "<eval>");
 	f.jsmode = st | ((mode & 1) << 1);
+	f.flags = f.flags | (evallow &
+		(EV_NEWTARGET | EV_SUPERCALL |
+		 EV_SUPERPROP | EV_ARGUMENTS));
 	if(has_evalsuper != 0 || has_evalhome != 0){
 		np := 0;
 		if(has_evalsuper != 0)
